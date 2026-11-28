@@ -190,11 +190,24 @@ extension GitPontFileSource: BatchWritable {
     /// One commit for all the files, where the provider can. The commit is built on the
     /// branch as it is now and not forced, so a push in between refuses it and nothing changes.
     func writeTexts(_ texts: [String: String], message: String) async throws -> Bool {
-        guard provider.capabilities.contains(.batchCommit), !texts.isEmpty else { return false }
+        try await writeFiles(texts.mapValues { Data($0.utf8) }, message: message)
+    }
+
+    func writeFiles(_ files: [String: Data], message: String) async throws -> Bool {
+        guard provider.capabilities.contains(.batchCommit), !files.isEmpty else { return false }
         let commit = GitMultiFileCommit(
             repository: repository, branch: ref, message: message,
-            operations: texts.sorted { $0.key < $1.key }.map { .write(full($0.key), Data($0.value.utf8)) })
-        _ = try await described("\(texts.count) files", "save") { try await provider.commitFiles(commit, context: context) }
+            operations: files.sorted { $0.key < $1.key }.map { .write(full($0.key), $0.value) })
+        _ = try await described("\(files.count) files", "save") { try await provider.commitFiles(commit, context: context) }
+        return true
+    }
+
+    func deleteFiles(_ paths: [String], message: String) async throws -> Bool {
+        guard provider.capabilities.contains(.batchCommit), !paths.isEmpty else { return false }
+        let commit = GitMultiFileCommit(
+            repository: repository, branch: ref, message: message,
+            operations: paths.sorted().map { .delete(full($0)) })
+        _ = try await described("\(paths.count) files", "delete") { try await provider.commitFiles(commit, context: context) }
         return true
     }
 }
