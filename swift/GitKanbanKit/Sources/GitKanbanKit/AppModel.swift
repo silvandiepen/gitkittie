@@ -71,9 +71,11 @@ struct CachedBoard {
 @MainActor
 @Observable
 public final class AppModel {
+    private static let rateLimitResetKey = "gitkanban.providerRateLimitReset"
     /// Storage private to the running app (macOS, tests).
     public init() {
         defaults = .standard
+        rateLimitResetAt = defaults.object(forKey: Self.rateLimitResetKey) as? Date
         keychain = KeychainService(service: Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban")
         gitPontCredentialStore = KeychainCredentialStore(service: (Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban") + ".git-pont")
         bucketCredentials = BucketCredentialStore(service: (Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban") + ".storage")
@@ -91,6 +93,7 @@ public final class AppModel {
     /// asking macOS for a group's container makes the folder, under ~/Library/Group Containers.
     public init(appGroup: String, keychainService: String, migratesLegacyStorage: Bool, storageDirectory: URL? = nil) {
         defaults = UserDefaults(suiteName: appGroup) ?? .standard
+        rateLimitResetAt = defaults.object(forKey: Self.rateLimitResetKey) as? Date
         keychain = KeychainService(service: keychainService, accessGroup: appGroup)
         gitPontCredentialStore = KeychainCredentialStore(service: keychainService + ".git-pont", accessGroup: appGroup)
         bucketCredentials = BucketCredentialStore(service: keychainService + ".storage", accessGroup: appGroup)
@@ -267,6 +270,51 @@ public final class AppModel {
 
     // MARK: Status
     public var errorMessage: String?
+    /// Provider rate limit reset; keeps refreshes and outbox sends paused until this instant.
+    public private(set) var rateLimitResetAt: Date?
+    @ObservationIgnored var rateLimitResumeTask: Task<Void, Never>?
+
+    public var rateLimitBanner: String? {
+        guard let rateLimitResetAt else { return nil }
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        let provider = connection?.choice == .gitlabCloud || connection?.choice == .gitlabSelfHosted ? "GitLab" : "GitHub"
+        return "\(provider)'s limit for your account is used up until \(formatter.string(from: rateLimitResetAt)) — showing the last copy"
+    }
+
+    func recordRateLimit(_ error: Error) {
+        guard let providerError = error as? GitPontError,
+              case .rateLimited(let resetAt, let retryAfter) = providerError else { return }
+        let retryReset = retryAfter.map { Date().addingTimeInterval($0) }
+        let requestedReset = max(resetAt ?? .distantPast, retryReset ?? .distantPast)
+        let effectiveReset = requestedReset == .distantPast ? Date().addingTimeInterval(60) : requestedReset
+        let reset = max(rateLimitResetAt ?? .distantPast, effectiveReset)
+        rateLimitResetAt = reset
+        defaults.set(reset, forKey: Self.rateLimitResetKey)
+        rateLimitResumeTask?.cancel()
+        scheduleRateLimitResume(at: reset)
+    }
+
+    func ensureRateLimitResumeScheduled() {
+        guard rateLimitResumeTask == nil, let reset = rateLimitResetAt, reset > Date() else { return }
+        scheduleRateLimitResume(at: reset)
+    }
+
+    private func scheduleRateLimitResume(at reset: Date) {
+        rateLimitResumeTask?.cancel()
+        rateLimitResumeTask = Task { [weak self] in
+            let delay = max(0, reset.timeIntervalSinceNow)
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.rateLimitResetAt = nil
+            self.defaults.removeObject(forKey: Self.rateLimitResetKey)
+            if let repo = self.activeRepo, let folder = self.activeBoardFolder {
+                await self.openBoard(repo, folder: folder)
+            }
+            await self.flushOutbox()
+        }
+    }
 
     public var isConnected: Bool { connection != nil }
 
@@ -857,6 +905,7 @@ public final class AppModel {
         } catch where Outbox.isConnectivity(error) {
             // Offline: the added boards still work; the repo list just isn't fresh.
         } catch {
+            recordRateLimit(error)
             errorMessage = error.localizedDescription
         }
     }
@@ -1023,6 +1072,10 @@ public final class AppModel {
         }
         transientListing = nil
         hasTransientCards = false
+        if rateLimitResetAt.map({ $0 > Date() }) == true {
+            ensureRateLimitResumeScheduled()
+            return
+        }
         do {
             if transient {
                 // Lanes and file names only: reading every card is one request each over
@@ -1057,8 +1110,14 @@ public final class AppModel {
                 board = loaded.board
             }
         } catch {
-            errorMessage = error.localizedDescription
+            recordRateLimit(error)
+            if let providerError = error as? GitPontError, case .rateLimited = providerError {
+                errorMessage = nil
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
+        if rateLimitResetAt.map({ $0 > Date() }) == true { return }
         guard !transient else { return }
         startAwaitedNewTask(onBoard: key)
         await loadProducts()

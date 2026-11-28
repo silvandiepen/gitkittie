@@ -96,6 +96,9 @@ public actor Outbox {
     private var cached: [OutboxOperation] = []
     private var cachedStamp: Date?
     private var isFlushing = false
+    private var blockedUntil: Date?
+
+    func rateLimitResetAt() -> Date? { blockedUntil }
 
     public init(directory: URL) {
         self.directory = directory
@@ -343,6 +346,12 @@ public actor Outbox {
                 } catch where Outbox.isConnectivity(error) {
                     try update(ids) { $0.state = .pending; $0.note = "Waiting for a connection." }
                     await changed()
+                    if let providerError = error as? GitPontError,
+                       case .rateLimited(let resetAt, let retryAfter) = providerError {
+                        let retryReset = retryAfter.map { Date().addingTimeInterval($0) }
+                        let reset = max(resetAt ?? .distantPast, retryReset ?? .distantPast)
+                        blockedUntil = reset == .distantPast ? Date().addingTimeInterval(60) : reset
+                    }
                     break
                 } catch {
                     try update(ids) {
@@ -473,7 +482,7 @@ struct ReadCache: Sendable {
 }
 
 /// A source whose writes go through the outbox and whose reads include what is still in it.
-struct OutboxSource: BatchWritable, BulkTextSource, WebLinkingSource {
+struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkingSource {
     let base: any BoardWritable
     let outbox: Outbox
     let repoKey: String
@@ -596,6 +605,11 @@ struct OutboxSource: BatchWritable, BulkTextSource, WebLinkingSource {
     }
 
     func webURL(forPath path: String) -> URL? { (base as? any WebLinkingSource)?.webURL(forPath: path) }
+
+    func listFiles(under directory: String) async -> [BoardFileEntry]? {
+        guard await waiting().isEmpty else { return nil }
+        return await (base as? any TreeListingSource)?.listFiles(under: directory)
+    }
 
     /// Several files in one commit, sent now and not queued: a queue entry is one file.
     /// False when the provider cannot, or when one of the files still has an unsent

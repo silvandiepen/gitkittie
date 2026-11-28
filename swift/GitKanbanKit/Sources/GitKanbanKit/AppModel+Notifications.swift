@@ -236,6 +236,7 @@ extension AppModel {
 
     /// One round of looking for news, for the app's regular checks and background refresh.
     public func checkForNews() async {
+        guard rateLimitResetAt.map({ $0 <= Date() }) ?? true else { return }
         if addedRepos.isEmpty { await restoreForSharing() }
         if notifiesBoardChanges { await refreshBoardSummaries() }
         await loadReviewInbox()

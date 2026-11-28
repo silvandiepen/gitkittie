@@ -1,5 +1,11 @@
 import Foundation
 
+/// A source that can list every file under a folder in one request. Returning `nil`
+/// means the source cannot do that here or the provider truncated the result.
+public protocol TreeListingSource: BoardFileSource {
+    func listFiles(under directory: String) async -> [BoardFileEntry]?
+}
+
 /// An async, transport-agnostic source of repository files. It lets board loading
 /// work without a local checkout — iOS feeds it a GitHub-API-backed source (git-pont),
 /// macOS could feed it a disk-backed one — so the same board logic runs everywhere.
@@ -109,6 +115,7 @@ public enum RemoteBoardStore {
     ) async throws -> LoadedBoard {
         let effective = resolveEffectiveConfig(rootConfig, project.config)
         let laneFolders = Set(effective.lanes.map(\.folder))
+        let treeEntries = await (source as? any TreeListingSource)?.listFiles(under: project.folder)
 
         // Load all lanes concurrently (each lane's cards also load concurrently), so a
         // board over the API isn't gated on sequential per-file round-trips. Backlog
@@ -119,10 +126,13 @@ public enum RemoteBoardStore {
                     guard loadBacklog || !lane.isBacklog else {
                         return (index, Column(lane: lane, cards: []))
                     }
+                    let directory = join(project.folder, lane.folder)
+                    let knownEntries = treeEntries.map { all in all.filter { parentPath($0.path) == directory } }
                     let cards = try await loadCards(
                         source: source,
-                        dir: join(project.folder, lane.folder),
-                        fieldSource: effective.fieldSource
+                        dir: directory,
+                        fieldSource: effective.fieldSource,
+                        knownEntries: knownEntries
                     )
                     return (index, Column(lane: lane, cards: BoardStore.sortedCards(cards, config: effective)))
                 }
@@ -133,7 +143,7 @@ public enum RemoteBoardStore {
         }
 
         var uncategorised: [Card] = []
-        let subEntries = (try? await source.list(project.folder)) ?? []
+        let subEntries = try await source.list(project.folder)
         for entry in subEntries where entry.kind == .directory {
             guard !entry.name.hasPrefix("."), !laneFolders.contains(entry.name), entry.name != "attachments", entry.name != "docs", entry.name != Review.defaultReviewPath else { continue }
             uncategorised += try await loadCards(source: source, dir: entry.path, fieldSource: effective.fieldSource)
@@ -225,7 +235,7 @@ public enum RemoteBoardStore {
         try await withThrowingTaskGroup(of: (String, [String]).self) { group -> BoardListing in
             for lane in lanes {
                 group.addTask {
-                    let entries = (try? await source.list(join(folder, lane.folder))) ?? []
+                    let entries = try await source.list(join(folder, lane.folder))
                     let files = entries.filter {
                         $0.kind == .file && $0.name.hasSuffix(".md") && $0.name != "README.md" && !$0.name.hasPrefix("00-")
                     }.map(\.name)
@@ -256,9 +266,11 @@ public enum RemoteBoardStore {
     private static func loadCards(
         source: BoardFileSource,
         dir: String,
-        fieldSource: FieldSource?
+        fieldSource: FieldSource?,
+        knownEntries: [BoardFileEntry]? = nil
     ) async throws -> [Card] {
-        let entries = (try? await source.list(dir)) ?? []
+        let entries: [BoardFileEntry]
+        if let knownEntries { entries = knownEntries } else { entries = try await source.list(dir) }
         let names = entries
             .filter { $0.kind == .file }
             .filter { $0.name.hasSuffix(".md") && $0.name != "README.md" && !$0.name.hasPrefix("00-") }
@@ -279,6 +291,11 @@ public enum RemoteBoardStore {
             for try await pair in group { results.append(pair) }
             return results.sorted { $0.0 < $1.0 }.map(\.1)
         }
+    }
+
+    private static func parentPath(_ path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return "" }
+        return String(path[..<slash])
     }
 
     /// The root board config a project inherits from. Walk up from the project's parent

@@ -1,5 +1,6 @@
 import Foundation
 import GitKittieKit
+import GitPontCore
 
 // Sending the outbox and showing what is in it. See `Outbox.swift`.
 
@@ -39,6 +40,10 @@ extension AppModel {
     @discardableResult
     public func flushOutbox() async -> Int {
         guard !isDemo else { return 0 }
+        if rateLimitResetAt.map({ $0 > Date() }) == true {
+            ensureRateLimitResumeScheduled()
+            return 0
+        }
         isSyncing = true
         defer { isSyncing = false }
         let repos = addedRepos
@@ -49,12 +54,16 @@ extension AppModel {
             },
             changed: { [weak self] in await self?.refreshSyncItems() })
         await refreshSyncItems()
+        if let reset = await outbox.rateLimitResetAt(), reset > Date() {
+            recordRateLimit(GitPontError.rateLimited(resetAt: reset, retryAfter: nil))
+        }
         // A refused write is not put in `errorMessage`: it shows where its actions are
         // (the activity list on iOS, the "Not sent" banner on both apps).
         return sent
     }
 
     public func retrySync(_ item: OutboxOperation) async {
+        guard rateLimitResetAt.map({ $0 <= Date() }) ?? true else { return }
         do { try await outbox.retry(item.id) } catch { errorMessage = error.localizedDescription }
         await refreshSyncItems()
         await flushOutbox()
@@ -63,6 +72,7 @@ extension AppModel {
     /// Retry every refused write that can still be sent. One whose content is gone stays
     /// as it is: sending it again would only fail again.
     public func retryAllFailedSync() async {
+        guard rateLimitResetAt.map({ $0 <= Date() }) ?? true else { return }
         do {
             for item in retryableFailedSyncItems { try await outbox.retry(item.id) }
         } catch {

@@ -223,6 +223,8 @@ extension GitPontFileSource {
     /// git-pont's errors carry no user-facing text, so on their own they surface as
     /// "GitPontError error 7". Say what failed and on which file instead.
     static func readable(_ error: Error, path: String, action: String) -> Error {
+        // Keep the provider error typed: the outbox and read cache use its reset time.
+        if let providerError = error as? GitPontError, case .rateLimited = providerError { return error }
         guard let error = error as? GitPontError else { return error }
         let what = "Could not \(action) \(path.isEmpty ? "the repository root" : path)"
         let why: String
@@ -240,7 +242,7 @@ extension GitPontFileSource {
         case .fileTooLarge(let size, _):
             why = "the file is too large" + (size.map { " (\($0 / 1_000_000) MB)" } ?? "") + "."
         case .rateLimited:
-            why = "the provider is rate limiting requests. Try again in a minute."
+            why = "the provider is rate limiting requests."
         case .providerUnavailable(let message), .invalidProviderResponse(let message), .unsupportedCapability(let message):
             why = message
         default:
