@@ -18,7 +18,7 @@ public struct Plan: Equatable, Sendable {
 
     /// How the answer is shown to a person.
     public enum View: Equatable, Sendable {
-        case boards, board, rules, cards, card, created, updated, moved, claimed, commented, attached
+        case boards, board, rules, cards, card, created, updated, moved, claimed, commented, attached, updatePosted
         case reviews, review(String), handled, closed, docs, doc, docHits, boardCreated, raw
         /// A review request was made or added to.
         case reviewCreated
@@ -290,6 +290,13 @@ private struct Context {
             let activity = text == "-" ? String(decoding: input.stdin(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) : text
             guard !activity.isEmpty else { throw CLIError.usage("comment: say what to log. Usage: \(spec.usage[0])") }
             return .run(try plan("update_card", ["card": .string(card), "activity": .string(activity), "agent": .string(try agent())], card: card, view: .commented))
+        case "update-post":
+            let text = positionals.joined(separator: " ")
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw CLIError.usage("update-post: say what happened.") }
+            guard let kind = args.value("kind"), AgentUpdateKind(rawValue: kind) != nil else { throw CLIError.usage("update-post: --kind is progress, question, done or blocked.") }
+            var values: [String: JSONValue] = ["kind": .string(kind), "text": .string(text), "agent": .string(try agent())]
+            if let card = args.value("card") { values["card"] = .string(card) }
+            return .run(try plan("post_update", values, card: args.value("card"), view: .updatePosted))
         case "attach":
             let card = try positional(0, "card")
             let path = try positional(1, "file")
@@ -475,11 +482,19 @@ private struct Context {
         case "handle":
             let request = try positional(1, "request")
             let item = try positional(2, "item")
-            try noMorePositionals(than: 3)
-            var arguments: [String: JSONValue] = ["request": .string(request), "item": .string(item)]
+            let remaining = Array(positionals.dropFirst(3))
+            let batched = !remaining.isEmpty
+            try noMorePositionals(than: batched ? positionals.count : 3)
+            var arguments: [String: JSONValue]
+            if batched {
+                guard args.value("shipped-to") == nil else { throw CLIError.usage("--shipped-to applies to one item; handle approved files individually when recording their destination.") }
+                arguments = ["request": .string(request), "items": .array(([item] + remaining).map(JSONValue.string))]
+            } else {
+                arguments = ["request": .string(request), "item": .string(item)]
+            }
             if let shipped = args.value("shipped-to") { arguments["shipped_to"] = .string(shipped) }
             if args.has("keep") { arguments["keep"] = .bool(true) }
-            return try plan("handle_review_item", arguments, view: .handled)
+            return try plan(batched ? "handle_review_items" : "handle_review_item", arguments, view: .handled)
         case "close":
             let request = try positional(1, "request")
             try noMorePositionals(than: 2)

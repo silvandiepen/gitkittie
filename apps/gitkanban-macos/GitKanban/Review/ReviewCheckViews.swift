@@ -115,8 +115,7 @@ struct ReviewCheckRow: View {
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("checkInBrowser")
                 if let url = URL(string: check.url) {
-                    Button("Open in Browser", systemImage: "safari") { NSWorkspace.shared.open(url) }
-                        .help("Open the page in your default browser, at whatever size its window is")
+                    CheckBrowserMenu(url: url, sizes: check.effectiveSizes)
                 }
                 Spacer()
             }
@@ -419,19 +418,18 @@ struct CheckWindowView: View {
             }
         }
         ToolbarItem {
-            Menu {
-                if let url {
-                    Button("Open in Default Browser", systemImage: "safari") { NSWorkspace.shared.open(url) }
-                    Button("Copy Address", systemImage: "link") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString((controller.currentURL ?? url).absoluteString, forType: .string)
-                    }
+            if let url, session.size.width != nil {
+                CheckBrowserMenu(url: controller.currentURL ?? url, sizes: [session.size])
+            }
+        }
+        ToolbarItem {
+            if let url {
+                Button("Copy Address", systemImage: "link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString((controller.currentURL ?? url).absoluteString, forType: .string)
                 }
-                if let viewport = session.size.viewport {
-                    Text("In another browser, size its window to \(viewport.replacingOccurrences(of: "x", with: " × "))")
-                }
-            } label: { Label("Open in Browser", systemImage: "safari") }
-            .help("Open the page in your browser (not sized: the check is this window)")
+                .help("Copy the page address")
+            }
         }
     }
 

@@ -335,6 +335,33 @@ public struct AgentBoard {
                 "lane_id": found.lane.id, "text": found.text, "attachments": attachments]
     }
 
+    /// Read updates from this board. Each entry is a distinct file so appends never conflict.
+    public func listUpdates() async throws -> [AgentUpdate] {
+        let root = join(folder, "updates")
+        let days = try await source.list(root).filter { $0.kind == .directory }
+        var updates: [AgentUpdate] = []
+        for day in days {
+            for entry in try await source.list(day.path) where entry.kind == .file && entry.name.hasSuffix(".json") {
+                updates.append(try AgentUpdateFormat.decode(Data((try await source.readText(entry.path)).utf8)))
+            }
+        }
+        return AgentUpdateFormat.ordered(updates)
+    }
+
+    /// Append one update as a new file. No existing update is ever rewritten.
+    public func postUpdate(card: String?, kind: AgentUpdate.Kind, text rawText: String, agent: String,
+                           review: String? = nil) async throws -> [String: Any] {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw AgentBoardError("An update needs text.") }
+        var cardID: String?
+        if let card, !card.isEmpty { cardID = try await find(card, in: shell()).id }
+        let update = AgentUpdate(timestamp: stamp, agent: agent, cardID: cardID, kind: kind, text: text, review: review)
+        let path = join(folder, AgentUpdateFormat.path(for: update))
+        try await source.write(path: path, text: String(decoding: try AgentUpdateFormat.encode(update), as: UTF8.self) + "\n",
+                              message: "chore(tasks): add agent update")
+        return ["path": path, "timestamp": update.timestamp, "agent": agent, "card": cardID as Any? ?? NSNull(), "kind": kind.rawValue, "text": text, "review": review as Any? ?? NSNull()]
+    }
+
     // MARK: Writing
 
     static func lane(_ wanted: String, in config: EffectiveConfig) throws -> Lane {

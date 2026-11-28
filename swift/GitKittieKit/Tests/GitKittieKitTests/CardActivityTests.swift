@@ -39,6 +39,16 @@ final class CardActivityTests: XCTestCase {
         XCTAssertEqual(BoardStore.parseCard(text: text, fileName: "T-2.md", fieldSource: nil).fields.tags, ["ios", "bug"])
     }
 
+    func testDuplicateLabelsAreRemovedWhenReadAndWritten() {
+        let repeated = "---\nid: T-3\ntitle: x\nstatus: todo\ntags: [release-1.0, release-1.0, \" Release-1.0 \", swift]\n---\n\nBody\n"
+        let parsed = BoardStore.parseCard(text: repeated, fileName: "T-3.md", fieldSource: nil)
+        XCTAssertEqual(parsed.fields.tags, ["release-1.0", "swift"])
+
+        let updated = CardText.update(repeated, set: [:], lists: ["tags": ["release-1.0", "release-1.0", " Release-1.0 ", "swift"]])
+        XCTAssertTrue(updated.contains("tags: [\"release-1.0\", swift]"), updated)
+        XCTAssertEqual(BoardStore.parseCard(text: updated, fileName: "T-3.md", fieldSource: nil).fields.tags, ["release-1.0", "swift"])
+    }
+
     func testWritingLabelsKeepsEverythingElse() {
         let updated = CardText.update(card, set: ["due": "2026-12-01"], lists: ["tags": ["bug", "app store"]])
         XCTAssertTrue(updated.contains("tags: [bug, \"app store\"]"))

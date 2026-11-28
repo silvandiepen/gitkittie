@@ -138,6 +138,11 @@ extension AppModel {
         try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
 
+    func notifyAgentUpdate(_ kind: AgentUpdate.Kind, board: String, text: String, id: String) async {
+        guard (kind == .question && notifiesReviews) || (kind == .blocked && notifiesBoardChanges) else { return }
+        await post(title: "\(board): agent \(kind.rawValue)", body: text, category: NotificationCategory.reviews, id: "agent-update|\(id)")
+    }
+
     func updateBadge() async {
         guard notificationRouter != nil, notificationsAllowed == true else { return }
         try? await UNUserNotificationCenter.current().setBadgeCount(badgesReviews ? pendingReviewTotal : 0)

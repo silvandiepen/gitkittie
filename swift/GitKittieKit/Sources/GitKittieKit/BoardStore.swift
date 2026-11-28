@@ -222,14 +222,25 @@ public enum BoardStore {
         )
         // Labels: a list (`tags: [ios, bug]` or one per line), or a single value.
         if let list = map["tags"] as? [Any] {
-            fields.tags = list.compactMap { $0 is NSNull ? nil : String(describing: $0) }.filter { !$0.isEmpty }
+            fields.tags = uniqueTags(list.compactMap { $0 is NSNull ? nil : String(describing: $0) })
         } else if let one = nonEmpty(str("tags")) {
-            fields.tags = one.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            fields.tags = uniqueTags(one.split(separator: ",").map(String.init))
         }
         // A due date is a day: `due: 2026-11-24` (YAML may hand it over as a full timestamp).
         fields.due = nonEmpty(str("due")).map { String($0.prefix(10)) }
         fields.createdAt = nonEmpty(str("created_at"))
         return fields
+    }
+
+    /// Remove empty and repeated labels while retaining the first spelling and order.
+    /// Tag identity is case-insensitive across the board UI and its writers.
+    static func uniqueTags(_ tags: [String]) -> [String] {
+        var seen = Set<String>()
+        return tags.compactMap { value in
+            let tag = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty, seen.insert(tag.lowercased()).inserted else { return nil }
+            return tag
+        }
     }
 
     private static func bodySectionFields(body: String, section: String?, map: [String: String], fileName: String?) -> CardFields {

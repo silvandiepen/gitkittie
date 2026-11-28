@@ -30,6 +30,16 @@ protocol BatchWritable: BoardWritable {
     /// Write every path → text in a single commit. Returns false, having written
     /// nothing, when this source cannot do that here; the caller then writes one by one.
     func writeTexts(_ texts: [String: String], message: String) async throws -> Bool
+    /// Write binary and text files together in one commit. Returns false without writing
+    /// when this source cannot batch files here.
+    func writeFiles(_ files: [String: Data], message: String) async throws -> Bool
+    /// Delete every path in one commit. Returns false without deleting when unsupported.
+    func deleteFiles(_ paths: [String], message: String) async throws -> Bool
+}
+
+extension BatchWritable {
+    func writeFiles(_ files: [String: Data], message: String) async throws -> Bool { false }
+    func deleteFiles(_ paths: [String], message: String) async throws -> Bool { false }
 }
 
 extension GitPontFileSource: BoardWritable {}

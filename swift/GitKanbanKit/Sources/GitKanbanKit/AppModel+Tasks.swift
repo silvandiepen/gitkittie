@@ -31,9 +31,7 @@ extension AppModel {
     }
 
     public func setCardTags(_ card: Card, _ tags: [String]) async {
-        var seen = Set<String>()
-        let clean = tags.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
-        await rewrite(card, message: "Label \(card.fields.id)") { CardText.update($0, set: ["updated_at": Review.timestamp(Date())], lists: ["tags": clean]) }
+        await rewrite(card, message: "Label \(card.fields.id)") { CardText.update($0, set: ["updated_at": Review.timestamp(Date())], lists: ["tags": tags]) }
     }
 
     /// Set the day a task is due, or take it away with nil.
@@ -162,6 +160,7 @@ extension AppModel {
     /// Open a task picked in All Tasks: its board, with the task selected.
     public func openTask(_ task: BoardTasks.OpenTask, on tasks: BoardTasks) async {
         isShowingAllTasks = false
+        isShowingAgentUpdates = false
         isShowingReviews = false
         isShowingDocs = false
         if activeRepo?.id != tasks.repo.id || activeBoardFolder != tasks.board.folder {

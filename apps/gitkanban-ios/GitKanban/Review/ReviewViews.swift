@@ -294,6 +294,7 @@ private extension ReviewEntry {
 struct ReviewDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let ref: ReviewRef
     /// Inside a run the surrounding view has its own way out, and asks before leaving.
     var embedded = false
@@ -426,7 +427,14 @@ struct ReviewDetailView: View {
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
                             if let request, !unanswered(request).isEmpty { confirmClose = true } else { dismiss() }
-                        } label: { Label("Reviews", systemImage: "chevron.left") }
+                        } label: {
+                            if horizontalSizeClass == .compact {
+                                Image(systemName: "chevron.left")
+                            } else {
+                                Label("Reviews", systemImage: "chevron.left")
+                            }
+                        }
+                        .accessibilityLabel("Back to Reviews")
                         .accessibilityIdentifier("reviewBackButton")
                     }
                 }

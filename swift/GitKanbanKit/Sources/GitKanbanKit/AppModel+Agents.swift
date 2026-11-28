@@ -346,6 +346,26 @@ extension AppModel {
                                                    hours: args["hours"] as? Double ?? 24, branch: string("working_branch"))
             await agentDidChange(repo, selected.folder)
             return json(result)
+        case "post_update":
+            guard let kind = AgentUpdate.Kind(rawValue: (string("kind") ?? "").lowercased()) else {
+                throw AgentBoardError("kind is progress, question, done or blocked.")
+            }
+            let text = try required("text")
+            var reviewID: String?
+            if kind == .question {
+                let result = try await board.createReview(request: nil, card: string("card"),
+                    title: "Question from \(required("agent"))", question: text, notes: nil, uploads: [],
+                    questions: [Review.NewQuestion(id: "agent-question", question: text, detail: "Asked by an agent update.", allowsOther: true, options: [])],
+                    agent: try required("agent"))
+                reviewID = result["request"] as? String
+                await agentReviewsDidChange(repo, selected.folder)
+            }
+            let result = try await board.postUpdate(card: string("card"), kind: kind, text: text, agent: try required("agent"), review: reviewID)
+            await agentDidChange(repo, selected.folder)
+            if kind == .question || kind == .blocked {
+                await notifyAgentUpdate(kind, board: selected.name, text: text, id: result["path"] as? String ?? UUID().uuidString)
+            }
+            return json(result)
         case "attach_file":
             guard let data = Data(base64Encoded: try required("content_base64"), options: .ignoreUnknownCharacters) else {
                 throw AgentBoardError("\"content_base64\" is not valid base64.")
@@ -402,6 +422,12 @@ extension AppModel {
         case "handle_review_item":
             let result = try await board.handleReviewItem(request: try required("request"), item: try required("item"),
                                                           shippedTo: string("shipped_to"), keep: args["keep"] as? Bool ?? false)
+            await agentReviewsDidChange(repo, selected.folder)
+            return json(result)
+        case "handle_review_items":
+            guard let items = args["items"] as? [String] else { throw AgentBoardError("\"items\" must be a list of item ids.") }
+            let result = try await board.handleReviewItems(request: try required("request"), items: items,
+                                                          keep: args["keep"] as? Bool ?? false)
             await agentReviewsDidChange(repo, selected.folder)
             return json(result)
         case "close_review":

@@ -165,6 +165,17 @@ final class SeenStateTests: XCTestCase {
         model.stopWatching()
         XCTAssertEqual(model.boardSummary(repo, "Tasks/Pets")?.changed, 0)
     }
+
+    func testBoardSummaryIsRestoredFromPersistentCache() async throws {
+        let first = await opened()
+        let expected = try XCTUnwrap(first.boardSummary(repo, "Tasks/Pets"))
+        first.closeRepo()
+
+        let restored = AppModel.testing(suite: suite, keychainService: "gk-seen-tests")
+        restored.loadSeenState()
+        XCTAssertEqual(restored.boardSummary(repo, "Tasks/Pets"), expected)
+        XCTAssertNotNil(restored.boardSummaryLoadedAt["\(repo.id)|Tasks/Pets"])
+    }
 }
 
 /// A board's icon and colour live in its README and are remembered for the sidebar.

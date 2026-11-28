@@ -42,7 +42,10 @@ public enum CardText {
         for (key, value) in updates {
             lines = setKey(lines, key, value.flatMap { $0.isEmpty ? nil : $0 })
         }
-        for (key, values) in lists { lines = setList(lines, key, values) }
+        for (key, values) in lists {
+            let values = key == "tags" ? BoardStore.uniqueTags(values) : values
+            lines = setList(lines, key, values)
+        }
         let frontmatter2 = lines
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             .joined(separator: "\n")
