@@ -16,7 +16,9 @@ public struct NewBoardSheet: View {
             Form {
                 Section("Repository") {
                     TextField("Name", text: $repositoryName)
+                        #if os(iOS)
                         .textInputAutocapitalization(.never)
+                        #endif
                         .autocorrectionDisabled()
                     if !model.organizations.isEmpty {
                         Picker("Owner", selection: $namespace) {
