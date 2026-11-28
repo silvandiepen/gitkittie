@@ -258,7 +258,7 @@ private struct HomeView: View {
     /// "N tasks · 2 In Progress · 5 In Review" for a board row (loads lazily from listings).
     private func boardSubtitle(_ repo: AddedRepo, _ board: SelectedBoard) -> String {
         guard let summary = model.boardSummary(repo, board.folder) else {
-            return board.folder.isEmpty ? "Loading…" : board.folder
+            return model.loadingBoardSummaries.contains("\(repo.id)|\(board.folder)") ? "Loading stats…" : board.folder
         }
         var parts = ["\(summary.total) task\(summary.total == 1 ? "" : "s")"]
         parts += summary.active.map { "\($0.count) \($0.name)" }

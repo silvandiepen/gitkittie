@@ -254,7 +254,17 @@ struct CardDetailSheet: View {
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 20) {
-                Label(fields.assignee.map { "@\($0)" } ?? "No assignee", systemImage: "person")
+                Menu {
+                    Button("Unassigned") { set(card, "assignee", nil) }
+                    ForEach(users, id: \.id) { user in
+                        Button(user.name ?? user.id) { set(card, "assignee", user.id) }
+                    }
+                } label: {
+                    Label(fields.assignee.map { "@\($0)" } ?? "No assignee", systemImage: "person")
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Assignee: \(fields.assignee ?? "Unassigned")")
+                .accessibilityHint("Choose an assignee")
                 Button { showDue = true } label: {
                     Label(CardDates.short(fields.due, year: true) ?? "No due date", systemImage: "calendar")
                 }
@@ -406,7 +416,8 @@ struct CardDetailSheet: View {
         .font(.title3)
         .foregroundStyle(.primary)
         .padding(.horizontal, 14).padding(.vertical, 6)
-        .themedBar(in: Capsule())
+        .background(Theme.bar.opacity(0.88), in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.stroke, lineWidth: 1))
         .padding(.horizontal, 16).padding(.bottom, 4)
     }
 
@@ -500,11 +511,8 @@ struct CardDetailSheet: View {
                 .accessibilityIdentifier("taskClose")
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
-            Menu {
-                Button("Edit", systemImage: "pencil") { editing = true }
-                Button("Delete", systemImage: "trash", role: .destructive) { confirmDelete = true }
-            } label: { Image(systemName: "ellipsis") }
-            .accessibilityLabel("More")
+            Button("Edit", systemImage: "pencil") { editing = true }
+                .accessibilityIdentifier("taskToolbarEdit")
             if let url = model.githubURL(for: card) {
                 ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
             }

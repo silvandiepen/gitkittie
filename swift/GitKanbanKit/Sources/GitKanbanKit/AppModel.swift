@@ -353,6 +353,10 @@ public final class AppModel {
     @ObservationIgnored var boardSnapshots: [String: [String: String]] = [:]
     /// Listing-based summaries for the boards list (key = repoID|folder).
     public internal(set) var boardSummaries: [String: BoardSummary] = [:]
+    /// Summaries without a cached value are shown with a loading label on the home screen.
+    public internal(set) var loadingBoardSummaries: Set<String> = []
+    @ObservationIgnored var boardSummaryRefreshes: Set<String> = []
+    @ObservationIgnored var boardSummaryLoadedAt: [String: Date] = [:]
 
     // MARK: - Lifecycle
 
@@ -546,11 +550,6 @@ public final class AppModel {
     }
 
     public func boardCount(_ repo: AddedRepo, _ folder: String) -> Int? { boardSummaries["\(repo.id)|\(folder)"]?.total }
-
-    /// Lazily summarize a board for the boards list (once per launch, then cached).
-    public func loadBoardCount(_ repo: AddedRepo, _ folder: String) async {
-        await loadBoardSummary(repo, folder, force: false)
-    }
 
     func source(for repo: AddedRepo) -> (any BoardWritable)? { makeSource(for: repo) }
 

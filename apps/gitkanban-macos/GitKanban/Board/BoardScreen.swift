@@ -396,7 +396,9 @@ private struct LaneColumn: View {
     /// the tasks that are on screen.
     @State private var slot: Int?
     /// Where each task on screen sits in the lane, to turn the pointer into a position.
-    @State private var cardFrames: [String: CGRect] = [:]
+    // Preference values are used only by the drop delegate; changing them must not
+    // invalidate the lane whose layout produced them.
+    @State private var cardFrames = CardFrameStore()
 
     private var space: String { "lane-\(column.lane.id)" }
 
@@ -490,7 +492,7 @@ private struct LaneColumn: View {
                     .animation(.bouncy(duration: 0.45, extraBounce: 0.2), value: column.cards.map(\.id))
                     .animation(.bouncy(duration: 0.3, extraBounce: 0.25), value: slot)
                 }
-                .onPreferenceChange(CardFrames.self) { cardFrames = $0 }
+                .onPreferenceChange(CardFrames.self) { cardFrames.frames = $0 }
             }
         }
         .frame(width: 280)
@@ -572,7 +574,7 @@ private struct LaneColumn: View {
     /// and are skipped, which is right: the pointer is not near them.
     private func position(at point: CGPoint) -> Int {
         for (index, card) in column.cards.enumerated() {
-            if let frame = cardFrames[card.fields.id], point.y < frame.midY { return index }
+            if let frame = cardFrames.frames[card.fields.id], point.y < frame.midY { return index }
         }
         return column.cards.count
     }
@@ -599,6 +601,12 @@ private struct CardFrames: PreferenceKey {
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue()) { $1 }
     }
+}
+
+/// A non-observed reference box: updating measured frames does not schedule a new
+/// SwiftUI body/layout pass, so the preference cannot feed back into its own producer.
+private final class CardFrameStore {
+    var frames: [String: CGRect] = [:]
 }
 
 /// A lane as the place to drop a task: reports where the pointer is while a task hangs
