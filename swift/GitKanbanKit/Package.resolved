@@ -1,23 +1,23 @@
 {
-  "pins" : [
+  "pins": [
     {
-      "identity" : "git-pont",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/silvandiepen/git-pont.git",
-      "state" : {
-        "branch" : "master",
-        "revision" : "3fad7d8d8fb341177c7fb26328aa0a525db1b958"
+      "identity": "git-pont",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/silvandiepen/git-pont.git",
+      "state": {
+        "branch": "master",
+        "revision": "c852c275bcb937b06339362778c43a93dfafd69d"
       }
     },
     {
-      "identity" : "yams",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/jpsim/Yams.git",
-      "state" : {
-        "revision" : "3d6871d5b4a5cd519adf233fbb576e0a2af71c17",
-        "version" : "5.4.0"
+      "identity": "yams",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/jpsim/Yams.git",
+      "state": {
+        "revision": "3d6871d5b4a5cd519adf233fbb576e0a2af71c17",
+        "version": "5.4.0"
       }
     }
   ],
-  "version" : 2
+  "version": 2
 }
