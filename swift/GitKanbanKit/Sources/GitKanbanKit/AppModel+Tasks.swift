@@ -31,9 +31,7 @@ extension AppModel {
     }
 
     public func setCardTags(_ card: Card, _ tags: [String]) async {
-        var seen = Set<String>()
-        let clean = tags.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
-        await rewrite(card, message: "Label \(card.fields.id)") { CardText.update($0, set: ["updated_at": Review.timestamp(Date())], lists: ["tags": clean]) }
+        await rewrite(card, message: "Label \(card.fields.id)") { CardText.update($0, set: ["updated_at": Review.timestamp(Date())], lists: ["tags": tags]) }
     }
 
     /// Set the day a task is due, or take it away with nil.
