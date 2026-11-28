@@ -472,8 +472,57 @@ public enum ReviewError: Error, LocalizedError, Equatable {
     }
 }
 
+public struct ReviewWriteValidationError: LocalizedError, Equatable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
 public enum Review {
     public static let fileName = "review.md"
+
+    /// Validate a request at an agent write boundary. The review screens require real YAML
+    /// and files contained directly in the request folder; the forgiving display parser is
+    /// deliberately not used to decide whether a new write is safe to publish.
+    public static func validateForWrite(_ text: String, folder: String) throws {
+        let (yaml, _) = BoardMarkdown.splitFrontmatter(text)
+        guard let yaml else { throw ReviewWriteValidationError("review.md needs YAML frontmatter.") }
+        let node: Node
+        do {
+            guard let parsed = try Yams.compose(yaml: yaml) else {
+                throw ReviewWriteValidationError("review.md frontmatter is empty or is not a YAML mapping.")
+            }
+            node = parsed
+        } catch let error as ReviewWriteValidationError {
+            throw error
+        } catch {
+            throw ReviewWriteValidationError("review.md has invalid YAML frontmatter: \(error.localizedDescription)")
+        }
+        guard node.mapping != nil else {
+            throw ReviewWriteValidationError("review.md frontmatter must be a YAML mapping.")
+        }
+        let requestPath = normalizedPath(folder)
+        if let items = node.mapping?["items"] {
+            guard let sequence = items.sequence else {
+                throw ReviewWriteValidationError("review.md \"items\" must be a YAML list.")
+            }
+            for item in sequence {
+                guard item.mapping != nil, let file = string(item.mapping?["file"]) else {
+                    throw ReviewWriteValidationError("Every review item needs a file inside the request folder.")
+                }
+                let path = file.replacingOccurrences(of: "\\\\", with: "/")
+                guard !path.hasPrefix("/"), !path.contains(":"),
+                      path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ $0 != ".." && $0 != "." }),
+                      !path.isEmpty else {
+                    throw ReviewWriteValidationError("Item file \"\(file)\" must stay inside review request folder \"\(requestPath)\".")
+                }
+            }
+        }
+    }
+
+    private static func normalizedPath(_ path: String) -> String {
+        path.split(separator: "/").joined(separator: "/")
+    }
 
     // MARK: Parse
 

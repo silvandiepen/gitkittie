@@ -128,6 +128,8 @@ public struct AgentBoard {
     let source: any BoardWritable
     /// The board's folder, relative to the source's root ("" = the root itself).
     let folder: String
+    /// Stable repository identity for the short-lived agent review read cache.
+    var reviewCacheKey: String? = nil
     var now: () -> Date = Date.init
     /// Opens a linked docs folder in another repository; nil where there is no way to (a
     /// board in a plain folder, no connection).
@@ -150,7 +152,13 @@ public struct AgentBoard {
     }
 
     func shell() async throws -> Shell {
-        let loaded = try await RemoteBoardStore.loadBoardShell(source: source, folder: folder)
+        var loaded = try await RemoteBoardStore.loadBoardShell(source: source, folder: folder)
+        // Config reads are intentionally best-effort in the UI's offline listing path.
+        // Agent calls are different: a transient provider failure must not turn a valid
+        // board into a permanent-looking "no lanes" error after a write conflict.
+        if loaded.board.config.lanes.isEmpty {
+            loaded = try await RemoteBoardStore.loadBoardShell(source: source, folder: folder)
+        }
         guard !loaded.board.config.lanes.isEmpty else {
             throw AgentBoardError("This folder has no lanes, so it is not a board. Check the board's folder.")
         }

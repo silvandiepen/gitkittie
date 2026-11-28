@@ -46,6 +46,16 @@ Made with Tripo.
 """
 
 @Suite struct ReviewTests {
+    @Test func writeValidationRejectsInvalidYAMLAndFilesOutsideRequestFolder() throws {
+        #expect(throws: ReviewWriteValidationError.self) {
+            try Review.validateForWrite("---\nitems:\n  - note: \"unclosed\n---\n", folder: "M/review/x")
+        }
+        #expect(throws: ReviewWriteValidationError.self) {
+            try Review.validateForWrite("---\nid: x\nitems:\n  - id: a\n    file: ../../outside.png\n---\n", folder: "M/review/x")
+        }
+        try Review.validateForWrite("---\nid: x\nitems:\n  - id: a\n    file: image.png\n---\n", folder: "M/review/x")
+    }
+
     @Test func onlyWaitingHidesDecidedItemsButKeepsAnOpenGroupTogether() {
         var r = Review.parse(reviewText, folder: "Morrow/review/MORROW-182-pet-models")
         // dog-v2 is decided but dog-v1, in the same group, still waits: both stay.

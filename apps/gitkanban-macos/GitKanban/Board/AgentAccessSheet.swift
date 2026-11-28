@@ -14,9 +14,9 @@ struct AgentAccessSheet: View {
     @State private var installedLink: URL?
     @State private var installError: String?
 
-    /// Through the bridge: no token in the command, and it opens Tasks when it is closed.
+    /// HTTP avoids asking command-line agents to execute a file inside the sandboxed app container.
     private var claudeCommand: String {
-        "claude mcp add --scope user tasks -- /bin/bash \"\(model.agentBridgeScript.path)\""
+        "claude mcp add --transport http --scope user tasks \"\(model.agentServerURL)\" --header \"Authorization: Bearer \(token)\""
     }
 
     var body: some View {
@@ -53,14 +53,16 @@ struct AgentAccessSheet: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Connect Claude Code").font(.subheadline.weight(.medium))
-                    Text("Run this once in a terminal. Agents then open Tasks by themselves when it is closed.")
+                    Text("Run this once in a terminal. Tasks must be open while the agent is connected.")
                         .font(.caption).foregroundStyle(.secondary)
                     copyRow(claudeCommand, label: "Copy Command", key: "command")
+                    Text("Health check: nc -z 127.0.0.1 \(model.agentServerPort ?? model.agentPort)")
+                        .font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Other agents").font(.subheadline.weight(.medium))
-                    Text("Use the same command as a stdio MCP server, or add an HTTP server with this address and header (Tasks must already be open for that).")
+                    Text("Use an HTTP MCP server with this address and header. Tasks must already be open while connected.")
                         .font(.caption).foregroundStyle(.secondary)
                     copyRow(model.agentServerURL, label: "Copy Address", key: "url")
                     copyRow("Authorization: Bearer \(token)", label: "Copy Header", key: "header")

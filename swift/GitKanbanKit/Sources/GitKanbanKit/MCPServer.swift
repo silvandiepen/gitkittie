@@ -142,7 +142,8 @@ public actor MCPHTTPServer {
     public func start(port: UInt16) async throws -> UInt16 {
         stop()
         let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
+        // Agent Access is a singleton endpoint. Reusing the address lets a stale/debug
+        // instance compete with the installed app for the same port.
         // Loopback only: never reachable from another machine.
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port) ?? .any)
         let listener = try NWListener(using: parameters)
@@ -174,6 +175,33 @@ public actor MCPHTTPServer {
     public func stop() {
         listener?.cancel()
         listener = nil
+    }
+
+    /// Best-effort diagnosis for the UI when another Tasks copy owns the configured port.
+    /// This is intentionally read-only and is only used after listener startup fails.
+    public nonisolated static func portOwnerDescription(_ port: UInt16) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        process.arguments = ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard let pid = String(data: data, encoding: .utf8)?.split(whereSeparator: \.isNewline).first,
+              let processID = Int32(pid) else { return nil }
+        let owner = Process()
+        owner.executableURL = URL(fileURLWithPath: "/bin/ps")
+        owner.arguments = ["-p", String(processID), "-o", "command="]
+        let details = Pipe()
+        owner.standardOutput = details
+        owner.standardError = FileHandle.nullDevice
+        do { try owner.run() } catch { return "process \(processID)" }
+        let command = details.fileHandleForReading.readDataToEndOfFile()
+        owner.waitUntilExit()
+        let path = String(data: command, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "process \(processID)" + (path?.isEmpty == false ? " (\(path!))" : "")
     }
 }
 
