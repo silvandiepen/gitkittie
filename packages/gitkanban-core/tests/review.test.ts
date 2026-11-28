@@ -20,6 +20,7 @@ import {
   applyReviewDecision,
   isQuestionAnswered,
   kindForFile,
+  outcomeForStatus,
   parseReview,
   resolveEffectiveConfig,
   resolveReviewPath,
@@ -108,7 +109,7 @@ describe('parseReview', () => {
 
   it('summarizes', () => {
     expect(summarizeReview(parseReview(REVIEW))).toEqual({
-      total: 3, pending: 1, approved: 1, rejected: 1, changesRequested: 0, awaitingAgent: 1, questions: 0, answered: 0, checks: 0,
+      total: 3, pending: 1, approved: 1, rejected: 1, changesRequested: 0, acknowledged: 0, awaitingAgent: 1, questions: 0, answered: 0, checks: 0,
     })
   })
 })
@@ -136,6 +137,35 @@ describe('reviewer writes', () => {
 
   it('throws for an unknown item', () => {
     expect(() => applyReviewDecision(REVIEW, { itemId: 'nope', status: 'approved', by: 'sil', at: 'x' })).toThrow(ReviewItemNotFoundError)
+  })
+})
+
+describe('acknowledge', () => {
+  const ack = applyReviewDecision(REVIEW, { itemId: 'dog-v1', status: 'acknowledged', by: 'sil', at: '2026-11-08T17:00:00Z' })
+
+  it('writes and parses as a decision without a response', () => {
+    expect(ack).toContain('status: acknowledged')
+    const review = parseReview(ack)
+    expect(review.items[0]).toMatchObject({ status: 'acknowledged', decidedBy: 'sil', decidedAt: '2026-11-08T17:00:00Z', comments: [] })
+    expect(review.items[1]).toEqual(parseReview(REVIEW).items[1])
+    expect(ack).toContain('agent_only_key: keep me')
+  })
+
+  it('stops waiting, counts for the agent, and clears back to pending', () => {
+    const review = parseReview(ack)
+    expect(waitingEntries(review)).not.toContain('item:dog-v1')
+    expect(summarizeReview(review)).toMatchObject({ acknowledged: 1, awaitingAgent: 2 })
+    const cleared = applyReviewDecision(ack, { itemId: 'dog-v1', status: 'pending', by: 'sil', at: 'x' })
+    expect(parseReview(cleared).items[0].status).toBe('pending')
+  })
+
+  it('never decides the outcome or runs actions', () => {
+    expect(outcomeForStatus('acknowledged')).toBeNull()
+    const all = parseReview(REVIEW).items.reduce(
+      (text, item) => applyReviewDecision(text, { itemId: item.id, status: 'acknowledged', by: 'sil', at: 'x' }), REVIEW)
+    expect(reviewOutcome(parseReview(all))).toBeNull()
+    const mixed = applyReviewDecision(all, { itemId: 'dog-v1', status: 'approved', by: 'sil', at: 'x' })
+    expect(reviewOutcome(parseReview(mixed))).toBe('accept')
   })
 })
 
@@ -213,7 +243,7 @@ describe('questions', () => {
     expect(platforms.answer).toEqual(['mac', 'ios'])
     expect(isQuestionAnswered(platforms)).toBe(true)
     expect(summarizeReview(review)).toEqual({
-      total: 2, pending: 1, approved: 0, rejected: 0, changesRequested: 0, awaitingAgent: 1, questions: 2, answered: 1, checks: 0,
+      total: 2, pending: 1, approved: 0, rejected: 0, changesRequested: 0, acknowledged: 0, awaitingAgent: 1, questions: 2, answered: 1, checks: 0,
     })
   })
 

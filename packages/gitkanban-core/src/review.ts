@@ -41,7 +41,12 @@ export type { ReviewComment } from './review-values.js'
 
 export const REVIEW_FILE = 'review.md'
 
-export type ReviewStatus = 'pending' | 'approved' | 'rejected' | 'changes-requested'
+/**
+ * `acknowledged`: the reviewer has seen it and nothing needs doing: no response, no answer. It is a
+ * decision (the entry stops waiting, the agent sees it) but a neutral one: it is neither an accept
+ * nor a change nor a reject, so it never runs actions and never decides the request's outcome.
+ */
+export type ReviewStatus = 'pending' | 'approved' | 'rejected' | 'changes-requested' | 'acknowledged'
 export type ReviewKind = 'image' | 'model' | 'audio' | 'animation' | 'video' | 'other'
 
 /**
@@ -54,7 +59,7 @@ export type ReviewNotify = 'urgent' | 'normal' | 'silent'
 
 export const REVIEW_NOTIFY_LEVELS: readonly ReviewNotify[] = ['urgent', 'normal', 'silent']
 
-export const REVIEW_STATUSES: readonly ReviewStatus[] = ['pending', 'approved', 'rejected', 'changes-requested']
+export const REVIEW_STATUSES: readonly ReviewStatus[] = ['pending', 'approved', 'rejected', 'changes-requested', 'acknowledged']
 export const REVIEW_KINDS: readonly ReviewKind[] = ['image', 'model', 'audio', 'animation', 'video', 'other']
 
 export interface ReviewItem {
@@ -139,6 +144,8 @@ export interface ReviewSummary {
   approved: number
   rejected: number
   changesRequested: number
+  /** Seen by the reviewer, nothing to do (`acknowledged`). */
+  acknowledged: number
   /** Decided or answered by the reviewer but not yet acted on by the agent (`handled_at` unset). */
   awaitingAgent: number
   questions: number
@@ -313,6 +320,7 @@ export function summarizeReview(review: ReviewRequest): ReviewSummary {
     approved: 0,
     rejected: 0,
     changesRequested: 0,
+    acknowledged: 0,
     awaitingAgent: 0,
     questions: review.questions.length,
     answered: 0,
@@ -333,6 +341,7 @@ export function summarizeReview(review: ReviewRequest): ReviewSummary {
       if (entry.status === 'approved') summary.approved += 1
       if (entry.status === 'rejected') summary.rejected += 1
       if (entry.status === 'changes-requested') summary.changesRequested += 1
+      if (entry.status === 'acknowledged') summary.acknowledged += 1
       if (!entry.handledAt) summary.awaitingAgent += 1
     }
   }
@@ -359,13 +368,17 @@ export function isItemSettled(review: ReviewRequest, item: ReviewItem): boolean 
  * The request's outcome once every item and check is settled (questions don't count: they
  * have answers, not decisions); `null` before that, and for a request without items and
  * checks. Any changes requested → `changes`; else any rejected (pick-one losers left out)
- * → `reject`; else `accept`.
+ * → `reject`; else `accept`. Acknowledged entries are left out: they decide nothing, so a
+ * request where every entry is acknowledged has no outcome (`null`) and runs no actions.
  */
 export function reviewOutcome(review: ReviewRequest): ReviewOutcome | null {
   if (review.items.length + review.checks.length === 0) return null
   if (review.items.some((item) => !isItemSettled(review, item))) return null
   if (review.checks.some((check) => check.status === 'pending')) return null
-  const counted = [...review.items.filter((item) => !isPickLoser(review, item)), ...review.checks]
+  const counted = [...review.items.filter((item) => !isPickLoser(review, item)), ...review.checks].filter(
+    (entry) => entry.status !== 'acknowledged',
+  )
+  if (counted.length === 0) return null
   if (counted.some((entry) => entry.status === 'changes-requested')) return 'changes'
   if (counted.some((entry) => entry.status === 'rejected')) return 'reject'
   return 'accept'

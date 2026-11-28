@@ -1,0 +1,55 @@
+{
+  "id": "PETS-8-acknowledged-approved",
+  "title": "Acknowledged and approved",
+  "card": null,
+  "notify": "normal",
+  "for": [],
+  "due": null,
+  "actions": {
+    "accept": [],
+    "changes": [],
+    "reject": []
+  },
+  "items": [
+    {
+      "id": "a",
+      "status": "acknowledged",
+      "actions": {
+        "accept": [],
+        "changes": [],
+        "reject": []
+      }
+    },
+    {
+      "id": "b",
+      "status": "approved",
+      "actions": {
+        "accept": [],
+        "changes": [],
+        "reject": []
+      }
+    }
+  ],
+  "questions": [],
+  "checks": [],
+  "actions_run": [],
+  "outcome": "accept",
+  "waiting": [],
+  "waiting_for": {
+    "sil": [],
+    "herma": [],
+    "nobody": []
+  },
+  "summary": {
+    "total": 2,
+    "pending": 0,
+    "approved": 1,
+    "rejected": 0,
+    "changes_requested": 0,
+    "acknowledged": 1,
+    "awaiting_agent": 2,
+    "questions": 0,
+    "answered": 0,
+    "checks": 0
+  }
+}

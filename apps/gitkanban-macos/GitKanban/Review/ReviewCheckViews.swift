@@ -183,6 +183,7 @@ struct ReviewCheckRow: View {
         case .approved: return "checkmark.circle.fill"
         case .rejected: return "xmark.circle.fill"
         case .changesRequested: return "pencil.circle.fill"
+        case .acknowledged: return "eye.circle.fill"
         }
     }
 
@@ -192,6 +193,7 @@ struct ReviewCheckRow: View {
         case .approved: return .green
         case .rejected: return .red
         case .changesRequested: return .orange
+        case .acknowledged: return .teal
         }
     }
 }

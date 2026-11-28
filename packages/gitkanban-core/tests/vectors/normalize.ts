@@ -84,6 +84,7 @@ export function normalizeReview(review: ReviewRequest): unknown {
       approved: summary.approved,
       rejected: summary.rejected,
       changes_requested: summary.changesRequested,
+      acknowledged: summary.acknowledged,
       awaiting_agent: summary.awaitingAgent,
       questions: summary.questions,
       answered: summary.answered,

@@ -69,6 +69,31 @@ func removedLines(_ before: String, _ after: String) -> [Int] {
         #expect(item.status == .approved && item.decidedBy == "sil")
     }
 
+    @Test func anAcknowledgementRoundTripsAndDecidesNothing() throws {
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let next = try Review.applyDecision(Self.handWritten, itemID: "b", status: .acknowledged, by: "sil", at: at)
+        #expect(next.contains("status: acknowledged"))
+        let lines = Self.handWritten.components(separatedBy: "\n")
+        let range = try #require(entryRange(lines, id: "b"))
+        #expect(removedLines(Self.handWritten, next).allSatisfy(range.contains))
+        #expect(next.contains("# trailing comment\ncustom_agent_key:\n  nested: [1, 2]"))
+        let parsed = Review.parse(next, folder: "x")
+        let b = parsed.items[1]
+        #expect(b.status == .acknowledged && b.decidedBy == "sil" && b.comments.isEmpty)
+        // It stops waiting, counts for the agent to handle, and has its own count.
+        #expect(parsed.waitingEntries == ["item:a"])
+        #expect(parsed.summary.acknowledged == 1 && parsed.summary.awaitingAgent == 1 && parsed.summary.pendingItems == 1)
+        #expect(ReviewOutcome(status: .acknowledged) == nil)
+        // Back to pending clears it again.
+        let cleared = try Review.applyDecision(next, itemID: "b", status: .pending, by: "sil", at: at)
+        #expect(Review.parse(cleared, folder: "x").items[1].status == .pending)
+        // Neutral for the outcome: all acknowledged has none, mixed with an approval it accepts.
+        let all = try Review.applyDecision(next, itemID: "a", status: .acknowledged, by: "sil", at: at)
+        #expect(Review.parse(all, folder: "x").outcome == nil)
+        let mixed = try Review.applyDecision(all, itemID: "a", status: .approved, by: "sil", at: at)
+        #expect(Review.parse(mixed, folder: "x").outcome == .accept)
+    }
+
     @Test func aCommentOnAFlowListRewritesOnlyThatKey() throws {
         let next = try Review.appendComment(Self.handWritten, itemID: "a", by: "sil", body: "Second", at: Date(timeIntervalSince1970: 1_800_000_000))
         #expect(next.contains("    note: \"Quoted, with: colon\""))

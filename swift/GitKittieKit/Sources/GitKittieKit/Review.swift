@@ -12,6 +12,9 @@ public enum ReviewStatus: String, CaseIterable, Sendable, Codable {
     case approved
     case rejected
     case changesRequested = "changes-requested"
+    /// Seen by the reviewer, nothing to do: a decision without a response. Neutral: it is not an
+    /// accept, change or reject, so it runs no actions and never decides the request's outcome.
+    case acknowledged
 
     public var title: String {
         switch self {
@@ -19,6 +22,7 @@ public enum ReviewStatus: String, CaseIterable, Sendable, Codable {
         case .approved: return "Approved"
         case .rejected: return "Rejected"
         case .changesRequested: return "Changes requested"
+        case .acknowledged: return "Acknowledged"
         }
     }
 }
@@ -126,6 +130,8 @@ public struct ReviewSummary: Equatable, Sendable {
     public var approved = 0
     public var rejected = 0
     public var changesRequested = 0
+    /// Seen by the reviewer, nothing to do (`acknowledged`).
+    public var acknowledged = 0
     /// Items decided and questions answered that the agent has not acted on yet.
     public var awaitingAgent = 0
     public var questions = 0
@@ -226,6 +232,7 @@ public struct ReviewRequest: Equatable, Sendable, Identifiable, Hashable {
             case .approved: s.approved += 1
             case .rejected: s.rejected += 1
             case .changesRequested: s.changesRequested += 1
+            case .acknowledged: s.acknowledged += 1
             }
             if awaiting { s.awaitingAgent += 1 }
         }
@@ -276,11 +283,14 @@ public struct ReviewRequest: Equatable, Sendable, Identifiable, Hashable {
 
     /// The request's outcome once every item and check is settled (questions don't count);
     /// `nil` before that and for a request without items and checks. Any changes → changes;
-    /// else any rejected (pick-one losers left out) → reject; else accept.
+    /// else any rejected (pick-one losers left out) → reject; else accept. Acknowledged entries
+    /// are left out: they decide nothing, so a request where every entry is acknowledged has
+    /// no outcome and runs no actions.
     public var outcome: ReviewOutcome? {
         guard !(items.isEmpty && checks.isEmpty) else { return nil }
         guard items.allSatisfy(isSettled), checks.allSatisfy({ $0.status != .pending }) else { return nil }
-        let counted = items.filter { !isPickLoser($0) }.map(\.status) + checks.map(\.status)
+        let counted = (items.filter { !isPickLoser($0) }.map(\.status) + checks.map(\.status)).filter { $0 != .acknowledged }
+        guard !counted.isEmpty else { return nil }
         if counted.contains(.changesRequested) { return .changes }
         if counted.contains(.rejected) { return .reject }
         return .accept

@@ -29,6 +29,7 @@ struct NewTaskBoardPicker: View {
                     }
                 }
             }
+            .themedRows()
             .overlay {
                 if model.addedRepos.allSatisfy({ $0.boards.isEmpty }) {
                     ContentUnavailableView("No Boards", systemImage: "square.stack.3d.up",

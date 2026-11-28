@@ -136,6 +136,9 @@ struct ActivitySheet: View {
                     }
                 }
             }
+            // Rows on the navy, not the system grey (GITKITTIE-149).
+            .themedRows()
+            .themedList()
             .navigationTitle("Activity")
             .navigationBarTitleDisplayMode(.inline)
             .refreshable {

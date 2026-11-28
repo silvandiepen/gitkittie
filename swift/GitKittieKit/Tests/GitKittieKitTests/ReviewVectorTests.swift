@@ -68,7 +68,7 @@ func normalizedReview(_ review: ReviewRequest) -> [String: Any] {
                         "nobody": review.waitingEntries(forUser: nil)],
         "summary": [
             "total": summary.total, "pending": summary.pending, "approved": summary.approved, "rejected": summary.rejected,
-            "changes_requested": summary.changesRequested, "awaiting_agent": summary.awaitingAgent,
+            "changes_requested": summary.changesRequested, "acknowledged": summary.acknowledged, "awaiting_agent": summary.awaitingAgent,
             "questions": summary.questions, "answered": summary.answered, "checks": summary.checks,
         ],
     ]
