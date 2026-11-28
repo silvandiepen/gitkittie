@@ -194,6 +194,25 @@ final class ReviewDecisionTests: XCTestCase {
         XCTAssertEqual(try item(onDisk, "icon-c").status, .rejected)
     }
 
+    func testAcknowledgeNeedsNoCommentAndWritesOnlyTheDecision() async throws {
+        XCTAssertFalse(ReviewStatus.acknowledged.needsComment)
+        XCTAssertTrue(ReviewDecisionRule.canSend(.acknowledged, comment: nil))
+        let model = try await open()
+        let written = await model.decide(try request(model), item: try item(try request(model), "icon-d"), status: .acknowledged)
+        XCTAssertTrue(written)
+        XCTAssertNil(model.errorMessage)
+        let d = try item(try onDisk(), "icon-d")
+        XCTAssertEqual(d.status, .acknowledged)
+        XCTAssertEqual(d.decidedBy, "sil")
+        XCTAssertEqual(d.comments, [])
+        XCTAssertTrue(try String(contentsOf: board.appendingPathComponent(path), encoding: .utf8).contains("status: acknowledged"))
+        // In bulk: every file still waiting gets it, in one write.
+        let all = await model.decideAll(try request(model), status: .acknowledged)
+        XCTAssertTrue(all)
+        XCTAssertEqual(try item(try onDisk(), "icon-c").status, .acknowledged)
+        XCTAssertEqual(try item(try onDisk(), "icon-a").status, .approved, "decided files are left alone")
+    }
+
     func testBulkChangesNeedsOneCommentThatEveryChosenFileGets() async throws {
         let model = try await open()
         let refused = await model.decide(try request(model), itemIDs: ["icon-c", "icon-d"], status: .changesRequested)

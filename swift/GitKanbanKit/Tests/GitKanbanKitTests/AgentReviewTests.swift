@@ -105,6 +105,35 @@ final class AgentReviewTests: XCTestCase {
         XCTAssertTrue(all.isEmpty)
     }
 
+    func testAnAcknowledgedItemIsSeenByTheAgentAndHandledWithoutShipping() async throws {
+        _ = try await board.createReview(request: nil, card: nil, title: "Notes", question: nil, notes: nil,
+                                         uploads: [upload("a"), upload("b")], agent: "claude")
+        let file = "Pets/review/notes/review.md"
+        var text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+        text = try Review.applyDecision(text, itemID: "a", status: .acknowledged, by: "sil")
+        try write(file, text)
+
+        let listed = try await board.listReviews(state: nil, card: nil)
+        let items = try XCTUnwrap(listed.first?["items"] as? [[String: Any]])
+        let a = try XCTUnwrap(items.first { $0["id"] as? String == "a" })
+        XCTAssertEqual(a["status"] as? String, "acknowledged")
+        XCTAssertEqual(a["to_handle"] as? Bool, true)
+        XCTAssertEqual(listed.first?["to_handle"] as? Int, 1)
+        XCTAssertEqual(listed.first?["pending"] as? Int, 1, "b still waits")
+        XCTAssertEqual(items.count, 1, "only what was decided is listed to handle")
+
+        // Handled like any decision, nothing shipped; the request finishes once the rest is decided.
+        var result = try await board.handleReviewItem(request: "notes", item: "a", shippedTo: nil, keep: false)
+        XCTAssertNil(result["closed"])
+        text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+        XCTAssertEqual(Review.parse(text, folder: "f").items.first?.status, .acknowledged)
+        try write(file, try Review.applyDecision(text, itemID: "b", status: .acknowledged, by: "sil"))
+        let outcome = try await board.listReviews(state: "all", card: nil)
+        XCTAssertTrue((outcome.first?["outcome"] is NSNull), "all acknowledged: no outcome, so no actions")
+        result = try await board.handleReviewItem(request: "notes", item: "b", shippedTo: nil, keep: false)
+        XCTAssertNotNil(result["closed"])
+    }
+
     func testWaitReturnsEmptyWhenNothingIsDecidedAndKeepLeavesAFinishedRequest() async throws {
         _ = try await board.createReview(request: nil, card: nil, title: "Icons", question: nil, notes: nil, uploads: [upload("a")], agent: "claude")
         let waited = try await board.waitForReviews(card: nil, timeout: 1, interval: 1)

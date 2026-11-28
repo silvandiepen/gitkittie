@@ -100,6 +100,7 @@ private struct ReviewRequestActions: ViewModifier {
                 if waiting > 0 {
                     Button("Approve All Waiting Files (\(waiting))", systemImage: "checkmark") { decide(.approved) }
                     Button("Ask Changes on All Waiting Files", systemImage: "pencil") { decide(.changesRequested) }
+                    Button("Acknowledge All Waiting Files", systemImage: "eye") { decide(.acknowledged) }
                     Button("Reject All Waiting Files", systemImage: "xmark", role: .destructive) { decide(.rejected) }
                 }
                 if questions > 0 {
@@ -266,6 +267,7 @@ struct ReviewRequestRow: View {
         if s.approved > 0 { parts.append("\(s.approved) approved") }
         if s.changesRequested > 0 { parts.append("\(s.changesRequested) changes") }
         if s.rejected > 0 { parts.append("\(s.rejected) rejected") }
+        if s.acknowledged > 0 { parts.append("\(s.acknowledged) acknowledged") }
         if let questions = s.questionsDescription { parts.append(questions) }
         if s.checks > 0 { parts.append(s.pendingChecks > 0 ? "\(s.pendingChecks) of \(s.checks) check\(s.checks == 1 ? "" : "s") waiting" : "\(s.checks) check\(s.checks == 1 ? "" : "s")") }
         if parts.isEmpty || (parts.count == 1 && request.card != nil) { parts.append("\(s.items) item\(s.items == 1 ? "" : "s")") }
@@ -512,6 +514,8 @@ struct ReviewDetailView: View {
                 selectionAction("Approve", "checkmark", .green) { decideSelection(request, ids, .approved) }
                 selectionAction("Changes", "pencil", .orange) { commentOnSelection(request, ids, changes: true) }
                 selectionAction("Reject", "xmark", .red) { decideSelection(request, ids, .rejected) }
+                selectionAction("Seen", "eye", .teal) { decideSelection(request, ids, .acknowledged) }
+                    .accessibilityLabel("Acknowledge")
                 selectionAction("Waiting", "arrow.uturn.backward", .secondary) { decideSelection(request, ids, .pending) }
                     .accessibilityLabel("Back to Waiting")
                 selectionAction("Comment", "text.bubble", Theme.accent) { commentOnSelection(request, ids, changes: false) }
@@ -831,6 +835,7 @@ enum ReviewColor {
         case .approved: return .green
         case .rejected: return .red
         case .changesRequested: return .orange
+        case .acknowledged: return .teal
         }
     }
 
@@ -840,6 +845,7 @@ enum ReviewColor {
         case .approved: return "checkmark.circle.fill"
         case .rejected: return "xmark.circle.fill"
         case .changesRequested: return "pencil.circle.fill"
+        case .acknowledged: return "eye.circle.fill"
         }
     }
 }
@@ -988,7 +994,7 @@ private struct ReviewSlide: View {
                 badge("Not picked", "circle.slash", .gray)
             }
         } else if item.status != .pending {
-            badge(item.status.title, item.status == .approved ? "checkmark.circle.fill" : (item.status == .rejected ? "xmark.circle.fill" : "pencil.circle.fill"),
+            badge(item.status.title, ReviewColor.symbol(item.status),
                   ReviewColor.status(item.status))
         } else {
             // Not decided yet: said as plainly as a decision is, on the picture itself.
@@ -1038,6 +1044,7 @@ private struct ReviewSlide: View {
     }
 
     private var decisionButtons: some View {
+        VStack(spacing: 8) {
         HStack(spacing: 8) {
             if isChoice {
                 decisionButton(picked?.id == item.id ? "Picked" : "Pick This", "checkmark.circle.fill", .approved, tint: .green) {
@@ -1064,6 +1071,13 @@ private struct ReviewSlide: View {
                     }
                 } label: { Image(systemName: "ellipsis").frame(width: 32, height: 32) }
             }
+        }
+        // Seen, nothing to do: a decision without a response.
+        decisionButton("Acknowledge: seen, nothing to do", "eye", .acknowledged, tint: .teal) {
+            await model.decide(request, item: item, status: .acknowledged)
+            onDecided()
+        }
+        .accessibilityIdentifier("decideAcknowledge")
         }
         // Someone else's request: you can comment, not decide (the notice at the top says so).
         .disabled(model.isSaving || model.isReadOnly(request))
@@ -1140,6 +1154,7 @@ struct StatusChip: View {
         case .approved: return .green
         case .rejected: return .red
         case .changesRequested: return .orange
+        case .acknowledged: return .teal
         }
     }
 }
@@ -1186,7 +1201,7 @@ struct ReviewAssetView: View {
                     Label("View in 3D", systemImage: "arkit")
                         .font(.callout.weight(.semibold))
                         .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
+                        .themedBar(in: Capsule())
                 }
                 .padding(12)
             }

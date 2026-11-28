@@ -23,13 +23,13 @@ public enum ReviewOutcome: String, CaseIterable, Sendable, Codable {
         }
     }
 
-    /// The outcome one decision means for that entry's own actions; `nil` for pending.
+    /// The outcome one decision means for that entry's own actions; `nil` for pending and acknowledged (neither is an outcome).
     public init?(status: ReviewStatus) {
         switch status {
         case .approved: self = .accept
         case .changesRequested: self = .changes
         case .rejected: self = .reject
-        case .pending: return nil
+        case .pending, .acknowledged: return nil
         }
     }
 

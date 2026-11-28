@@ -148,10 +148,13 @@ struct ReviewFullScreenView: View {
                     .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
             }
             if let current {
+                VStack(spacing: 10) {
                 HStack(spacing: 10) {
                     decisionButton(current, isChoice(current, in: request) ? "Pick This" : "Approve", "checkmark", .approved, .green, "fullScreenApprove")
                     decisionButton(current, "Changes", "pencil", .changesRequested, .orange, "fullScreenChanges")
                     decisionButton(current, "Reject", "xmark", .rejected, .red, "fullScreenReject")
+                }
+                decisionButton(current, "Acknowledge: seen, nothing to do", "eye", .acknowledged, .teal, "fullScreenAcknowledge")
                 }
                 .disabled(model.isSaving || model.isReadOnly(request))
             }
