@@ -17,7 +17,7 @@ packages:
   # Provider REST transport types used by the UI (GitRepository, OAuth session).
   git-pont:
     url: https://github.com/silvandiepen/git-pont.git
-    branch: master
+    branch: feat/organization-listing
   # The shared board model + parsers (mirrors @gitkittie/gitkanban-core).
   GitKittieKit:
     path: ../../swift/GitKittieKit

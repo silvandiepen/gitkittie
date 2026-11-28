@@ -23,7 +23,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../GitKittieKit"),
-        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "master")
+        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "feat/organization-listing")
     ],
     targets: [
         // The agent guide's prose is compiled into the binary (`PackageResources.AgentGuide_md`):
@@ -37,13 +37,14 @@ let package = Package(
                 "GitKittieKit",
                 "TasksAgentTools",
                 .product(name: "GitPontCore", package: "git-pont"),
+                .product(name: "GitPontKeychain", package: "git-pont"),
                 .product(name: "GitPontGitHub", package: "git-pont"),
                 .product(name: "GitPontGitLab", package: "git-pont")
             ]
         ),
         .testTarget(
             name: "GitKanbanKitTests",
-            dependencies: ["GitKanbanKit", "GitKittieKit", "TasksAgentTools", "TasksCLIKit"]
+            dependencies: ["GitKanbanKit", "GitKittieKit", "TasksAgentTools", "TasksCLIKit", .product(name: "GitPontCore", package: "git-pont"), .product(name: "GitPontGitHub", package: "git-pont")]
         )
     ]
 )

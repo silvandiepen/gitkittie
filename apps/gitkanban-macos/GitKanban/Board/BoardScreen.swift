@@ -104,6 +104,10 @@ struct BoardScreen: View {
                     Text("This folder has no cards in any lane. If the board lives in another folder, pick it with Browse Boards… in the sidebar.")
                 }
             } actions: {
+                if model.boardHasNoLanes, model.activeRepo?.kind.isFolder == false {
+                    Button("Set Up a Board Here") { Task { await model.setUpBoardHere() } }
+                        .buttonStyle(.borderedProminent)
+                }
                 if let betterFolder {
                     Button("Use \(betterFolder) Instead") { Task { await model.moveOpenBoard(to: betterFolder) } }
                         .buttonStyle(.borderedProminent)

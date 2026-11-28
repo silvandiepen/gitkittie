@@ -5,8 +5,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/silvandiepen/git-pont.git",
       "state" : {
-        "branch" : "master",
-        "revision" : "3fad7d8d8fb341177c7fb26328aa0a525db1b958"
+        "branch" : "feat/organization-listing",
+        "revision" : "202516f52024b7cc0e227b37e194d491abf4bb47"
       }
     },
     {
