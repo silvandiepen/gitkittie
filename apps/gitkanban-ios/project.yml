@@ -92,6 +92,10 @@ targets:
         NSLocalNetworkUsageDescription: GitKanban looks for folder servers on your Mac so you can add one without typing its address.
         NSBonjourServices:
           - _gitkanban._tcp
+        # The mic button next to a task's text (GITKITTIE-140). Recognition is on the phone when
+        # the language supports it; nothing is recorded or kept.
+        NSSpeechRecognitionUsageDescription: Tasks turns what you say into the text of a task. Recognition happens on your iPhone when your language supports it.
+        NSMicrophoneUsageDescription: Tasks listens while you dictate a task. The audio is not recorded or kept.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           # A browser check's page can be plain http:// on a tailnet (ReviewSpec § 3.5): web

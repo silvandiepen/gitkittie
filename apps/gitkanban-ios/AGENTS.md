@@ -33,6 +33,9 @@ Actions, browser checks, `for` and due dates (GITKITTIE-136): `GitKanban/Review/
 full-screen check with its checklist in a sheet, "When decided"), shared parts in `swift/TasksUI`. `UITests/ReviewActionsCheckUITests`
 needs `scripts/seed-review-actions-fixture.sh <simulator-udid>` first (a fresh seed per run: the tests decide). Decision 21 in the
 Mac app's `docs/decisions/TASKS-21.md`.
+Quick Create, the Add menu, dictation and accept-or-reject suggestions (GITKITTIE-140 … 143, 150, 152, 154): decision
+`TASKS-22` in the Mac app's `docs/decisions/`; `UITests/AddTaskMenuUITests`. A model draft is a `DraftSuggestionSet`, never written
+into the form until accepted.
 The home-screen name is **Tasks** (GITKITTIE-013 tracks the rest of the rename).
 
 ## Share extension and shared storage

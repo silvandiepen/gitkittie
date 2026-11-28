@@ -48,7 +48,11 @@ via `RemoteBoardStore` + `BoardFileSource` — it does not fork the schema.
 | Share to Tasks | Share a screenshot/photo from any app; also an "Add to Tasks" action | Done | `ShareExtension/`, `ActionExtension/`; App Group `group.app.hakobs.gitkanban`; confirmed on a device |
 | Pick project and task | Last used project suggested; new task or add to an existing one | Done | `ShareModel`, `ShareFlowTests` |
 | Image markup | Select a region, comment on it, quick suggestions incl. the text found in the region | Done | `Shared/AnnotationEditor.swift`, `ImageTextReader` (Vision OCR) |
-| Auto draft | Title, description, type and priority drafted from the image and comments; "Enhance" redrafts | Done | `ImageTaskDrafter`, `AIPontMagic.generateTickets(…images:)`; needs a model (below) |
+| Auto draft | Title, description, type and priority suggested from the image and comments; "Enhance" suggests again. Each is accepted or rejected, nothing is written until accepted (GITKITTIE-152) | Done | `ImageTaskDrafter`, `AIPontMagic.generateTickets(…images:)`; needs a model (below) |
+| Quick Create images | Add images in Quick Create; they are read with the text and attached to the tasks it makes (GITKITTIE-143) | Done | `ImageTaskDrafter.generate` |
+| Quick Create loader | "Create All" shows a loader and is disabled while it writes (GITKITTIE-141) | Done | `AppModel.isCreatingGeneratedTickets` |
+| Add menu | "+" (hold) and the lane's "Add task" offer New Task and Quick Create (GITKITTIE-142, 150) | Done | `swift/TasksUI/AddTaskMenu.swift` |
+| Dictation | Mic button beside the title, description and Quick Create text (GITKITTIE-140); the keyboard mic works everywhere | Done | `SpeechDictation`, `DictationButton` |
 | On-device AI | Apple Foundation Models; text only, works from OCR text and image labels | Done | `OnDeviceAI.swift`, `OnDeviceAITests`; Apple Intelligence devices only |
 | Cloud vision | OpenAI, Anthropic or Gemini with the user's key; the image is sent | Done | Request shapes tested; no live provider call verified |
 | Device details | Model, iOS version, screen size, appearance, text size added to the task | Done | `Shared/DeviceDetails.swift`; can be switched off per share |
