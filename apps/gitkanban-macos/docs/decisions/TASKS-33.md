@@ -10,8 +10,11 @@ status: accepted
 ## Decision
 
 The iOS share extension persists card and attachment writes to the existing App Group outbox,
-then submits the app's network-required BGProcessingTask so the host app can reconcile and
-drain that durable queue after the extension ends. The extension also makes its existing
+then submits the app's background refresh request (`app.hakobs.gitkanban.sync`, a
+`BGAppRefreshTaskRequest`) so the host app can reconcile and drain that durable queue after the
+extension ends. It is an app refresh, not a processing task, because the app handles it with
+SwiftUI's `.backgroundTask(.appRefresh:)`, which has no processing variant; registering a
+processing task through UIKit for the same identifier as well would crash at launch. The extension also makes its existing
 best-effort immediate send while its execution window remains available. Background scheduling is
 opportunistic; the app must continue to flush on launch, foreground and network recovery.
 
@@ -28,8 +31,8 @@ reconstruct provider requests or upload URLs itself.
 
 ## Rationale
 
-Scheduling processing uses the existing app-owned outbox and provider transport and does not
-duplicate host-specific networking. iOS controls when processing runs, so physical-device
+Scheduling the refresh uses the existing app-owned outbox and provider transport and does not
+duplicate host-specific networking. iOS controls when the refresh runs, so physical-device
 verification is still needed and this mechanism does not promise delivery within a fixed minute.
 
 ## Status
