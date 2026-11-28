@@ -115,20 +115,12 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
     /// Create or overwrite a file with raw bytes in one commit (for binary attachments).
     func writeData(path: String, data: Data, message: String) async throws {
         let reference = GitFileReference(repository: repository, path: full(path), ref: ref)
-        func change(replacing version: GitRemoteVersion?) -> GitFileChange {
-            GitFileChange(reference: reference, content: data, message: message, targetBranch: ref,
-                          expectedVersion: version, allowBlindOverwrite: true)
-        }
         try await described(path, "save") {
-            do {
-                // Most writes create a file, so try without a version first.
-                _ = try await provider.commitFile(change(replacing: nil), context: context)
-            } catch GitPontError.conflict {
-                // The file exists: GitHub rejects an update that does not name the blob
-                // it replaces. Look the current version up and send it.
-                guard let current = try? await provider.readFile(reference, context: context).version else { throw GitPontError.conflict(GitConflict(reference: reference)) }
-                _ = try await provider.commitFile(change(replacing: current), context: context)
-            }
+            // Provider-specific lookup behavior belongs in git-pont. In particular,
+            // GitHub needs the current blob SHA for an overwrite.
+            let change = GitFileChange(reference: reference, content: data, message: message, targetBranch: ref,
+                                       expectedVersion: nil, allowBlindOverwrite: true)
+            _ = try await provider.commitFile(change, context: context)
         }
     }
 
