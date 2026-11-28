@@ -1,5 +1,7 @@
 import XCTest
 import GitKittieKit
+import GitPontCore
+import GitPontGitHub
 @testable import GitKanbanKit
 
 @MainActor
@@ -31,5 +33,25 @@ final class ReviewMigrationTests: XCTestCase {
 
         XCTAssertEqual(requests.map(\.id), ["new"])
         XCTAssertEqual(requests.first?.sourceHint, .primary)
+    }
+
+    func testLegacyRequestsUseTheirOwnOutboxAndOnlyTheSharedTasksRepository() throws {
+        let model = AppModel()
+        let shared = AddedRepo(namespace: "silvandiepen", name: "tasks", branch: "main", isPrivate: true)
+        let other = AddedRepo(namespace: "example", name: "tasks", branch: "main", isPrivate: true)
+        model.addedRepos = [shared, other]
+        model.connection = ProviderConnection(choice: .github, instance: .github,
+                                              provider: GitHubProvider(httpClient: UncachedHTTPClient()),
+                                              token: "test-token", login: "sil")
+        var request = Review.parse("---\nid: legacy\n---\n", folder: "Board/review/legacy")
+        request.origin = shared.id
+        request.sourceHint = .projectAssets
+
+        let source = try XCTUnwrap(model.reviewSource(for: request) as? OutboxSource)
+        XCTAssertEqual(source.repoKey, AppModel.legacyReviewRepoKey)
+        XCTAssertTrue(source.webURL(forPath: request.path)?.path.contains("/silvandiepen/project-assets/") == true)
+
+        request.origin = other.id
+        XCTAssertNil(model.reviewSource(for: request))
     }
 }

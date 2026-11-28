@@ -576,7 +576,11 @@ public final class AppModel {
     private func makeSource(for repo: AddedRepo) -> (any BoardWritable)? {
         if repo.kind.isFolder { return folderSource(for: repo) }
         guard let remote = remoteSource(for: repo) else { return nil }
-        return OutboxSource(base: remote, outbox: outbox, repoKey: repo.id, branch: repo.branch, cache: readCache) { [weak self] in
+        return outboxSource(base: remote, repoKey: repo.id, branch: repo.branch)
+    }
+
+    func outboxSource(base: any BoardWritable, repoKey: String, branch: String) -> OutboxSource {
+        OutboxSource(base: base, outbox: outbox, repoKey: repoKey, branch: branch, cache: readCache) { [weak self] in
             Task { @MainActor in self?.outboxDidChange() }
         }
     }

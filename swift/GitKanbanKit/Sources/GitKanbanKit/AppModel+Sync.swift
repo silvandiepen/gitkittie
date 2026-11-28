@@ -44,6 +44,7 @@ extension AppModel {
         let repos = addedRepos
         let sent = await outbox.flush(
             resolve: { [weak self] key in
+                if key == Self.legacyReviewRepoKey { return await self?.legacyReviewRemoteSource() }
                 guard let repo = repos.first(where: { $0.id == key }) else { return nil }
                 return await self?.remoteSource(for: repo)
             },

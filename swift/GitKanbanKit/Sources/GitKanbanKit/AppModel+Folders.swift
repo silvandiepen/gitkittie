@@ -208,13 +208,22 @@ extension AppModel {
         }
     }
 
-    func projectAssetsReviewSource(for repo: AddedRepo) -> GitPontFileSource? {
+    static let legacyReviewRepoKey = "legacy-review|silvandiepen/project-assets"
+    private static let legacyReviewBranch = "main"
+
+    func projectAssetsReviewSource(for repo: AddedRepo) -> OutboxSource? {
         // This migration belongs to the shared Tasks repository. Other boards may use
         // the same project names but must never read or write these legacy requests.
         guard repo.kind == .provider, repo.fullName.lowercased() == "silvandiepen/tasks",
-              let connection, connection.instance == .github else { return nil }
+              let remote = legacyReviewRemoteSource() else { return nil }
+        return outboxSource(base: remote, repoKey: Self.legacyReviewRepoKey, branch: Self.legacyReviewBranch)
+    }
+
+    func legacyReviewRemoteSource() -> GitPontFileSource? {
+        guard let connection, connection.instance == .github else { return nil }
         return GitPontFileSource(provider: connection.provider, instance: connection.instance,
-                                 owner: repo.namespace, repo: "project-assets", branch: "main", token: connection.token)
+                                 owner: "silvandiepen", repo: "project-assets", branch: Self.legacyReviewBranch,
+                                 token: connection.token)
     }
 
     /// A request in its current state, wherever it was loaded (the open board or the inbox).
