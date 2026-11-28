@@ -10,14 +10,16 @@ struct RootView: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        if model.isRestoring {
-            SplashView()
-        } else if model.isDemo {
-            NavigationStack { if model.isShowingDocs { DocsScreen() } else { BoardScreen() } }
-        } else if !model.hasHome {
-            ConnectView()
-        } else {
-            WorkspaceSplit()
+        Group {
+            if model.isRestoring {
+                SplashView()
+            } else if model.isDemo {
+                NavigationStack { if model.isShowingDocs { DocsScreen() } else { BoardScreen() } }
+            } else if !model.hasHome {
+                ConnectView()
+            } else {
+                WorkspaceSplit()
+            }
         }
         .alert("Turn on instant review notifications?", isPresented: Binding(
             get: { model.shouldOfferReviewPushForAddedRepo },
