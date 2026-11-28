@@ -12,8 +12,9 @@ extension AppModel {
     public func openFiles(_ urls: [URL]) async -> Int {
         // Read now: the sandbox lets the app read a file it was asked to open, and a large
         // HEIC is re-encoded, so it is read off the main thread.
+        let keepOriginals = defaults.bool(forKey: "gitkanban.keepOriginalImages")
         let images = await Task.detached(priority: .userInitiated) {
-            urls.compactMap { TaskImage.from(fileURL: $0) }
+            urls.compactMap { TaskImage.from(fileURL: $0, keepOriginals: keepOriginals) }
         }.value
         guard !images.isEmpty else {
             errorMessage = urls.count == 1

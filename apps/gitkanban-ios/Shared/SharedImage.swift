@@ -6,7 +6,7 @@ import UIKit
 /// Mac uses too; this adds the small preview the iPhone's lists show.
 struct SharedImage: Identifiable {
     var image: TaskImage
-    let thumbnail: UIImage?
+    var thumbnail: UIImage?
 
     init(image: TaskImage, thumbnail: UIImage?) {
         self.image = image
@@ -19,6 +19,7 @@ struct SharedImage: Identifiable {
 
     var id: TaskImage.ID { image.id }
     var data: Data { image.data }
+    var sizeDescription: String { ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file) }
     var fileExtension: String { image.fileExtension }
     var annotations: [ImageAnnotation] {
         get { image.annotations }
@@ -29,8 +30,8 @@ struct SharedImage: Identifiable {
 
     /// Load every image from the share sheet's item providers, in order.
     @MainActor
-    static func load(from providers: [NSItemProvider]) async -> [SharedImage] {
-        await TaskImage.load(from: providers).map { SharedImage(image: $0, thumbnail: downsampled($0.data, maxPixel: 480)) }
+    static func load(from providers: [NSItemProvider], keepOriginals: Bool = false) async -> [SharedImage] {
+        await TaskImage.load(from: providers, keepOriginals: keepOriginals).map { SharedImage(image: $0, thumbnail: downsampled($0.data, maxPixel: 480)) }
     }
 
     /// A downsampled copy: the extension has a tight memory budget, so the full image is

@@ -74,11 +74,11 @@ final class ImageTaskTests: XCTestCase {
     }
 
     /// A white image of the given size, encoded as `type`.
-    private func image(width: Int = 200, height: Int = 100, as type: UTType = .png) throws -> Data {
+    private func image(width: Int = 200, height: Int = 100, as type: UTType = .png, transparent: Bool = false) throws -> Data {
         let context = try XCTUnwrap(CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: transparent ? 0.5 : 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         return try XCTUnwrap(TaskImage.encode(try XCTUnwrap(context.makeImage()), as: type))
     }
@@ -124,27 +124,27 @@ final class ImageTaskTests: XCTestCase {
         let app = try await openBoard()
         let png = try image()
         let shot = try XCTUnwrap(TaskImage.from(png))
-        XCTAssertEqual(shot.fileExtension, "png")
+        XCTAssertEqual(shot.fileExtension, "jpg")
         let lane = try XCTUnwrap(app.laneForDroppedImages(onLaneID: "in-progress"))
 
         let result = await app.createTask(fromImages: [shot], title: "Login button is cut off", lane: lane,
                                           notes: "Seen on the sign-in screen.", at: stamp("20261125-101500"))
         let made = try XCTUnwrap(result)
         XCTAssertEqual(made.cardID, "MORROW-002")
-        XCTAssertEqual(made.attached, ["screenshot-20261125-101500.png"])
+        XCTAssertEqual(made.attached, ["screenshot-20261125-101500.jpg"])
         XCTAssertEqual(made.failed, 0)
 
         let card = try String(contentsOf: root.appendingPathComponent(
             "Tasks/Morrow/2. In Progress/MORROW-002-login-button-is-cut-off.md"), encoding: .utf8)
         XCTAssertTrue(card.contains("status: in-progress"))
         XCTAssertTrue(card.contains("Seen on the sign-in screen."))
-        // Unmarked and small: the file is the dropped image, byte for byte.
-        let stored = root.appendingPathComponent("Tasks/Morrow/attachments/MORROW-002/screenshot-20261125-101500.png")
-        XCTAssertEqual(try Data(contentsOf: stored), png)
+        // Unmarked and small: it is recompressed, without changing its pixel dimensions.
+        let stored = root.appendingPathComponent("Tasks/Morrow/attachments/MORROW-002/screenshot-20261125-101500.jpg")
+        XCTAssertNotEqual(try Data(contentsOf: stored), png)
         XCTAssertTrue(app.attachmentCardIDs.contains("MORROW-002"), "the card shows its paperclip at once")
         let card002 = try XCTUnwrap(app.allCards.first { $0.fields.id == "MORROW-002" })
         let listed = await app.attachments(for: card002)
-        XCTAssertEqual(listed.map(\.name), ["screenshot-20261125-101500.png"])
+        XCTAssertEqual(listed.map(\.name), ["screenshot-20261125-101500.jpg"])
     }
 
     func testSeveralImagesWithMarksMakeOneCardWithNumberedFilesAndTheMarksListed() async throws {
@@ -159,13 +159,13 @@ final class ImageTaskTests: XCTestCase {
         let result = await app.createTask(fromImages: [first, second], title: "  ", lane: lane,
                                           at: stamp("20261125-101500"))
         let made = try XCTUnwrap(result)
-        XCTAssertEqual(made.attached, ["screenshot-20261125-101500-1.png", "screenshot-20261125-101500-2.jpg"])
+        XCTAssertEqual(made.attached, ["screenshot-20261125-101500-1.jpg", "screenshot-20261125-101500-2.jpg"])
         let card = try String(contentsOf: root.appendingPathComponent(
             "Tasks/Morrow/1. To do/MORROW-002-save-does-nothing.md"), encoding: .utf8)
         XCTAssertNotNil(card.range(of: #"\ntitle: "?Save does nothing"?\n"#, options: .regularExpression), card)
         XCTAssertTrue(card.contains("## Annotations\n\nScreenshot 1:\n1. Save does nothing"))
         // The marked image is stored with the mark drawn on it, so it is not the original.
-        let marked = try Data(contentsOf: root.appendingPathComponent("Tasks/Morrow/attachments/MORROW-002/screenshot-20261125-101500-1.png"))
+        let marked = try Data(contentsOf: root.appendingPathComponent("Tasks/Morrow/attachments/MORROW-002/screenshot-20261125-101500-1.jpg"))
         XCTAssertNotEqual(marked, first.data)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(
             "Tasks/Morrow/attachments/MORROW-002/screenshot-20261125-101500-2.jpg").path))
@@ -193,18 +193,18 @@ final class ImageTaskTests: XCTestCase {
         XCTAssertTrue(TaskImage.canLoad(from: providers))
         let images = await TaskImage.load(from: providers)
         XCTAssertEqual(images.count, 1)
-        XCTAssertEqual(images.first?.fileExtension, "png")
-        XCTAssertEqual(images.first?.data, png)
+        XCTAssertEqual(images.first?.fileExtension, "jpg")
+        XCTAssertNotEqual(images.first?.data, png, "Default attachment preparation re-encodes selected images")
     }
 
-    func testImageDataFromAnotherAppIsKeptAsPNGOrMadeJPEG() async throws {
+    func testImageDataFromAnotherAppIsCompressedAndMadeClientCompatible() async throws {
         let png = try image()
         let tiff = try image(as: .tiff)
         let pngProvider = NSItemProvider(item: png as NSData, typeIdentifier: UTType.png.identifier)
         let tiffProvider = NSItemProvider(item: tiff as NSData, typeIdentifier: UTType.tiff.identifier)
         let images = await TaskImage.load(from: [pngProvider, tiffProvider])
-        XCTAssertEqual(images.map(\.fileExtension), ["png", "jpg"])
-        XCTAssertEqual(images.first?.data, png)
+        XCTAssertEqual(images.map(\.fileExtension), ["jpg", "jpg"])
+        XCTAssertNotEqual(images.first?.data, png)
         let source = try XCTUnwrap(CGImageSourceCreateWithData(images[1].data as CFData, nil))
         XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.jpeg.identifier)
         XCTAssertEqual(images[1].pixelSize, CGSize(width: 200, height: 100))
@@ -231,9 +231,9 @@ final class ImageTaskTests: XCTestCase {
         let providers = [untypedPNG, dynamicJPEG, fileWithoutExtension, untypedText, fileThatIsNotAnImage]
         XCTAssertTrue(TaskImage.canLoad(from: [untypedPNG]))
         let images = await TaskImage.load(from: providers)
-        XCTAssertEqual(images.map(\.fileExtension), ["png", "jpg", "png"])
-        XCTAssertEqual(images.first?.data, png)
-        XCTAssertEqual(images.last?.data, png)
+        XCTAssertEqual(images.map(\.fileExtension), ["jpg", "jpg", "jpg"])
+        XCTAssertNotEqual(images.first?.data, png)
+        XCTAssertEqual(images.first?.data, images.last?.data)
     }
 
     func testOnlyPublicDataAndDynamicTypesCountAsUntyped() {
@@ -242,6 +242,27 @@ final class ImageTaskTests: XCTestCase {
         for described in ["public.png", "public.plain-text", "public.url", "public.file-url", "com.adobe.pdf", "public.zip-archive"] {
             XCTAssertFalse(TaskImage.isUntyped(described), described)
         }
+    }
+
+    func testDefaultPreparationDownscalesAndKeepOriginalsPreservesSourceBytes() throws {
+        let original = try image(width: 3_000, height: 1_500, as: .jpeg)
+        let prepared = try XCTUnwrap(TaskImage.from(original))
+        XCTAssertEqual(prepared.fileExtension, "jpg")
+        XCTAssertEqual(prepared.pixelSize, CGSize(width: 2_048, height: 1_024))
+        XCTAssertLessThan(prepared.data.count, original.count)
+
+        let preserved = try XCTUnwrap(TaskImage.from(original, keepOriginals: true))
+        XCTAssertEqual(preserved.data, original)
+        XCTAssertEqual(preserved.pixelSize, CGSize(width: 3_000, height: 1_500))
+
+        let transparentPNG = try image(transparent: true)
+        XCTAssertEqual(try XCTUnwrap(TaskImage.from(transparentPNG)).fileExtension, "png")
+    }
+
+    func testCroppingUsesNormalizedTopLeftCoordinates() throws {
+        let source = try XCTUnwrap(TaskImage.from(image(width: 400, height: 200)))
+        let cropped = try XCTUnwrap(source.cropped(to: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)))
+        XCTAssertEqual(cropped.pixelSize, CGSize(width: 200, height: 100))
     }
 
     func testPlainTextIsNotAnImageDrop() {
@@ -253,7 +274,7 @@ final class ImageTaskTests: XCTestCase {
     /// The box is drawn where it was marked: near the top of the image, not mirrored to
     /// the bottom (Core Graphics counts from the bottom; marks from the top).
     func testMarksAreDrawnUprightWhereTheyWereMade() throws {
-        var shot = try XCTUnwrap(TaskImage.from(try image(width: 400, height: 400)))
+        var shot = try XCTUnwrap(TaskImage.from(try image(width: 400, height: 400, transparent: true)))
         shot.annotations = [ImageAnnotation(rect: CGRect(x: 0.25, y: 0.1, width: 0.5, height: 0.2), comment: "")]
         let file = shot.attachment()
         XCTAssertEqual(file.fileExtension, "png")

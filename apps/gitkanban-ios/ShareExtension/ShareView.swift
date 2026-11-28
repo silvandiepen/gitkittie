@@ -11,6 +11,7 @@ struct ShareView: View {
 
     /// The image open in the annotation editor.
     @State private var annotating: SharedImage.ID?
+    @State private var cropTarget: SharedImage?
     /// The board panel is open.
     @State private var choosingBoard = false
     @Environment(\.colorScheme) private var colorScheme
@@ -54,6 +55,16 @@ struct ShareView: View {
         }
         .sheet(item: annotatingBinding, onDismiss: { Task { await share.annotationsChanged() } }) { $image in
             AnnotationEditor(image: $image, foundIssues: share.foundIssues)
+        }
+        .sheet(item: $cropTarget) { image in
+            if let thumbnail = image.thumbnail {
+                ImageCropSheet(image: thumbnail) { rect in
+                    guard let cropped = image.image.cropped(to: rect),
+                          let index = share.images.firstIndex(where: { $0.id == image.id }) else { return }
+                    share.images[index].image = cropped
+                    share.images[index].thumbnail = SharedImage.downsampled(cropped.data, maxPixel: 480)
+                }
+            }
         }
         .safeAreaInset(edge: .bottom) {
             if share.phase == .saving { sendingBar }
@@ -193,10 +204,16 @@ struct ShareView: View {
                                     .frame(height: 160)
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
                                     .overlay(alignment: .bottomTrailing) { annotateBadge(count: image.annotations.count) }
+                                    .overlay(alignment: .bottomLeading) {
+                                        Text(image.sizeDescription).font(.caption2.weight(.medium))
+                                            .padding(.horizontal, 6).padding(.vertical, 4)
+                                            .background(.regularMaterial, in: Capsule()).padding(6)
+                                    }
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Mark up image")
                             .accessibilityIdentifier("annotateButton")
+                            .contextMenu { Button("Crop Image…", systemImage: "crop") { cropTarget = image } }
                         }
                     }
                 }
@@ -280,11 +297,16 @@ struct ShareView: View {
     }
 
     private func annotateBadge(count: Int) -> some View {
-        Label(count == 0 ? "Mark up" : "\(count)", systemImage: "pencil.tip.crop.circle")
+        ViewThatFits(in: .horizontal) {
+            Label(count == 0 ? "Mark up" : "\(count) marks", systemImage: "pencil.tip.crop.circle")
+                .lineLimit(1).minimumScaleFactor(0.8)
+            Image(systemName: "pencil.tip.crop.circle")
+        }
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(.regularMaterial, in: Capsule())
             .padding(6)
+            .accessibilityLabel(count == 0 ? "Mark up image" : "\(count) marks")
     }
 }
 
