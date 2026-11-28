@@ -162,6 +162,7 @@ extension AppModel {
     /// Open a task picked in All Tasks: its board, with the task selected.
     public func openTask(_ task: BoardTasks.OpenTask, on tasks: BoardTasks) async {
         isShowingAllTasks = false
+        isShowingAgentUpdates = false
         isShowingReviews = false
         isShowingDocs = false
         if activeRepo?.id != tasks.repo.id || activeBoardFolder != tasks.board.folder {

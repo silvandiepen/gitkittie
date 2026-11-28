@@ -203,9 +203,13 @@ public final class AppModel {
     public var isShowingDocs = false
     /// The detail pane shows the tasks of every board instead of one board.
     public var isShowingAllTasks = false
+    public var isShowingAgentUpdates = false
     /// The open tasks of each board in the sidebar (see `loadAllTasks`).
     public var allTasks: [BoardTasks] = []
     public var isLoadingAllTasks = false
+    public var agentUpdates: [BoardAgentUpdate] = []
+    public var boardProgress: [BoardProgressSummary] = []
+    public var isLoadingAgentUpdates = false
     /// New boards found next to the ones in the sidebar, waiting for a yes or no.
     public var boardSuggestions: [BoardSuggestion] = []
     /// A task to select once its board is on screen (picked in All Tasks).

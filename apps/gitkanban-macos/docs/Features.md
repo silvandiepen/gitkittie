@@ -97,6 +97,14 @@ Per-card history comes from `git log --follow` on the file — "who moved this a
 The shared engine exposes `fileHistory(at:file:limit:)`, and the app surfaces it in a **history
 sheet**. Engine: **Exists**. App view: **Exists**.
 
+### Agent updates
+Agents append one JSON entry per file under `<board>/updates/<YYYY-MM-DD>/`, so concurrent
+updates never rewrite the same file. The Mac sidebar and iOS home surface a cross-board feed with
+board, agent and kind filters, plus per-board lane counts and the latest update for each active
+card. Card ids open their task. Agents post through `post_update` or `tasks update-post`; a question
+also creates a Review question, and question/blocked notifications follow the existing settings.
+**Exists.** See [Decision TASKS-23](./decisions/TASKS-23.md).
+
 ### Filters, search, list view, multi-select
 - **Filters** by assignee / priority / type (`FilterBar`). **Exists.**
 - **Full-text search** across cards (`SearchSheet`, ⌘F). **Exists.**

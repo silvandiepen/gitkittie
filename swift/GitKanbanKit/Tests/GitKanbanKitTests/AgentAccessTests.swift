@@ -192,7 +192,7 @@ final class AgentAccessTests: XCTestCase {
         let (_, listed) = try await post(["jsonrpc": "2.0", "id": 2, "method": "tools/list"])
         let tools = try XCTUnwrap((listed["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         XCTAssertEqual(Set(tools.compactMap { $0["name"] as? String }),
-                       ["list_boards", "create_board", "get_board", "get_board_rules", "list_cards", "get_card", "create_card", "update_card", "claim_card", "attach_file",
+                       ["list_boards", "create_board", "get_board", "get_board_rules", "list_cards", "get_card", "create_card", "update_card", "claim_card", "post_update", "attach_file",
                         "list_reviews", "create_review", "handle_review_item", "close_review", "wait_for_reviews", "get_review_file", "list_docs", "get_doc", "search_docs", "write_doc", "delete_doc", "get_agent_guide"])
         for tool in tools {
             // Every schema must have parsed as a JSON Schema object, not fallen back.
@@ -422,5 +422,21 @@ final class AgentAccessTests: XCTestCase {
         let handled = try await call("handle_review_item", ["board": "Pets", "request": "food", "item": "food"])
         XCTAssertFalse(handled.isError, handled.text)
         XCTAssertEqual(try object(handled.text)["closed"] as? Int, 1)
+    }
+
+    func testPostUpdateOverMCPWritesAnAppendOnlyFileAndLinksQuestionReview() async throws {
+        let progress = try await call("post_update", ["board": "Pets", "agent": "codex", "kind": "progress", "card": "PETS-007", "text": "Parser milestone reached."])
+        XCTAssertFalse(progress.isError, progress.text)
+        let progressValue = try object(progress.text)
+        let path = try XCTUnwrap(progressValue["path"] as? String)
+        XCTAssertTrue(path.hasPrefix("Pets/updates/"))
+        XCTAssertEqual(try AgentUpdateFormat.decode(Data(contentsOf: root.appendingPathComponent(path))).text, "Parser milestone reached.")
+
+        let question = try await call("post_update", ["board": "Pets", "agent": "codex", "kind": "question", "card": "PETS-007", "text": "Which lane should own this follow-up?"])
+        XCTAssertFalse(question.isError, question.text)
+        let value = try object(question.text)
+        XCTAssertEqual(value["kind"] as? String, "question")
+        let reviewID = try XCTUnwrap(value["review"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("Pets/review/\(reviewID)/review.md").path))
     }
 }

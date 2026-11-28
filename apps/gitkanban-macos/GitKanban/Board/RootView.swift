@@ -102,6 +102,7 @@ private struct WorkspaceSplit: View {
 
     private static let reviewsKey = "@reviews"
     private static let allKey = "@all"
+    private static let updatesKey = "@updates"
     /// Repositories folded shut in the sidebar, by id.
     @AppStorage("sidebarFoldedRepos") private var foldedRepos = ""
 
@@ -214,6 +215,7 @@ private struct WorkspaceSplit: View {
     /// is shown (its Tasks, Docs, Reviews or a product) — both rows stay selected — or All
     /// Tasks, or Reviews across boards.
     private var selectedKeys: Set<String> {
+        if model.isShowingAgentUpdates { return [Self.updatesKey] }
         if model.isShowingAllTasks { return [Self.allKey] }
         guard let board = selectionKey else { return model.isShowingReviews ? [Self.reviewsKey] : [] }
         if model.isShowingReviews {
@@ -239,6 +241,8 @@ private struct WorkspaceSplit: View {
     }
 
     private func select(_ key: String) {
+        if key == Self.updatesKey { model.isShowingAgentUpdates = true; model.isShowingAllTasks = false; model.isShowingReviews = false; model.isShowingDocs = false; return }
+        model.isShowingAgentUpdates = false
         if key == Self.allKey { model.isShowingReviews = false; model.isShowingDocs = false; model.isShowingAllTasks = true; return }
         model.isShowingAllTasks = false
         if key == Self.reviewsKey { model.reviewsFocusBoard = nil; model.isShowingDocs = false; model.isShowingReviews = true; return }
@@ -376,6 +380,8 @@ private struct WorkspaceSplit: View {
     @ViewBuilder private var detail: some View {
         if model.isShowingAllTasks {
             AllTasksScreen()
+        } else if model.isShowingAgentUpdates {
+            AgentUpdatesView()
         } else if model.isShowingReviews {
             ReviewsScreen()
         } else if model.isShowingDocs, model.activeRepo != nil {
@@ -403,6 +409,9 @@ private struct WorkspaceSplit: View {
                     topRow("All Tasks", "tray.full", tint: .accentColor, count: model.allTasksCount)
                         .tag(Self.allKey)
                         .accessibilityIdentifier("sidebarAllTasks")
+                    topRow("Updates", "bubble.left.and.bubble.right", tint: .accentColor, count: model.agentUpdates.count)
+                        .tag(Self.updatesKey)
+                        .accessibilityIdentifier("sidebarUpdates")
                     // Every board's review requests in one place.
                     topRow("Reviews", model.pendingReviewTotal > 0 ? "checkmark.seal.fill" : "checkmark.seal",
                            tint: .orange, count: model.pendingReviewTotal)
