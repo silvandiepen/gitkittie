@@ -1,5 +1,12 @@
 import Foundation
 
+/// An error that must stop a board load instead of reading as an empty folder — a
+/// provider's rate limit, say. Any other listing failure (most often a lane folder that
+/// does not exist yet, since git keeps no empty folders) still reads as "no cards here".
+public protocol BoardLoadHaltingError: Error {
+    var haltsBoardLoad: Bool { get }
+}
+
 /// A source that can list every file under a folder in one request. Returning `nil`
 /// means the source cannot do that here or the provider truncated the result.
 public protocol TreeListingSource: BoardFileSource {
@@ -143,7 +150,7 @@ public enum RemoteBoardStore {
         }
 
         var uncategorised: [Card] = []
-        let subEntries = try await source.list(project.folder)
+        let subEntries = try await listIfPresent(source, project.folder)
         for entry in subEntries where entry.kind == .directory {
             guard !entry.name.hasPrefix("."), !laneFolders.contains(entry.name), entry.name != "attachments", entry.name != "docs", entry.name != Review.defaultReviewPath else { continue }
             uncategorised += try await loadCards(source: source, dir: entry.path, fieldSource: effective.fieldSource)
@@ -235,7 +242,7 @@ public enum RemoteBoardStore {
         try await withThrowingTaskGroup(of: (String, [String]).self) { group -> BoardListing in
             for lane in lanes {
                 group.addTask {
-                    let entries = try await source.list(join(folder, lane.folder))
+                    let entries = try await listIfPresent(source, join(folder, lane.folder))
                     let files = entries.filter {
                         $0.kind == .file && $0.name.hasSuffix(".md") && $0.name != "README.md" && !$0.name.hasPrefix("00-")
                     }.map(\.name)
@@ -270,7 +277,7 @@ public enum RemoteBoardStore {
         knownEntries: [BoardFileEntry]? = nil
     ) async throws -> [Card] {
         let entries: [BoardFileEntry]
-        if let knownEntries { entries = knownEntries } else { entries = try await source.list(dir) }
+        if let knownEntries { entries = knownEntries } else { entries = try await listIfPresent(source, dir) }
         let names = entries
             .filter { $0.kind == .file }
             .filter { $0.name.hasSuffix(".md") && $0.name != "README.md" && !$0.name.hasPrefix("00-") }
@@ -291,6 +298,14 @@ public enum RemoteBoardStore {
             for try await pair in group { results.append(pair) }
             return results.sorted { $0.0 < $1.0 }.map(\.1)
         }
+    }
+
+    /// The folder's entries; empty when it cannot be listed, unless the failure must halt
+    /// the load (see `BoardLoadHaltingError`), which is thrown so callers keep what they show.
+    static func listIfPresent(_ source: BoardFileSource, _ directory: String) async throws -> [BoardFileEntry] {
+        do { return try await source.list(directory) }
+        catch let error as BoardLoadHaltingError where error.haltsBoardLoad { throw error }
+        catch { return [] }
     }
 
     private static func parentPath(_ path: String) -> String {

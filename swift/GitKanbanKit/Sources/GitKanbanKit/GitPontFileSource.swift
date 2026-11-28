@@ -260,3 +260,12 @@ struct BoardSourceError: LocalizedError {
     var isConflict = false
     var errorDescription: String? { message }
 }
+
+/// A provider rate limit stops a board load (the app keeps showing its last copy); any
+/// other git-pont error while listing still reads as an empty folder.
+extension GitPontError: @retroactive BoardLoadHaltingError {
+    public var haltsBoardLoad: Bool {
+        if case .rateLimited = self { return true }
+        return false
+    }
+}
