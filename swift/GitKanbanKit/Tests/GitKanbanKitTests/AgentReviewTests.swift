@@ -10,6 +10,75 @@ final class AgentReviewTests: XCTestCase {
     private var root: URL!
     private var board: AgentBoard!
 
+    private actor CountingFolderSource: VersionedBoardSource, BatchWritable {
+        private let base: LocalFolderSource
+        private let root: URL
+        private(set) var writes = 0
+
+        init(root: URL) { self.root = root; base = LocalFolderSource(root: root, securityScoped: false) }
+        func list(_ directory: String) async throws -> [BoardFileEntry] { try await base.list(directory) }
+        func readText(_ path: String) async throws -> String { try await base.readText(path) }
+        func readData(_ path: String) async throws -> Data { try await base.readData(path) }
+        func readVersioned(_ path: String) async throws -> (text: String, version: String?) { try await base.readVersioned(path) }
+        func write(path: String, text: String, ifVersion version: String?) async throws {
+            try await base.write(path: path, text: text, ifVersion: version)
+            writes += 1
+            try Self.commit(path, message: "Review update", root: root)
+        }
+        func write(path: String, text: String, message: String) async throws {
+            try await base.write(path: path, text: text, message: message)
+            writes += 1
+            try Self.commit(path, message: message, root: root)
+        }
+        func writeData(path: String, data: Data, message: String) async throws {
+            try await base.writeData(path: path, data: data, message: message)
+            writes += 1
+            try Self.commit(path, message: message, root: root)
+        }
+        func writeTexts(_ texts: [String: String], message: String) async throws -> Bool {
+            try await writeFiles(texts.mapValues { Data($0.utf8) }, message: message)
+        }
+        func writeFiles(_ files: [String: Data], message: String) async throws -> Bool {
+            for (path, data) in files { try await base.writeData(path: path, data: data, message: message) }
+            writes += 1
+            try Self.runGit(["add", "--"] + files.keys.sorted(), root: root)
+            try Self.runGit(["commit", "-m", message], root: root)
+            return true
+        }
+        func deleteFiles(_ paths: [String], message: String) async throws -> Bool {
+            for path in paths { try await base.delete(path: path, message: message) }
+            writes += 1
+            try Self.runGit(["add", "-A", "--"] + paths, root: root)
+            try Self.runGit(["commit", "-m", message], root: root)
+            return true
+        }
+        func delete(path: String, message: String) async throws {
+            try await base.delete(path: path, message: message)
+            try Self.commit(path, message: message, root: root)
+        }
+
+        private static func commit(_ path: String, message: String, root: URL) throws {
+            try runGit(["add", "--", path], root: root)
+            try runGit(["commit", "-m", message], root: root)
+        }
+
+        @discardableResult
+        private static func runGit(_ arguments: [String], root: URL) throws -> String {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["git", "-C", root.path] + arguments
+            let errors = Pipe()
+            process.standardError = errors
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw NSError(domain: "AgentReviewTests", code: Int(process.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)])
+            }
+            return ""
+        }
+    }
+
     override func setUp() async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("gk-agent-review-\(UUID().uuidString)", isDirectory: true)
         try write("README.md", "---\nconfig: board\nreview_path: \"review\"\nlanes:\n  - id: todo\n    name: To do\n    folder: \"1. To do\"\n    status: todo\n---\n")
@@ -27,6 +96,26 @@ final class AgentReviewTests: XCTestCase {
     }
 
     private func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path) }
+
+    @discardableResult
+    private func runGit(_ arguments: [String], at directory: URL) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["git", "-C", directory.path] + arguments
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        process.waitUntilExit()
+        let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "AgentReviewTests", code: Int(process.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: stderr.isEmpty ? stdout : stderr])
+        }
+        return stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private func upload(_ id: String, revises: String? = nil) -> AgentBoard.ReviewUpload {
         AgentBoard.ReviewUpload(item: Review.NewItem(id: id, file: "\(id).png", note: "A \(id)", revises: revises), data: Data("png-\(id)".utf8))
@@ -103,6 +192,68 @@ final class AgentReviewTests: XCTestCase {
         XCTAssertFalse(exists("Pets/review/PETS-001-dog-models/dog-v1.png"))
         let all = try await board.listReviews(state: "all", card: nil)
         XCTAssertTrue(all.isEmpty)
+    }
+
+    func testBatchHandlingWritesReviewOnceAndValidatesBeforeChangingIt() async throws {
+        try runGit(["init", "-b", "main"], at: root)
+        try runGit(["config", "user.name", "Agent Review Test"], at: root)
+        try runGit(["config", "user.email", "agent-review@example.test"], at: root)
+        try runGit(["add", "."], at: root)
+        try runGit(["commit", "-m", "Seed review board"], at: root)
+        let source = CountingFolderSource(root: root)
+        let batchBoard = AgentBoard(source: source, folder: "Pets")
+        let commitsBeforeCreate = Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!
+        _ = try await batchBoard.createReview(request: nil, card: nil, title: "Batch", question: nil, notes: nil,
+                                              uploads: [upload("first"), upload("second")], agent: "claude")
+        XCTAssertEqual(Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!, commitsBeforeCreate + 1,
+                       "review files and the request land in one real git commit")
+        let path = "Pets/review/batch/review.md"
+        var text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+        text = try Review.applyDecision(text, itemID: "first", status: .approved, by: "sil")
+        text = try Review.applyDecision(text, itemID: "second", status: .changesRequested, by: "sil")
+        try write(path, text)
+        let writesBeforeBatch = await source.writes
+        let commitsBeforeBatch = Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!
+
+        do {
+            _ = try await batchBoard.handleReviewItems(request: "batch", items: ["first", "missing"], keep: true)
+            XCTFail("an invalid id must reject the complete batch")
+        } catch is AgentBoardError {}
+        let writesAfterRejectedBatch = await source.writes
+        XCTAssertEqual(writesAfterRejectedBatch, writesBeforeBatch, "validation must happen before writing")
+
+        let result = try await batchBoard.handleReviewItems(request: "batch", items: ["first", "second"], keep: true)
+        XCTAssertEqual(result["items"] as? [String], ["first", "second"])
+        let writesAfterBatch = await source.writes
+        XCTAssertEqual(writesAfterBatch, writesBeforeBatch + 1, "all review edits share one source write/commit")
+        XCTAssertEqual(Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!, commitsBeforeBatch + 1,
+                       "all review entries land in one real git commit")
+        let handled = Review.parse(try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8), folder: "f")
+        XCTAssertTrue(handled.items.allSatisfy { $0.handledAt != nil })
+    }
+
+    func testFinishingABatchRemovesTheReviewInOneRealGitCommit() async throws {
+        try runGit(["init", "-b", "main"], at: root)
+        try runGit(["config", "user.name", "Agent Review Test"], at: root)
+        try runGit(["config", "user.email", "agent-review@example.test"], at: root)
+        try runGit(["add", "."], at: root)
+        try runGit(["commit", "-m", "Seed review board"], at: root)
+        let source = CountingFolderSource(root: root)
+        let batchBoard = AgentBoard(source: source, folder: "Pets")
+        _ = try await batchBoard.createReview(request: nil, card: nil, title: "Close batch", question: nil, notes: nil,
+                                              uploads: [upload("first"), upload("second")], agent: "claude")
+        let path = "Pets/review/close-batch/review.md"
+        var text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+        text = try Review.applyDecision(text, itemID: "first", status: .approved, by: "sil")
+        text = try Review.applyDecision(text, itemID: "second", status: .approved, by: "sil")
+        try write(path, text)
+        let commitsBeforeBatch = Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!
+
+        let result = try await batchBoard.handleReviewItems(request: "close-batch", items: ["first", "second"], keep: false)
+
+        XCTAssertEqual(result["closed"] as? Int, 3)
+        XCTAssertEqual(Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!, commitsBeforeBatch + 1)
+        XCTAssertFalse(exists("Pets/review/close-batch/review.md"))
     }
 
     func testAnAcknowledgedItemIsSeenByTheAgentAndHandledWithoutShipping() async throws {

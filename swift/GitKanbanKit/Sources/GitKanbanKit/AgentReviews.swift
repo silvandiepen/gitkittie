@@ -30,6 +30,53 @@ extension AgentBoard {
         throw AgentBoardError("No review request \"\(id)\" on this board. The requests are: \(all.map(\.id).joined(separator: ", ")).")
     }
 
+    /// Apply a review mutation to the latest file version. Hosted sources use compare-and-swap;
+    /// when another device changes the request, reread it and replay the semantic edit.
+    private func updateReviewFile(path: String, message: String, transform: (String) throws -> String) async throws -> String {
+        if let versioned = source as? any VersionedBoardSource {
+            for attempt in 0..<3 {
+                let (text, version) = try await versioned.readVersioned(path)
+                let updated = try transform(text)
+                do {
+                    try await versioned.write(path: path, text: updated, ifVersion: version, message: message)
+                    return updated
+                } catch is SourceConflictError where attempt < 2 {
+                    continue
+                } catch is SourceConflictError {
+                    throw AgentBoardError("The review kept changing while these updates were being saved. Retry the review operation.")
+                }
+            }
+        } else {
+            let text = try await source.readText(path)
+            let updated = try transform(text)
+            try await source.write(path: path, text: updated, message: message)
+            return updated
+        }
+        throw AgentBoardError("The review kept changing while these updates were being saved. Retry the review operation.")
+    }
+
+    private func handledText(_ text: String, request: ReviewRequest, itemID: String, shippedTo: String? = nil) throws -> String {
+        let current = Review.parse(text, folder: request.folder)
+        if let item = current.items.first(where: { $0.id == itemID }) {
+            guard item.status != .pending else {
+                throw AgentBoardError("\(itemID) has no decision yet, so there is nothing to handle. Wait for the reviewer.")
+            }
+            return try Review.markHandled(text, itemID: itemID, shippedTo: shippedTo, at: now())
+        } else if let question = current.questions.first(where: { $0.id == itemID }) {
+            guard question.isAnswered else {
+                throw AgentBoardError("Question \(itemID) has no answer yet, so there is nothing to handle. Wait for the reviewer.")
+            }
+            return try Review.markQuestionHandled(text, questionID: itemID, at: now())
+        } else if let check = current.checks.first(where: { $0.id == itemID }) {
+            guard check.status != .pending else {
+                throw AgentBoardError("Check \(itemID) has no decision yet, so there is nothing to handle. Wait for the reviewer.")
+            }
+            return try Review.markCheckHandled(text, checkID: itemID, at: now())
+        }
+        let ids = current.items.map(\.id) + current.questions.map(\.id) + current.checks.map(\.id)
+        throw AgentBoardError("No item, question or check \"\(itemID)\" in \(current.id). They are: \(ids.joined(separator: ", ")).")
+    }
+
     static func describe(_ item: ReviewItem) -> [String: Any] {
         var out: [String: Any] = ["id": item.id, "file": item.file, "kind": item.kind.rawValue, "status": item.status.rawValue,
                                   "to_handle": item.awaitingAgent]
@@ -320,9 +367,6 @@ extension AgentBoard {
             }
             items.append(item)
         }
-        for (name, data) in files {
-            try await source.writeData(path: path(requestFolder, name), data: data, message: "chore(tasks): add \(name) to review \(id)")
-        }
         var text: String
         if let current {
             text = try Review.appendItems(try await source.readText(current.path), items, questions: questions, checks: checks)
@@ -333,8 +377,20 @@ extension AgentBoard {
                                      requestedBy: agent, at: now(), notes: notes, items: items, questions: questions,
                                      checks: checks, notify: notify, options: options ?? Review.RequestOptions())
         }
-        try await source.write(path: path(requestFolder, Review.fileName), text: text,
-                               message: current == nil ? "chore(tasks): request review \(id)" : "chore(tasks): add a round to review \(id)")
+        let message = current == nil ? "chore(tasks): request review \(id)" : "chore(tasks): add a round to review \(id)"
+        let filePaths = files.map(\.0)
+        guard Set(filePaths).count == filePaths.count, !filePaths.contains(Review.fileName) else {
+            throw AgentBoardError("Review files need distinct names, and none can be named \(Review.fileName).")
+        }
+        var changes = Dictionary(uniqueKeysWithValues: files.map { (path(requestFolder, $0.0), $0.1) })
+        changes[path(requestFolder, Review.fileName)] = Data(text.utf8)
+        let batched = try await (source as? any BatchWritable)?.writeFiles(changes, message: message) ?? false
+        if !batched {
+            for (name, data) in files {
+                try await source.writeData(path: path(requestFolder, name), data: data, message: "chore(tasks): add \(name) to review \(id)")
+            }
+            try await source.write(path: path(requestFolder, Review.fileName), text: text, message: message)
+        }
         var out: [String: Any] = ["request": id, "folder": requestFolder, "items": items.map(\.id)]
         if !questions.isEmpty { out["questions"] = questions.map(\.id) }
         if !checks.isEmpty { out["checks"] = checks.map(\.id) }
@@ -403,30 +459,47 @@ extension AgentBoard {
     /// cleared away. An answered question is fixed from then on.
     public func handleReviewItem(request id: String, item itemID: String, shippedTo: String?, keep: Bool) async throws -> [String: Any] {
         let found = try await request(id)
-        let text: String
-        if let item = found.items.first(where: { $0.id == itemID }) {
-            guard item.status != .pending else {
-                throw AgentBoardError("\(itemID) has no decision yet, so there is nothing to handle. Wait for the reviewer.")
-            }
-            text = try Review.markHandled(try await source.readText(found.path), itemID: itemID, shippedTo: shippedTo, at: now())
-        } else if let question = found.questions.first(where: { $0.id == itemID }) {
-            guard question.isAnswered else {
-                throw AgentBoardError("Question \(itemID) has no answer yet, so there is nothing to handle. Wait for the reviewer.")
-            }
-            text = try Review.markQuestionHandled(try await source.readText(found.path), questionID: itemID, at: now())
-        } else if let check = found.checks.first(where: { $0.id == itemID }) {
-            guard check.status != .pending else {
-                throw AgentBoardError("Check \(itemID) has no decision yet, so there is nothing to handle. Wait for the reviewer.")
-            }
-            text = try Review.markCheckHandled(try await source.readText(found.path), checkID: itemID, at: now())
-        } else {
-            let ids = found.items.map(\.id) + found.questions.map(\.id) + found.checks.map(\.id)
-            throw AgentBoardError("No item, question or check \"\(itemID)\" in \(found.id). They are: \(ids.joined(separator: ", ")).")
+        let text = try await updateReviewFile(path: found.path, message: "chore(tasks): handle \(itemID) of review \(found.id)") {
+            try handledText($0, request: found, itemID: itemID, shippedTo: shippedTo)
         }
-        try await source.write(path: found.path, text: text, message: "chore(tasks): handle \(itemID) of review \(found.id)")
         let fresh = Review.parse(text, folder: found.folder)
         let summary = fresh.summary
         var out: [String: Any] = ["request": fresh.id, "item": itemID, "pending": summary.pending, "to_handle": summary.awaitingAgent]
+        if summary.pending == 0, summary.awaitingAgent == 0 {
+            if keep {
+                out["finished"] = true
+            } else {
+                out["closed"] = try await remove(fresh)
+            }
+        }
+        return out
+    }
+
+    /// Record several decided items or answered questions in one review-file write. The
+    /// complete request is validated before any mutation, so a bad id cannot leave a
+    /// partially handled batch behind.
+    public func handleReviewItems(request id: String, items itemIDs: [String], keep: Bool) async throws -> [String: Any] {
+        guard !itemIDs.isEmpty else { throw AgentBoardError("Give at least one item to handle.") }
+        guard Set(itemIDs).count == itemIDs.count else { throw AgentBoardError("An item may appear only once in a batch.") }
+        let found = try await request(id)
+        let transform: (String) throws -> String = { original in
+            try itemIDs.reduce(original) { text, itemID in
+                try handledText(text, request: found, itemID: itemID)
+            }
+        }
+        if !keep {
+            let latestText = try await source.readText(found.path)
+            let candidate = Review.parse(try transform(latestText), folder: found.folder)
+            let summary = candidate.summary
+            if summary.pending == 0, summary.awaitingAgent == 0 {
+                return ["request": candidate.id, "items": itemIDs, "pending": 0, "to_handle": 0,
+                        "closed": try await remove(candidate)]
+            }
+        }
+        let text = try await updateReviewFile(path: found.path, message: "chore(tasks): handle \(itemIDs.count) items of review \(found.id)", transform: transform)
+        let fresh = Review.parse(text, folder: found.folder)
+        let summary = fresh.summary
+        var out: [String: Any] = ["request": fresh.id, "items": itemIDs, "pending": summary.pending, "to_handle": summary.awaitingAgent]
         if summary.pending == 0, summary.awaitingAgent == 0 {
             if keep {
                 out["finished"] = true
@@ -464,6 +537,9 @@ extension AgentBoard {
         }
         // The request file goes last: until then the request still shows, with what is left.
         let ordered = files.filter { !$0.hasSuffix("/" + Review.fileName) } + files.filter { $0.hasSuffix("/" + Review.fileName) }
+        if try await (source as? any BatchWritable)?.deleteFiles(ordered, message: "chore(tasks): close review \(request.id)") ?? false {
+            return ordered.count
+        }
         for file in ordered {
             try await source.delete(path: file, message: "chore(tasks): close review \(request.id)")
         }
