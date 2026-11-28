@@ -1,5 +1,6 @@
 import Foundation
 import GitKittieKit
+import GitPontCore
 
 // GitKanban over plain folders (no git) and asset review driven by the folder structure.
 // A board's effective `review_path` names where its review requests live; when that
@@ -138,7 +139,9 @@ extension AppModel {
         defer { isLoadingReviews = false }
         let origin = activeRepo?.id ?? ""
         let onScreen = openBoardKey
-        let loaded = Self.inboxOrder(await RemoteBoardStore.loadReviews(source: source, folder: folder).map {
+        let legacySource = activeRepo.flatMap(projectAssetsReviewSource)
+        let loaded = Self.inboxOrder(await Self.loadBoardReviews(source: source, legacySource: legacySource,
+                                                                 projectFolder: project.folder, primaryFolder: folder).map {
             var request = $0
             request.origin = origin
             return request
@@ -182,9 +185,36 @@ extension AppModel {
     /// The source a request's files are read from and written to: the open board's when
     /// the request is from there, else the repository or folder it was loaded from.
     func reviewSource(for request: ReviewRequest) -> (any BoardWritable)? {
+        if request.sourceHint == .projectAssets {
+            return addedRepos.first(where: { $0.id == request.origin }).flatMap(projectAssetsReviewSource)
+        }
         if request.origin.isEmpty || request.origin == activeRepo?.id, let source { return source }
         if let repo = addedRepos.first(where: { $0.id == request.origin }) { return self.source(for: repo) }
         return source
+    }
+
+    /// Read the in-board location first, then merge any remaining requests from the
+    /// legacy project-assets repository. New-path copies win when ids overlap.
+    static func loadBoardReviews(source: any BoardFileSource, legacySource: (any BoardFileSource)?, projectFolder: String,
+                                 primaryFolder: String) async -> [ReviewRequest] {
+        let primary = await RemoteBoardStore.loadReviews(source: source, folder: primaryFolder)
+        guard let legacySource, let project = projectFolder.split(separator: "/").last else { return primary }
+        let legacy = await RemoteBoardStore.loadReviews(source: legacySource, folder: "\(project)/review")
+        let primaryIDs = Set(primary.map(\.id))
+        return primary + legacy.filter { !primaryIDs.contains($0.id) }.map { request in
+            var request = request
+            request.sourceHint = .projectAssets
+            return request
+        }
+    }
+
+    func projectAssetsReviewSource(for repo: AddedRepo) -> GitPontFileSource? {
+        // This migration belongs to the shared Tasks repository. Other boards may use
+        // the same project names but must never read or write these legacy requests.
+        guard repo.kind == .provider, repo.fullName.lowercased() == "silvandiepen/tasks",
+              let connection, connection.instance == .github else { return nil }
+        return GitPontFileSource(provider: connection.provider, instance: connection.instance,
+                                 owner: repo.namespace, repo: "project-assets", branch: "main", token: connection.token)
     }
 
     /// A request in its current state, wherever it was loaded (the open board or the inbox).
@@ -441,6 +471,8 @@ extension AppModel {
             var before = Review.parse(written.before, folder: request.folder), after = Review.parse(written.after, folder: request.folder)
             before.origin = request.origin
             after.origin = request.origin
+            before.sourceHint = request.sourceHint
+            after.sourceHint = request.sourceHint
             await runReviewActions(request, before: before, after: after)
         }
     }
@@ -451,6 +483,7 @@ extension AppModel {
         guard let source = reviewSource(for: request), let text = try? await source.readText(request.path) else { return }
         var fresh = Review.parse(text, folder: request.folder)
         fresh.origin = request.origin
+        fresh.sourceHint = request.sourceHint
         if let index = reviews.firstIndex(where: { $0.ref == request.ref }) { reviews[index] = fresh }
         for entry in reviewInbox.indices {
             if let index = reviewInbox[entry].requests.firstIndex(where: { $0.ref == request.ref }) {

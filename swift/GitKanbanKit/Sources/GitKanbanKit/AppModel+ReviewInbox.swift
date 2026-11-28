@@ -85,10 +85,12 @@ extension AppModel {
                     index += 1
                     guard let source = source(for: repo) else { continue }
                     let repoID = repo.id, boardFolder = board.folder, name = board.name, icon = board.icon, color = board.color
+                    let legacySource = projectAssetsReviewSource(for: repo)
                     group.addTask {
                         let (_, config) = await RemoteBoardStore.loadEffectiveConfig(source: source, folder: boardFolder)
                         guard let folder = Review.reviewFolder(config.reviewPath, projectFolder: boardFolder) else { return nil }
-                        let requests = Self.inboxOrder(await RemoteBoardStore.loadReviews(source: source, folder: folder).map { request -> ReviewRequest in
+                        let requests = Self.inboxOrder(await Self.loadBoardReviews(source: source, legacySource: legacySource,
+                                                                                  projectFolder: boardFolder, primaryFolder: folder).map { request -> ReviewRequest in
                             var request = request
                             request.origin = repoID
                             return request

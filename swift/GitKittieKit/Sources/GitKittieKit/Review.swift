@@ -184,6 +184,12 @@ public enum ReviewNotify: String, CaseIterable, Sendable, Codable {
     }
 }
 
+/// The source within the board's review migration.
+public enum ReviewSourceHint: String, Sendable, Hashable {
+    case primary
+    case projectAssets
+}
+
 /// One review request: a folder with a `review.md` and the assets under review.
 public struct ReviewRequest: Equatable, Sendable, Identifiable, Hashable {
     /// Source-relative folder of the request (e.g. `Morrow/review/MORROW-182-pet-models`).
@@ -201,6 +207,8 @@ public struct ReviewRequest: Equatable, Sendable, Identifiable, Hashable {
     /// Which repository or folder the request was loaded from (the app's id for it).
     /// Two sources can hold the same folder path, so a request is told apart by both.
     public var origin: String = ""
+    /// Identifies a temporary secondary source during the project-assets migration.
+    public var sourceHint: ReviewSourceHint = .primary
     /// Why the request's frontmatter could not be read (invalid YAML), in words; `nil` when
     /// it could. Such a request has no items or questions to show, and says so.
     public var problem: String?
