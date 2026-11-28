@@ -111,6 +111,7 @@ targets:
         # catching up after a review push.
         UIBackgroundModes:
           - fetch
+          - processing
           # A review push wakes the app to catch up its inbox and badge (silent requests).
           - remote-notification
         BGTaskSchedulerPermittedIdentifiers:

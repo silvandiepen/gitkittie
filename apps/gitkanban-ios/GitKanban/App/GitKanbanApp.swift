@@ -13,7 +13,7 @@ struct GitKanbanApp: App {
     @State private var network = NetworkWatcher()
     @Environment(\.scenePhase) private var scenePhase
 
-    /// The background refresh that sends whatever is still in the outbox.
+    /// The background processing task that sends whatever is still in the outbox.
     private static let syncTask = "app.hakobs.gitkanban.sync"
 
     var body: some Scene {
@@ -81,7 +81,7 @@ struct GitKanbanApp: App {
                     }
                 }
         }
-        .backgroundTask(.appRefresh(Self.syncTask)) {
+        .backgroundTask(.processing(Self.syncTask)) {
             await model.refreshSyncItems()
             await model.flushOutbox()
             // The same wake-up looks for reviews to announce, and asks for the next one.
@@ -100,7 +100,8 @@ struct GitKanbanApp: App {
     }
 
     private static func submitNewsCheck() {
-        let request = BGAppRefreshTaskRequest(identifier: syncTask)
+        let request = BGProcessingTaskRequest(identifier: syncTask)
+        request.requiresNetworkConnectivity = true
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         try? BGTaskScheduler.shared.submit(request)
     }
@@ -114,8 +115,9 @@ struct GitKanbanApp: App {
             UIApplication.shared.endBackgroundTask(token)
             token = .invalid
         }
-        let request = BGAppRefreshTaskRequest(identifier: Self.syncTask)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 5 * 60)
+        let request = BGProcessingTaskRequest(identifier: Self.syncTask)
+        request.requiresNetworkConnectivity = true
+        request.earliestBeginDate = Date()
         try? BGTaskScheduler.shared.submit(request)
         Task {
             await model.flushOutbox()

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import Yams
 
 /// Parsing board configuration and cards from markdown/YAML, and assembling a
@@ -229,6 +230,19 @@ public enum BoardStore {
         // A due date is a day: `due: 2026-11-24` (YAML may hand it over as a full timestamp).
         fields.due = nonEmpty(str("due")).map { String($0.prefix(10)) }
         fields.createdAt = nonEmpty(str("created_at"))
+        let known: Set<String> = [
+            "id", "title", "project", "status", "priority", "type", "epic", "product", "assignee", "order",
+            "updated_at", "read_at", "read_by", "tags", "due", "created_at"
+        ]
+        fields.metadata = map.compactMapValues { value in
+            if value is NSNull { return nil }
+            if let date = value as? Date { return .date(date) }
+            if let string = value as? String { return .string(string) }
+            if let number = value as? NSNumber {
+                return CFGetTypeID(number) == CFBooleanGetTypeID() ? .boolean(number.boolValue) : .number(number.doubleValue)
+            }
+            return nil
+        }.filter { !known.contains($0.key) }
         return fields
     }
 

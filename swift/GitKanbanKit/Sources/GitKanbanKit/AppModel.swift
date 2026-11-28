@@ -350,7 +350,11 @@ public final class AppModel {
 
     /// How cards are ordered inside a lane or stage.
     public var cardSort: CardSort = .board {
-        didSet { defaults.set(cardSort.rawValue, forKey: "gitkanban.cardSort") }
+        didSet {
+            if let openBoardKey {
+                defaults.set(cardSort.rawValue, forKey: Self.cardSortDefaultsKey(openBoardKey))
+            }
+        }
     }
     /// When each card was last opened on this device (key = boardKey|cardID).
     public internal(set) var seenCards: [String: Date] = [:]
@@ -1011,6 +1015,12 @@ public final class AppModel {
         }
         activeRepo = repo
         activeBoardFolder = folder
+        if !transient {
+            let sortKey = Self.cardSortDefaultsKey(key)
+            let savedSort = defaults.string(forKey: sortKey)
+                ?? defaults.string(forKey: "gitkanban.cardSort")
+            cardSort = savedSort.flatMap(CardSort.init(rawValue:)) ?? .board
+        }
         self.source = source
         errorMessage = nil
         loadedBacklogLanes = remembered?.loadedBacklogLanes ?? []

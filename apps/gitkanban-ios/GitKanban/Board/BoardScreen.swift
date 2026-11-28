@@ -189,7 +189,7 @@ struct BoardScreen: View {
             Button("Quick Create with AI…", systemImage: "sparkles") { model.openQuickCreate(in: firstLane) }
             Divider()
             Picker("Sort", selection: $model.cardSort) {
-                ForEach(CardSort.allCases) { Text($0.title).tag($0) }
+                ForEach(model.cardSortOptions) { Text($0.title).tag($0) }
             }
             .pickerStyle(.menu)
             if model.unseenCount > 0 {

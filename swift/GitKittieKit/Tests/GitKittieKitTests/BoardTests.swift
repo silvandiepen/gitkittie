@@ -86,6 +86,26 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(card.fields.assignee, "sil")
     }
 
+    func testParsesCustomScalarMetadataWithoutContractFields() {
+        let text = """
+        ---
+        id: X-1
+        title: Fix it
+        status: todo
+        estimate: 2.5
+        quoted_estimate: "10"
+        archived: false
+        tags: [one, two]
+        ---
+        """
+        let card = BoardStore.parseCard(text: text, fileName: "X-1.md", fieldSource: .frontmatter)
+        XCTAssertEqual(card.fields.metadata["estimate"], .number(2.5))
+        XCTAssertEqual(card.fields.metadata["quoted_estimate"], .string("10"))
+        XCTAssertEqual(card.fields.metadata["archived"], .boolean(false))
+        XCTAssertNil(card.fields.metadata["id"])
+        XCTAssertNil(card.fields.metadata["tags"])
+    }
+
     func testParsesBodySectionCardAndFilename() {
         let text = """
         # ARC-0004 — Thread shadows the shared control

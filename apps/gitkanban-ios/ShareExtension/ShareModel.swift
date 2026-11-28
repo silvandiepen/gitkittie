@@ -1,4 +1,5 @@
 import Foundation
+import BackgroundTasks
 import GitKanbanKit
 import GitKittieKit
 import Observation
@@ -314,6 +315,14 @@ final class ShareModel {
     /// Send what was just saved, after the sheet has closed. iOS grants an extension a
     /// short while for this; anything not out by then stays in the outbox for the app.
     nonisolated func sendInBackground() {
+        let request = BGProcessingTaskRequest(identifier: "app.hakobs.gitkanban.sync")
+        request.requiresNetworkConnectivity = true
+        request.earliestBeginDate = Date()
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            NSLog("Tasks could not schedule background outbox processing: %@", error.localizedDescription)
+        }
         ProcessInfo.processInfo.performExpiringActivity(withReason: "Send the new task") { expired in
             guard !expired else { return }
             let finished = DispatchSemaphore(value: 0)

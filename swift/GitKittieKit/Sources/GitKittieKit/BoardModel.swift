@@ -248,6 +248,9 @@ public struct CardFields: Equatable, Sendable {
     public var due: String?
     /// `created_at`, ISO-8601 as written.
     public var createdAt: String?
+    /// Scalar frontmatter fields not owned by the shared task contract. These remain
+    /// available to board-specific UI (including sorting) without narrowing their type.
+    public var metadata: [String: CardMetadataValue] = [:]
 
     public init(
         id: String = "", title: String = "", project: String = "", status: String = "",
@@ -270,6 +273,14 @@ public struct CardFields: Equatable, Sendable {
         self.assignee = assignee
         self.order = order
     }
+}
+
+/// A custom scalar frontmatter value, retaining its YAML type for comparisons.
+public enum CardMetadataValue: Equatable, Sendable {
+    case string(String)
+    case number(Double)
+    case date(Date)
+    case boolean(Bool)
 }
 
 /// A card resolved for display: its modelled fields plus the markdown body.

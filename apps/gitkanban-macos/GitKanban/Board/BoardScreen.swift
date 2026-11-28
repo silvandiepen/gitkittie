@@ -268,7 +268,7 @@ struct BoardScreen: View {
         return Menu {
             // How the tasks in each lane are ordered; Board Order is the order you dragged them in.
             Picker("Sort", selection: $model.cardSort) {
-                ForEach(CardSort.allCases) { Text($0.title).tag($0) }
+                ForEach(model.cardSortOptions) { Text($0.title).tag($0) }
             }
             Divider()
             if projects.count > 1 {
