@@ -250,6 +250,7 @@ private struct HomeView: View {
     @State private var browseRepo: AddedRepo?
     @State private var storageRepo: AddedRepo?
     @State private var showReviews = false
+    @State private var showAgentUpdates = false
     /// The reviews sheet's navigation: a tapped notification about one request starts on it.
     @State private var reviewPath: [ReviewRef] = []
     @Environment(\.scenePhase) private var scenePhase
@@ -382,6 +383,11 @@ private struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("homeAllTasksRow")
+                    Button { showAgentUpdates = true } label: {
+                        topRow("Updates", "bubble.left.and.bubble.right", tint: .accentColor, count: model.agentUpdates.count)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("homeUpdatesRow")
                     if model.hasReviews {
                         let waiting = model.pendingReviewTotal
                         Divider().padding(.leading, 58)
@@ -538,6 +544,7 @@ private struct HomeView: View {
         .sheet(isPresented: $showReviews, onDismiss: { reviewPath = [] }) {
             NavigationStack(path: $reviewPath) { ReviewInboxView() }.environment(model)
         }
+        .sheet(isPresented: $showAgentUpdates) { NavigationStack { AgentUpdatesView() }.environment(model) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
