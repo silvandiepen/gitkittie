@@ -202,28 +202,30 @@ final class AgentReviewTests: XCTestCase {
         try runGit(["commit", "-m", "Seed review board"], at: root)
         let source = CountingFolderSource(root: root)
         let batchBoard = AgentBoard(source: source, folder: "Pets")
+        let itemIDs = (1...38).map { "item-\($0)" }
         let commitsBeforeCreate = Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!
         _ = try await batchBoard.createReview(request: nil, card: nil, title: "Batch", question: nil, notes: nil,
-                                              uploads: [upload("first"), upload("second")], agent: "claude")
+                                              uploads: itemIDs.map { upload($0) }, agent: "claude")
         XCTAssertEqual(Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!, commitsBeforeCreate + 1,
                        "review files and the request land in one real git commit")
         let path = "Pets/review/batch/review.md"
         var text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
-        text = try Review.applyDecision(text, itemID: "first", status: .approved, by: "sil")
-        text = try Review.applyDecision(text, itemID: "second", status: .changesRequested, by: "sil")
+        for itemID in itemIDs {
+            text = try Review.applyDecision(text, itemID: itemID, status: .approved, by: "sil")
+        }
         try write(path, text)
         let writesBeforeBatch = await source.writes
         let commitsBeforeBatch = Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!
 
         do {
-            _ = try await batchBoard.handleReviewItems(request: "batch", items: ["first", "missing"], keep: true)
+            _ = try await batchBoard.handleReviewItems(request: "batch", items: [itemIDs[0], "missing"], keep: true)
             XCTFail("an invalid id must reject the complete batch")
         } catch is AgentBoardError {}
         let writesAfterRejectedBatch = await source.writes
         XCTAssertEqual(writesAfterRejectedBatch, writesBeforeBatch, "validation must happen before writing")
 
-        let result = try await batchBoard.handleReviewItems(request: "batch", items: ["first", "second"], keep: true)
-        XCTAssertEqual(result["items"] as? [String], ["first", "second"])
+        let result = try await batchBoard.handleReviewItems(request: "batch", items: itemIDs, keep: true)
+        XCTAssertEqual(result["items"] as? [String], itemIDs)
         let writesAfterBatch = await source.writes
         XCTAssertEqual(writesAfterBatch, writesBeforeBatch + 1, "all review edits share one source write/commit")
         XCTAssertEqual(Int(try runGit(["rev-list", "--count", "HEAD"], at: root))!, commitsBeforeBatch + 1,
