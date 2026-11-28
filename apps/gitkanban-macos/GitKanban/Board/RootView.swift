@@ -162,6 +162,53 @@ private struct WorkspaceSplit: View {
         .accessibilityIdentifier("sidebarPart-\(part)")
     }
 
+    /// A board's row and, once it shows its parts, the rows under it.
+    @ViewBuilder private func boardRows(_ repo: AddedRepo, _ board: SelectedBoard) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: board.icon ?? BoardAppearance.defaultIcon)
+                .font(.body)
+                .foregroundStyle(Color(boardColor: board.color))
+                .frame(width: 20)
+            Text(board.name)
+                .font(.body)
+            Spacer(minLength: 4)
+            if model.isLoadingBoard, model.activeRepo?.id == repo.id, model.activeBoardFolder == board.folder {
+                ProgressView().controlSize(.small)
+            } else if let changed = model.boardSummary(repo, board.folder)?.changed, changed > 0 {
+                // Cards that are new or moved lane since this board was last opened.
+                CountBadge(count: changed, color: Color(boardColor: board.color))
+                    .accessibilityLabel("\(changed) updated")
+            }
+        }
+        .padding(.leading, 14).padding(.vertical, 2)
+        .tag("\(repo.id)|\(board.folder)")
+        .contextMenu { boardMenu(repo, board) }
+        let key = "\(repo.id)|\(board.folder)"
+        if hasParts(key) {
+            partRow("Tasks", "rectangle.split.3x1", key: key, part: "tasks")
+            // The board's products: each shows only its own tasks.
+            ForEach(model.products) { product in
+                HStack(spacing: 8) {
+                    Image(systemName: product.icon ?? "shippingbox")
+                        .font(.caption2).foregroundStyle(Color(boardColor: product.color ?? board.color)).frame(width: 14)
+                    Text(product.name).font(.callout).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(model.taskCount(of: product))").font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                }
+                .padding(.leading, 46)
+                .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
+                .tag(key + Self.partMark + "product:" + product.id)
+                .accessibilityIdentifier("sidebarProduct-\(product.id)")
+            }
+            if let waiting = reviews(of: key) {
+                partRow("Reviews", "checkmark.seal", key: key, part: "reviews", count: waiting.pending)
+            }
+            // Always there once a board shows its parts, so the
+            // first page has somewhere to be written.
+            partRow("Docs", "doc.text", key: key, part: "docs")
+        }
+    }
+
     /// A board's right-click menu, on its row and on the rows of its parts below it.
     @ViewBuilder private func boardMenu(_ repo: AddedRepo, _ board: SelectedBoard) -> some View {
         Button("New Docs Page…", systemImage: "doc.badge.plus") {
@@ -187,6 +234,11 @@ private struct WorkspaceSplit: View {
                 if selectionKey != "\(repo.id)|\(board.folder)" { await model.openBoard(repo, folder: board.folder) }
                 model.wantsProjectSettings = true
             }
+        }
+        Divider()
+        Button(board.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+               systemImage: board.isFavorite ? "star.slash" : "star") {
+            model.setFavorite(board, in: repo, !board.isFavorite)
         }
         Divider()
         Button("Browse Boards…", systemImage: "square.grid.2x2") { browseRepo = repo }
@@ -409,6 +461,13 @@ private struct WorkspaceSplit: View {
                         .tag(Self.reviewsKey)
                         .accessibilityIdentifier("sidebarReviews")
                 }
+                // Pinned boards, across every repository (GITKITTIE-153).
+                if !model.favoriteBoards.isEmpty {
+                    Section("Favorites") {
+                        ForEach(model.favoriteBoards) { favorite in boardRows(favorite.repo, favorite.board) }
+                    }
+                    .accessibilityIdentifier("sidebarFavorites")
+                }
                 Section("Projects") {
                 ForEach(model.addedRepos) { repo in
                         repoHeader(repo)
@@ -422,51 +481,7 @@ private struct WorkspaceSplit: View {
                             .buttonStyle(.plain)
                             .padding(.leading, 14)
                         } else {
-                            ForEach(repo.boards) { board in
-                                HStack(spacing: 10) {
-                                    Image(systemName: board.icon ?? BoardAppearance.defaultIcon)
-                                        .font(.body)
-                                        .foregroundStyle(Color(boardColor: board.color))
-                                        .frame(width: 20)
-                                    Text(board.name)
-                                        .font(.body)
-                                    Spacer(minLength: 4)
-                                    if model.isLoadingBoard, model.activeRepo?.id == repo.id, model.activeBoardFolder == board.folder {
-                                        ProgressView().controlSize(.small)
-                                    } else if let changed = model.boardSummary(repo, board.folder)?.changed, changed > 0 {
-                                        // Cards that are new or moved lane since this board was last opened.
-                                        CountBadge(count: changed, color: Color(boardColor: board.color))
-                                            .accessibilityLabel("\(changed) updated")
-                                    }
-                                }
-                                .padding(.leading, 14).padding(.vertical, 2)
-                                .tag("\(repo.id)|\(board.folder)")
-                                .contextMenu { boardMenu(repo, board) }
-                                let key = "\(repo.id)|\(board.folder)"
-                                if hasParts(key) {
-                                    partRow("Tasks", "rectangle.split.3x1", key: key, part: "tasks")
-                                    // The board's products: each shows only its own tasks.
-                                    ForEach(model.products) { product in
-                                        HStack(spacing: 8) {
-                                            Image(systemName: product.icon ?? "shippingbox")
-                                                .font(.caption2).foregroundStyle(Color(boardColor: product.color ?? board.color)).frame(width: 14)
-                                            Text(product.name).font(.callout).lineLimit(1)
-                                            Spacer(minLength: 4)
-                                            Text("\(model.taskCount(of: product))").font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
-                                        }
-                                        .padding(.leading, 46)
-                                        .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
-                                        .tag(key + Self.partMark + "product:" + product.id)
-                                        .accessibilityIdentifier("sidebarProduct-\(product.id)")
-                                    }
-                                    if let waiting = reviews(of: key) {
-                                        partRow("Reviews", "checkmark.seal", key: key, part: "reviews", count: waiting.pending)
-                                    }
-                                    // Always there once a board shows its parts, so the
-                                    // first page has somewhere to be written.
-                                    partRow("Docs", "doc.text", key: key, part: "docs")
-                                }
-                            }
+                            ForEach(model.unpinnedBoards(of: repo)) { board in boardRows(repo, board) }
                         }
                 }
                 }
