@@ -104,7 +104,7 @@ struct CardDetailSheet: View {
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else { return }
         let name = url.lastPathComponent
-        let prepared = TaskImage.from(data, keepOriginals: model.defaults.bool(forKey: "gitkanban.keepOriginalImages"))
+        let prepared = TaskImage.from(data, keepOriginals: model.keepsOriginalImages)
         let payload = prepared.map { ($0.data, "\(url.deletingPathExtension().lastPathComponent).\($0.fileExtension)") }
         Task {
             if let payload {
@@ -121,7 +121,7 @@ struct CardDetailSheet: View {
             let stamp = Self.attachmentStamp.string(from: Date())
             for (index, item) in items.enumerated() {
                 guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-                guard let image = TaskImage.from(data, keepOriginals: model.defaults.bool(forKey: "gitkanban.keepOriginalImages")) else { continue }
+                guard let image = TaskImage.from(data, keepOriginals: model.keepsOriginalImages) else { continue }
                 let suffix = items.count > 1 ? "-\(index + 1)" : ""
                 await model.attachFile(to: card, data: image.data, filename: "photo-\(stamp)\(suffix).\(image.fileExtension)")
             }
@@ -142,8 +142,8 @@ struct CardDetailSheet: View {
             Button { showPhotoPicker = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
             Button { showImporter = true } label: { Label("Files", systemImage: "folder") }
             Toggle("Keep original image quality", isOn: Binding(
-                get: { model.defaults.bool(forKey: "gitkanban.keepOriginalImages") },
-                set: { model.defaults.set($0, forKey: "gitkanban.keepOriginalImages") }
+                get: { model.keepsOriginalImages },
+                set: { model.keepsOriginalImages = $0 }
             ))
         } label: { label() }
     }
@@ -789,7 +789,7 @@ struct NewTaskSheet: View {
                         }
                         .accessibilityIdentifier("newTaskAddImages")
                         Toggle("Keep original image quality", isOn: $keepOriginals)
-                            .onChange(of: keepOriginals) { _, value in model.defaults.set(value, forKey: "gitkanban.keepOriginalImages") }
+                            .onChange(of: keepOriginals) { _, value in model.keepsOriginalImages = value }
                         if !keepOriginals { Text("Images are resized to 2048 px and compressed to reduce upload size.").font(.caption).foregroundStyle(.secondary) }
                         if isDrafting {
                             HStack(spacing: 10) { ProgressView(); Text("Thinking of suggestions").foregroundStyle(.secondary) }
@@ -810,7 +810,7 @@ struct NewTaskSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 if laneID.isEmpty { laneID = lane.id }
-                keepOriginals = model.defaults.bool(forKey: "gitkanban.keepOriginalImages")
+                keepOriginals = model.keepsOriginalImages
                 fill(from: model.takeNewTaskRequest())
             }
             // Another app asked for a task while this sheet is up (Make Task in Mail, GKM-033).
@@ -1107,7 +1107,7 @@ struct QuickCreateSheet: View {
                     }
                 }
             }
-            .onAppear { keepOriginals = model.defaults.bool(forKey: "gitkanban.keepOriginalImages") }
+            .onAppear { keepOriginals = model.keepsOriginalImages }
             .sheet(item: $cropImage) { image in
                 if let thumbnail = image.thumbnail {
                     ImageCropSheet(image: thumbnail) { rect in
@@ -1208,7 +1208,7 @@ struct QuickCreateSheet: View {
             }
             .accessibilityIdentifier("quickCreateAddImages")
             Toggle("Keep original image quality", isOn: $keepOriginals)
-                .onChange(of: keepOriginals) { _, value in model.defaults.set(value, forKey: "gitkanban.keepOriginalImages") }
+                .onChange(of: keepOriginals) { _, value in model.keepsOriginalImages = value }
             if !keepOriginals { Text("Images are resized to 2048 px and compressed to reduce upload size.").font(.caption).foregroundStyle(.secondary) }
         }
     }

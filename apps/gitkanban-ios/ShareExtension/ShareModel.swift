@@ -140,7 +140,7 @@ final class ShareModel {
 
     func load() async {
         async let restored: Void = app.restoreForSharing()
-        images = await SharedImage.load(from: providers, keepOriginals: app.defaults.bool(forKey: "gitkanban.keepOriginalImages"))
+        images = await SharedImage.load(from: providers, keepOriginals: app.keepsOriginalImages)
         await restored
         includeDevice = images.contains { DeviceDetails.isScreenshotOfThisDevice($0.pixelSize) }
         destinations = app.addedRepos.flatMap { repo in
