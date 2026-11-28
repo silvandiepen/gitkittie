@@ -163,8 +163,7 @@ struct BoardScreen: View {
                 .font(.title3.weight(.semibold))
             if let lane = firstLane {
                 Menu {
-                    Button("New Task…", systemImage: "plus") { model.newTaskLane = lane }
-                    Button("Quick Create with AI…", systemImage: "sparkles") { model.showQuickCreate = true }
+                    AddTaskMenuItems(lane: lane)
                 } label: {
                     Image(systemName: "plus")
                         .font(.caption.weight(.bold)).foregroundStyle(.secondary)
@@ -419,7 +418,7 @@ private struct LaneColumn: View {
                 Spacer()
                 if isLane {
                     Menu {
-                        Button("New Task…", systemImage: "plus") { model.newTaskLane = column.lane }
+                        AddTaskMenuItems(lane: column.lane)
                         if column.lane.isBacklog, !model.loadedBacklogLanes.contains(column.lane.id) {
                             Button("Load Backlog", systemImage: "tray.and.arrow.down") { Task { await model.loadBacklogLane(column.lane) } }
                         }
@@ -469,7 +468,10 @@ private struct LaneColumn: View {
                         }
                         if let slot, slot >= column.cards.count { dropSlot }
                         if isLane {
-                            Button { model.newTaskLane = column.lane } label: {
+                            // The Add button at the bottom of a lane offers both ways (GITKITTIE-150).
+                            Menu {
+                                AddTaskMenuItems(lane: column.lane)
+                            } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "plus")
                                     Text("Add task")
@@ -480,7 +482,8 @@ private struct LaneColumn: View {
                                 .padding(.vertical, 12)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                            .accessibilityIdentifier("laneAddTask")
                         }
                     }
                     // Cards settle into their place with a little bounce when one arrives or leaves.
@@ -804,8 +807,13 @@ private struct ListBoardView: View {
                         Text("\(column.cards.count)").foregroundStyle(.secondary)
                         Spacer()
                         if !column.lane.folder.isEmpty {
-                            Button { model.newTaskLane = column.lane } label: { Image(systemName: "plus.circle") }
-                                .buttonStyle(.plain)
+                            Menu {
+                                AddTaskMenuItems(lane: column.lane)
+                            } label: { Image(systemName: "plus.circle") } primaryAction: {
+                                model.newTaskLane = column.lane
+                            }
+                            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                            .accessibilityLabel("New task in \(column.lane.name)")
                         }
                     }
                 }
