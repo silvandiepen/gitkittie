@@ -1,6 +1,7 @@
 import Foundation
 import GitKittieKit
 import GitPontCore
+import GitPontKeychain
 import GitPontGitHub
 import GitPontGitLab
 import Observation
@@ -74,6 +75,7 @@ public final class AppModel {
     public init() {
         defaults = .standard
         keychain = KeychainService(service: Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban")
+        gitPontCredentialStore = KeychainCredentialStore(service: (Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban") + ".git-pont")
         bucketCredentials = BucketCredentialStore(service: (Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban") + ".storage")
         legacyKeychain = nil
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -90,6 +92,7 @@ public final class AppModel {
     public init(appGroup: String, keychainService: String, migratesLegacyStorage: Bool, storageDirectory: URL? = nil) {
         defaults = UserDefaults(suiteName: appGroup) ?? .standard
         keychain = KeychainService(service: keychainService, accessGroup: appGroup)
+        gitPontCredentialStore = KeychainCredentialStore(service: keychainService + ".git-pont", accessGroup: appGroup)
         bucketCredentials = BucketCredentialStore(service: keychainService + ".storage", accessGroup: appGroup)
         legacyKeychain = migratesLegacyStorage
             ? KeychainService(service: Bundle.main.bundleIdentifier ?? keychainService) : nil
@@ -111,6 +114,9 @@ public final class AppModel {
     // MARK: Repos
     public var repos: [GitRepository] = []
     public var isLoadingRepos = false
+    public var organizations: [GitOrganization] = []
+    public var boardCreationProgress: String?
+    public var pendingBoardSetup: GitRepository?
 
     // MARK: Active board
     /// Boards (repos) the user has added — shown on the home screen. Persisted.
@@ -266,6 +272,7 @@ public final class AppModel {
 
     // MARK: Persistence
     @ObservationIgnored private let keychain: KeychainService
+    @ObservationIgnored private let gitPontCredentialStore: KeychainCredentialStore
     /// The pre-App-Group keychain item, read once to migrate (and as a fallback).
     @ObservationIgnored private let legacyKeychain: KeychainService?
     @ObservationIgnored let defaults: UserDefaults
@@ -396,8 +403,16 @@ public final class AppModel {
 
     private func reconnect(loadRepositories: Bool) async {
         guard let data = defaults.data(forKey: connectionKey),
-              let stored = try? JSONDecoder().decode(StoredConnection.self, from: data),
-              let token = storedToken() else { return }
+              let stored = try? JSONDecoder().decode(StoredConnection.self, from: data) else { return }
+        let credential: GitCredential
+        do {
+            guard let saved = try await storedCredential() else { return }
+            credential = saved
+        } catch {
+            errorMessage = "Could not read the saved sign-in: \(error.localizedDescription)"
+            return
+        }
+        let token = credential.accessToken
         // A connection restored before: trust what was stored and start working right
         // away, online or not. A token that stopped being valid shows up on first use.
         if let login = stored.login, let (instance, provider) = Self.provider(for: stored.choice, serverURL: stored.serverURL) {
@@ -409,12 +424,23 @@ public final class AppModel {
                       persist: false, loadRepositories: loadRepositories)
     }
 
-    private func storedToken() -> String? {
+    private func storedToken() throws -> String? {
         for store in [keychain, legacyKeychain].compactMap({ $0 }) {
-            if let token = ((try? store.load()) ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let token = try store.load()?.trimmingCharacters(in: .whitespacesAndNewlines),
                !token.isEmpty { return token }
         }
         return nil
+    }
+
+    private func storedCredential() async throws -> GitCredential? {
+        if let credential = try await gitPontCredentialStore.loadCredential(for: "gitkanban"),
+           !credential.accessToken.isEmpty { return credential }
+        guard let token = try storedToken(), !token.isEmpty else { return nil }
+        let credential = GitCredential(accessToken: token)
+        try await gitPontCredentialStore.save(credential, for: "gitkanban")
+        try keychain.delete()
+        try legacyKeychain?.delete()
+        return credential
     }
 
     /// Move what an earlier version kept in the app's private defaults and keychain item
@@ -569,6 +595,41 @@ public final class AppModel {
         return board.config.lanes.isEmpty && !board.uncategorised.isEmpty
     }
 
+    public var boardHasNoLanes: Bool { board?.config.lanes.isEmpty == true }
+
+    /// Set up the selected repository by adding a project folder with lane configuration
+    /// and its welcome card. Existing repository files are left alone.
+    public func setUpBoardHere(laneStyle: BoardLaneStyle = .simple) async {
+        guard let repo = activeRepo, !repo.kind.isFolder,
+              let source = source(for: repo) else {
+            errorMessage = "Set Up a Board Here is available for a signed-in repository."
+            return
+        }
+        let boardName = repo.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tasks" : repo.name
+        let login = connection?.login ?? "you"
+        let date = ISO8601DateFormatter().string(from: Date())
+        var files = BoardTemplates.files(boardName: boardName, ownerLogin: login, style: laneStyle, createdAt: date)
+        files.removeValue(forKey: "README.md")
+        files["\(boardName)/README.md"] = BoardTemplates.standaloneProjectReadme(name: boardName, style: laneStyle)
+        do {
+            if let batch = source as? any BatchWritable, try await batch.writeTexts(files, message: "Set up Tasks board") {
+                // The remote provider wrote the entire board in one commit.
+            } else {
+                for (path, text) in files.sorted(by: { $0.key < $1.key }) {
+                    try await source.write(path: path, text: text, message: "Set up Tasks board")
+                }
+            }
+            if let index = addedRepos.firstIndex(where: { $0.id == repo.id }),
+               !addedRepos[index].boards.contains(where: { $0.folder == boardName }) {
+                addedRepos[index].boards.append(SelectedBoard(folder: boardName, name: boardName))
+                persistAddedRepos()
+            }
+            await openBoard(repo, folder: boardName)
+        } catch {
+            errorMessage = "Could not set up this repository as a board: \(error.localizedDescription)"
+        }
+    }
+
     /// Infer a project config for a board from its folder structure and card fields:
     /// each subfolder becomes a lane (status from the cards, or the folder name), and
     /// priorities/types/members/epics are collected from the cards. Used to prefill the
@@ -659,10 +720,14 @@ public final class AppModel {
     ) async {
         do {
             let account = try await provider.account(instance: instance, credential: GitCredential(accessToken: token))
+            if persist {
+                try await gitPontCredentialStore.save(GitCredential(accessToken: token), for: "gitkanban")
+                try keychain.delete()
+                try legacyKeychain?.delete()
+            }
             connection = ProviderConnection(
                 choice: choice, instance: instance, provider: provider, token: token, login: account.login
             )
-            if persist { try? keychain.save(token) }
             // The login is kept so the next launch can restore the connection without a
             // round-trip (and so with no connection at all).
             let stored = StoredConnection(choice: choice, serverURL: serverURL, login: account.login)
@@ -678,14 +743,16 @@ public final class AppModel {
     /// The active GitHub device-flow session (user code + verification URL) while the
     /// user authorises in a browser. Non-nil means the Connect screen shows the code.
     public var deviceAuth: GitOAuthDeviceSession?
+    public var deviceFlowState = GitHubDeviceFlowStateMachine()
 
     @ObservationIgnored private let gitHubOAuthConfig = OAuthAppConfig(
-        clientID: "Ov23li24tWFt7qLuLqCe", scopes: ["repo"]
+        clientID: "Ov23li24tWFt7qLuLqCe", scopes: ["repo", "read:org"]
     )
 
     /// Begin GitHub sign-in with the OAuth device flow: request a user code, surface it
     /// for the browser, then poll until the user authorises.
     public func startGitHubOAuth() async {
+        deviceFlowState.apply(.begin)
         errorMessage = nil
         isConnecting = true
         let provider = GitHubProvider(httpClient: UncachedHTTPClient(), oauth: gitHubOAuthConfig)
@@ -698,14 +765,17 @@ public final class AppModel {
                 return
             }
             deviceAuth = session
+            deviceFlowState.apply(.challengeReceived)
             await pollGitHubOAuth(provider: provider, session: session)
         } catch {
+            deviceFlowState.apply(.fail)
             errorMessage = "Could not start sign-in: \(error.localizedDescription)"
             isConnecting = false
         }
     }
 
     public func cancelOAuth() {
+        deviceFlowState.apply(.cancel)
         deviceAuth = nil
         isConnecting = false
     }
@@ -719,6 +789,7 @@ public final class AppModel {
                 let credential = try await provider.completeOAuth(GitOAuthCompletionRequest(
                     instance: .github, method: .oauthDevice, appConfig: gitHubOAuthConfig,
                     deviceCode: session.deviceCode))
+                deviceFlowState.apply(.authorized)
                 deviceAuth = nil
                 await establish(choice: .github, instance: .github, provider: provider,
                                 token: credential.accessToken, serverURL: nil, persist: true)
@@ -739,6 +810,13 @@ public final class AppModel {
 
     private func finishOAuth(error: String) {
         guard deviceAuth != nil else { return }
+        if error.lowercased().contains("expired") || error.lowercased().contains("timed out") {
+            deviceFlowState.apply(.expire)
+        } else if error.lowercased().contains("declined") {
+            deviceFlowState.apply(.deny)
+        } else {
+            deviceFlowState.apply(.fail)
+        }
         deviceAuth = nil
         isConnecting = false
         errorMessage = error
@@ -746,6 +824,7 @@ public final class AppModel {
 
     public func signOut() {
         try? keychain.delete()
+        Task { try? await gitPontCredentialStore.deleteCredential(for: "gitkanban") }
         defaults.removeObject(forKey: connectionKey)
         defaults.removeObject(forKey: activeRepoKey)
         defaults.removeObject(forKey: activeBoardKey)
@@ -779,6 +858,120 @@ public final class AppModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    public func loadOrganizations() async {
+        guard let connection, connection.choice == .github,
+              connection.provider.capabilities.contains(.organizationList) else {
+            organizations = []
+            return
+        }
+        do {
+            organizations = try await connection.provider.organizations(context: connection.requestContext).items
+                .sorted { $0.login.localizedCaseInsensitiveCompare($1.login) == .orderedAscending }
+        } catch {
+            organizations = []
+            errorMessage = "Could not load organisations: \(error.localizedDescription)"
+        }
+    }
+
+    /// Create a repository and populate its board in one commit. The repo is added to
+    /// the sidebar only after the template commit lands, so Cancel and failed creation
+    /// never leave a placeholder there.
+    public func createBoardRepository(
+        repositoryName: String, namespace: String?, boardName: String, laneStyle: BoardLaneStyle
+    ) async {
+        guard let connection else { errorMessage = "Sign in before creating a board."; return }
+        let repoName = repositoryName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectName = boardName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !repoName.isEmpty, !projectName.isEmpty,
+              !repoName.contains(where: { $0 == "/" || $0 == "\\" }),
+              !projectName.contains(where: { $0 == "/" || $0 == "\\" }) else {
+            errorMessage = "Enter repository and board names without slashes."
+            return
+        }
+
+        boardCreationProgress = "Creating repository…"
+        errorMessage = nil
+        do {
+            let repository = try await connection.provider.createRepository(
+                GitCreateRepositoryRequest(name: repoName, namespace: namespace, isPrivate: true, initializeWithReadme: true),
+                context: connection.requestContext
+            )
+            pendingBoardSetup = repository
+            try await writeBoardTemplate(in: repository, boardName: projectName, laneStyle: laneStyle, login: connection.login)
+            pendingBoardSetup = nil
+            let added = addRepo(repository)
+            setBoards([SelectedBoard(folder: projectName, name: projectName)], for: added.id)
+            boardCreationProgress = "Opening board…"
+            if let selected = addedRepos.first(where: { $0.id == added.id }) {
+                await openBoard(selected, folder: projectName)
+            }
+            await loadRepos()
+            boardCreationProgress = nil
+        } catch {
+            boardCreationProgress = nil
+            errorMessage = pendingBoardSetup == nil
+                ? "Could not create repository: \(error.localizedDescription)"
+                : "The repository was created, but its board files weren't written. Try setting up the board again."
+        }
+    }
+
+    public func retryBoardSetup(boardName: String, laneStyle: BoardLaneStyle) async {
+        guard let repo = pendingBoardSetup, let connection else { return }
+        boardCreationProgress = "Setting up the board…"
+        do {
+            try await writeBoardTemplate(in: repo, boardName: boardName, laneStyle: laneStyle, login: connection.login)
+            pendingBoardSetup = nil
+            let added = addRepo(repo)
+            setBoards([SelectedBoard(folder: boardName, name: boardName)], for: added.id)
+            if let selected = addedRepos.first(where: { $0.id == added.id }) { await openBoard(selected, folder: boardName) }
+            await loadRepos()
+            boardCreationProgress = nil
+        } catch {
+            boardCreationProgress = nil
+            errorMessage = "Could not set up the board: \(error.localizedDescription)"
+        }
+    }
+
+    /// Make a no-account board inside a folder selected from Files or Finder.
+    public func createLocalBoard(in folderURL: URL, boardName rawName: String, laneStyle: BoardLaneStyle) async {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains(where: { $0 == "/" || $0 == "\\" }) else {
+            errorMessage = "Enter a board name without slashes."
+            return
+        }
+        let accessing = folderURL.startAccessingSecurityScopedResource()
+        defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
+        do {
+            let existing = try FileManager.default.contentsOfDirectory(atPath: folderURL.path)
+            guard existing.isEmpty else { errorMessage = "Choose an empty folder for this board."; return }
+            let now = ISO8601DateFormatter().string(from: Date())
+            let files = BoardTemplates.files(boardName: name, ownerLogin: "you", style: laneStyle, createdAt: now)
+            for (path, text) in files.sorted(by: { $0.key < $1.key }) {
+                let target = folderURL.appending(path: path)
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(text.utf8).write(to: target, options: .atomic)
+            }
+            let repo = try addLocalFolder(folderURL)
+            setBoards([SelectedBoard(folder: name, name: name)], for: repo.id)
+            if let saved = addedRepos.first(where: { $0.id == repo.id }) { await openBoard(saved, folder: name) }
+        } catch {
+            errorMessage = "Could not create a board in that folder: \(error.localizedDescription)"
+        }
+    }
+
+    private func writeBoardTemplate(in repo: GitRepository, boardName: String, laneStyle: BoardLaneStyle, login: String) async throws {
+        guard let connection, connection.provider.capabilities.contains(.batchCommit) else {
+            throw GitPontError.unsupportedCapability("batchCommit")
+        }
+        let branch = repo.reference.defaultBranch ?? "main"
+        let files = BoardTemplates.files(boardName: boardName, ownerLogin: login, style: laneStyle, createdAt: ISO8601DateFormatter().string(from: Date()))
+        let commit = GitMultiFileCommit(
+            repository: repo.reference, branch: branch, message: "Set up Tasks board",
+            operations: files.sorted { $0.key < $1.key }.map { .write($0.key, Data($0.value.utf8)) }
+        )
+        _ = try await connection.provider.commitFiles(commit, context: connection.requestContext)
     }
 
     public func fullName(_ repo: GitRepository) -> String {

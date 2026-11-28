@@ -25,16 +25,29 @@ struct BoardScreen: View {
             if model.isLoadingBoard && model.board == nil {
                 ProgressView("Loading board…")
             } else if let board = model.board {
-                Group {
-                    switch model.boardViewMode {
-                    // The calendar is a Mac view; on iPhone it shows as the board.
-                    case .lanes, .calendar: LanesView(columns: displayColumns(board))
-                    case .list: ListBoardView(columns: displayColumns(board))
+                if model.boardHasNoLanes {
+                    ContentUnavailableView {
+                        Label("This repository isn't a board yet", systemImage: "square.stack.3d.up")
+                    } description: {
+                        Text("Tasks can add a board folder and welcome card without changing the repository's other files.")
+                    } actions: {
+                        if model.activeRepo?.kind.isFolder == false {
+                            Button("Set Up a Board Here") { Task { await model.setUpBoardHere() } }
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
+                } else {
+                    Group {
+                        switch model.boardViewMode {
+                        // The calendar is a Mac view; on iPhone it shows as the board.
+                        case .lanes, .calendar: LanesView(columns: displayColumns(board))
+                        case .list: ListBoardView(columns: displayColumns(board))
+                        }
+                    }
+                    // The switch floats over the tasks: they scroll under it, it takes no band of its own (GITKITTIE-148).
+                    .safeAreaInset(edge: .top, spacing: 0) { modeBar }
+                    .background(Theme.window)
                 }
-                // The switch floats over the tasks: they scroll under it, it takes no band of its own (GITKITTIE-148).
-                .safeAreaInset(edge: .top, spacing: 0) { modeBar }
-                .background(Theme.window)
             } else {
                 ContentUnavailableView("No board", systemImage: "square.stack.3d.up",
                                        description: Text("This repo has no project boards."))

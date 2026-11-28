@@ -3,6 +3,7 @@ import GitKanbanKit
 import GitPontCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Top-level flow: restore → connect → pick a repo → board.
 struct RootView: View {
@@ -64,8 +65,10 @@ private struct ConnectView: View {
     @State private var choice: ProviderChoice = .github
     @State private var serverURL = ""
     @State private var token = ""
-    /// Presents GitHub's device-flow page in an in-app Safari View Controller.
-    @State private var showGitHubSignIn = false
+    @State private var showOtherProviders = false
+    @State private var showLocalBoardPicker = false
+    @State private var localFolderURL: URL?
+    @State private var webSignIn = WebSignInSession()
 
     var body: some View {
         Form {
@@ -84,86 +87,60 @@ private struct ConnectView: View {
                 if let device = model.deviceAuth {
                     deviceCodeSection(device)
                 } else {
-                    // First thing on the screen, before any sign-in option. Someone without a
-                    // GitHub account — an App Store reviewer included — otherwise hits the
-                    // sign-in wall and has no way past it. The demo is the full app on an
-                    // in-memory repo, not a preview, so it is worth saying so plainly.
                     Section {
                         Button {
-                            Task { await model.loadDemo() }
+                            Task { await model.startGitHubOAuth() }
                         } label: {
-                            HStack {
-                                Image(systemName: "sparkles")
-                                Text("Open the demo board").fontWeight(.semibold)
+                            HStack(spacing: 12) {
+                                Image(systemName: "person.badge.key.fill")
+                                Text("Sign in with GitHub").fontWeight(.semibold)
                                 Spacer()
+                                if model.isConnecting { ProgressView() }
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                    } header: {
-                        Text("No account?")
-                    } footer: {
-                        Text("A sample board with every feature working — add, edit, move and delete cards, offline. No account, no sign-in.")
+                        .disabled(model.isConnecting)
                     }
 
                     Section {
+                        Button("Other Git provider…") { showOtherProviders.toggle() }
+                            .font(.callout)
+                        if showOtherProviders {
+                            Picker("Provider", selection: $choice) {
+                                ForEach(ProviderChoice.allCases) { Text($0.title).tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                            if choice.needsServerURL {
+                                TextField("GitLab server URL (e.g. git.acme.com)", text: $serverURL)
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                            }
+                            SecureField("Personal access token", text: $token)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            Button("Connect") { Task { await model.connect(choice: choice, serverURL: serverURL, token: token) } }
+                                .disabled(model.isConnecting || token.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+
+                    Section {
+                        Button("Start without an account") { showLocalBoardPicker = true }
+                        Button("Open the demo board") { Task { await model.loadDemo() } }
+                            .font(.callout)
+                    } footer: {
+                        Text("Choose an empty folder in iCloud Drive or Files for a board you keep. The demo is a sample and is not saved.")
+                    }
+
+                    Section("Folder on your Mac") {
                         FolderServerPicker()
-                    } header: {
-                        Text("Folder on your Mac")
-                    } footer: {
-                        Text("Macs running the Tasks folder server show up here when you're on the same network. Once added, they keep working away from home over Tailscale. No git account needed.")
                     }
-
-                    Section("Provider") {
-                        Picker("Provider", selection: $choice) {
-                            ForEach(ProviderChoice.allCases) { Text($0.title).tag($0) }
+                    .font(.callout)
+                    .fileImporter(isPresented: $showLocalBoardPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                        switch result {
+                        case .success(let urls):
+                            guard let url = urls.first else { return }
+                            Task { await model.createLocalBoard(in: url, boardName: "My Tasks", laneStyle: .simple) }
+                        case .failure(let error):
+                            model.errorMessage = "Could not open the selected folder: \(error.localizedDescription)"
                         }
-                        .pickerStyle(.menu)
-                        if choice.needsServerURL {
-                            TextField("GitLab server URL (e.g. git.acme.com)", text: $serverURL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                        }
-                    }
-
-                    if choice == .github {
-                        Section {
-                            Button {
-                                Task { await model.startGitHubOAuth() }
-                            } label: {
-                                HStack {
-                                    Image(systemName: "person.badge.key.fill")
-                                    Text("Sign in with GitHub")
-                                    Spacer()
-                                    if model.isConnecting { ProgressView() }
-                                }
-                            }
-                            .disabled(model.isConnecting)
-                        } footer: {
-                            Text("Authorise on github.com without leaving the app — no token to create.")
-                        }
-                    }
-
-                    Section {
-                        SecureField("Personal access token", text: $token)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button {
-                            Task { await model.connect(choice: choice, serverURL: serverURL, token: token) }
-                        } label: {
-                            HStack {
-                                Spacer()
-                                if model.isConnecting && model.deviceAuth == nil { ProgressView() }
-                                else { Text("Connect with Token").fontWeight(.semibold) }
-                                Spacer()
-                            }
-                        }
-                        .disabled(model.isConnecting || token.trimmingCharacters(in: .whitespaces).isEmpty)
-                    } header: {
-                        Text(choice == .github ? "Or use a token" : "Personal access token")
-                    } footer: {
-                        Text("Create a token with repository read/write scope in your provider's settings.")
                     }
 
                 }
@@ -177,21 +154,12 @@ private struct ConnectView: View {
         }
         .themedList()
         .navigationTitle("Connect")
-        // Copy the code as soon as it arrives so it is ready to paste, but do not open
-        // GitHub yet — the page asks for the code immediately, and opening it first puts
-        // the code behind the browser the user needs it for. They open it themselves.
-        // The session going back to nil means sign-in finished, expired, or was
-        // cancelled — close the browser if it is still up.
         .onChange(of: model.deviceAuth?.userCode) { _, userCode in
-            if let userCode {
+            if let userCode, let device = model.deviceAuth {
                 UIPasteboard.general.string = userCode
+                webSignIn.present(device.verificationURI)
             } else {
-                showGitHubSignIn = false
-            }
-        }
-        .sheet(isPresented: $showGitHubSignIn) {
-            if let device = model.deviceAuth {
-                SafariView(url: device.verificationURI).ignoresSafeArea()
+                webSignIn.close()
             }
         }
     }
@@ -200,7 +168,7 @@ private struct ConnectView: View {
     private func deviceCodeSection(_ device: GitOAuthDeviceSession) -> some View {
         Section("Sign in with GitHub") {
             VStack(spacing: 12) {
-                Text("Copied. Open GitHub, paste this code, and confirm to authorise Tasks.")
+                Text("GitHub is open in the system sign-in sheet. Paste the copied code there.")
                     .font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -217,10 +185,8 @@ private struct ConnectView: View {
                     } label: { Label("Copy Code", systemImage: "doc.on.doc") }
                         .buttonStyle(.borderless)
                     Spacer()
-                    Button {
-                        showGitHubSignIn = true
-                    } label: { Label("Open GitHub", systemImage: "safari") }
-                        .buttonStyle(.borderedProminent)
+                    Text("Waiting for approval…")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
 
                 HStack(spacing: 8) {
@@ -243,6 +209,7 @@ private struct HomeView: View {
     let updates: AppUpdates
     @Environment(AppModel.self) private var model
     @State private var showAdd = false
+    @State private var showNewBoard = false
     @State private var showAddServer = false
     @State private var showConnect = false
     @State private var showAISettings = false
@@ -309,6 +276,7 @@ private struct HomeView: View {
     private var addMenu: some View {
         Group {
             if model.isConnected {
+                Button("Create a New Board…", systemImage: "plus.square") { showNewBoard = true }
                 Button("Add Repository…", systemImage: "book.closed") { showAdd = true }
             }
             Button("Add Folder Server…", systemImage: "server.rack") { showAddServer = true }
@@ -514,6 +482,7 @@ private struct HomeView: View {
                     Text("Add a repository or a folder server, then browse it to pick which boards to show.")
                 } actions: {
                     if model.isConnected {
+                        Button("Create a New Board") { showNewBoard = true }.buttonStyle(.borderedProminent)
                         Button("Add Repository") { showAdd = true }.buttonStyle(.borderedProminent)
                     }
                     Button("Add Folder Server") { showAddServer = true }
@@ -577,6 +546,7 @@ private struct HomeView: View {
             showReviews = true
         }
         .sheet(isPresented: $showAdd) { NavigationStack { AddRepoView() }.environment(model) }
+        .sheet(isPresented: $showNewBoard) { NewBoardSheet().environment(model) }
         .sheet(isPresented: $showAddServer) {
             NavigationStack {
                 Form {
@@ -621,6 +591,7 @@ private struct AddRepoView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var picked: AddedRepo?
+    @State private var removePickedOnCancel = false
 
     private var available: [GitRepository] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -635,6 +606,7 @@ private struct AddRepoView: View {
             } else {
                 List(available, id: \.reference) { repo in
                     Button {
+                        removePickedOnCancel = !model.addedRepos.contains { $0.fullName == model.fullName(repo) }
                         picked = model.addRepo(repo)
                     } label: {
                         HStack(spacing: 10) {
@@ -655,10 +627,13 @@ private struct AddRepoView: View {
         }
         .navigationTitle("Add Repository")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
-        .task { if model.repos.isEmpty { await model.loadRepos() } }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+        }
+        .task { await model.loadRepos() }
         .navigationDestination(item: $picked) { repo in
-            BoardPickerView(repo: repo, onDone: { dismiss() })
+            BoardPickerView(repo: repo, onDone: { dismiss() }, removeOnCancel: removePickedOnCancel)
         }
     }
 }
@@ -670,14 +645,17 @@ private struct BoardPickerView: View {
     @Environment(\.dismiss) private var dismiss
     let repo: AddedRepo
     var onDone: (() -> Void)? = nil
+    var removeOnCancel: Bool = false
 
     /// folder path → display name of the boards you've checked.
     @State private var selected: [String: String] = [:]
+    @State private var didCommit = false
 
     var body: some View {
         FolderLevel(repo: repo, path: "", title: repo.name, selected: $selected) {
             let boards = selected.map { SelectedBoard(folder: $0.key, name: $0.value) }
             model.setBoards(boards, for: repo.id)
+            didCommit = true
             if let onDone { onDone() } else { dismiss() }
         }
         .onAppear {
@@ -685,6 +663,8 @@ private struct BoardPickerView: View {
                 selected = Dictionary(uniqueKeysWithValues: repo.boards.map { ($0.folder, $0.name) })
             }
         }
+        .onDisappear { if !didCommit && removeOnCancel { model.removeAddedRepo(repo) } }
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
     }
 }
 

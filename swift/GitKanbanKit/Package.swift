@@ -37,13 +37,14 @@ let package = Package(
                 "GitKittieKit",
                 "TasksAgentTools",
                 .product(name: "GitPontCore", package: "git-pont"),
+                .product(name: "GitPontKeychain", package: "git-pont"),
                 .product(name: "GitPontGitHub", package: "git-pont"),
                 .product(name: "GitPontGitLab", package: "git-pont")
             ]
         ),
         .testTarget(
             name: "GitKanbanKitTests",
-            dependencies: ["GitKanbanKit", "GitKittieKit", "TasksAgentTools", "TasksCLIKit"]
+            dependencies: ["GitKanbanKit", "GitKittieKit", "TasksAgentTools", "TasksCLIKit", .product(name: "GitPontCore", package: "git-pont"), .product(name: "GitPontGitHub", package: "git-pont")]
         )
     ]
 )

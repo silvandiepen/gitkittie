@@ -80,6 +80,7 @@ private struct TitleBarHider: NSViewRepresentable {
 private struct WorkspaceSplit: View {
     @Environment(AppModel.self) private var model
     @State private var showAdd = false
+    @State private var showNewBoard = false
     @State private var showAddServer = false
     @State private var showConnect = false
     @State private var serverAddress = ""
@@ -368,6 +369,7 @@ private struct WorkspaceSplit: View {
                     Divider()
                 }
                 if model.isConnected {
+                    Button("Create a New Board…", systemImage: "plus.square") { showNewBoard = true }
                     Button("Add Repository…", systemImage: "book.closed") { showAdd = true }
                 }
                 Button("Open a Folder…", systemImage: "folder") { openFolder() }
@@ -513,6 +515,8 @@ private struct WorkspaceSplit: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                         if model.isConnected {
+                            Button("Create a New Board") { showNewBoard = true }
+                                .buttonStyle(.borderedProminent)
                             Button("Add Repository") { showAdd = true }
                                 .buttonStyle(.bordered)
                         }
@@ -609,6 +613,7 @@ private struct WorkspaceSplit: View {
             NewTaskBoardPicker().environment(model)
         }
         .sheet(isPresented: $showAdd) { NavigationStack { AddRepoView() }.environment(model).frame(minWidth: 460, minHeight: 480) }
+        .sheet(isPresented: $showNewBoard) { NewBoardSheet().environment(model).frame(minWidth: 480, minHeight: 520) }
         .sheet(item: $browseRepo) { repo in NavigationStack { BoardPickerView(repo: repo) }.environment(model).frame(minWidth: 460, minHeight: 480) }
         .sheet(item: $storageRepo) { repo in NavigationStack { StorageSettingsSheet(repo: repo) }.environment(model).frame(minWidth: 520, minHeight: 620) }
         .sheet(isPresented: $showConnect) {
@@ -721,12 +726,12 @@ func pickFolder() -> URL? {
 /// Clean splash/connect screen with minimal, luxurious design.
 private struct ConnectView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openURL) private var openURL
 
     @State private var choice: ProviderChoice = .github
     @State private var serverURL = ""
     @State private var token = ""
     @State private var showTokenField = false
+    @State private var webSignIn = WebSignInSession()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -756,36 +761,7 @@ private struct ConnectView: View {
                 deviceCodeView(device)
             } else {
                 VStack(spacing: 16) {
-                    // Demo button - primary action for no-account users
-                    Button {
-                        Task { await model.loadDemo() }
-                    } label: {
-                        HStack {
-                            Image(systemName: "sparkles")
-                            Text("Try the Demo")
-                        }
-                        .font(.body.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                    // A plain folder — no git; the folder's own sync tool (e.g. GitFolder) commits.
-                    Button {
-                        if let url = pickFolder() { try? model.addLocalFolder(url) }
-                    } label: {
-                        HStack {
-                            Image(systemName: "folder")
-                            Text("Open a Folder…")
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-
-                    // Sign in with GitHub
+                    // GitHub is the primary first-run path.
                     Button {
                         Task { await model.startGitHubOAuth() }
                     } label: {
@@ -801,7 +777,8 @@ private struct ConnectView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .disabled(model.isConnecting)
 
                     // Token / other providers - collapsed by default
@@ -838,12 +815,27 @@ private struct ConnectView: View {
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) { showTokenField = true }
                         } label: {
-                            Text("Use a token instead")
+                                Text("Other Git provider…")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                     }
+
+                    Button {
+                        if let url = pickFolder() {
+                            Task { await model.createLocalBoard(in: url, boardName: "My Tasks", laneStyle: .simple) }
+                        }
+                    } label: {
+                        Text("Start without an account")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button("Try the Demo") { Task { await model.loadDemo() } }
+                        .font(.caption)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: 320)
             }
@@ -866,6 +858,14 @@ private struct ConnectView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.window)
+        .onChange(of: model.deviceAuth?.userCode) { _, code in
+            if let code, let device = model.deviceAuth {
+                Platform.copy(code)
+                webSignIn.present(device.verificationURI)
+            } else {
+                webSignIn.close()
+            }
+        }
     }
 
     private func deviceCodeView(_ device: GitOAuthDeviceSession) -> some View {
@@ -887,10 +887,8 @@ private struct ConnectView: View {
                 }
                 .buttonStyle(.bordered)
 
-                Button { openURL(device.verificationURI) } label: {
-                    Label("Open GitHub", systemImage: "arrow.up.right")
-                }
-                .buttonStyle(.borderedProminent)
+                Text("GitHub is open in the sign-in sheet. Paste the copied code there.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
 
             HStack(spacing: 8) {
@@ -906,7 +904,6 @@ private struct ConnectView: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: 360)
-        .onAppear { openURL(device.verificationURI) }
     }
 }
 
@@ -916,6 +913,7 @@ private struct AddRepoView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var picked: AddedRepo?
+    @State private var removePickedOnCancel = false
 
     private var available: [GitRepository] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -930,6 +928,7 @@ private struct AddRepoView: View {
             } else {
                 List(available, id: \.reference) { repo in
                     Button {
+                        removePickedOnCancel = !model.addedRepos.contains { $0.fullName == model.fullName(repo) }
                         picked = model.addRepo(repo)
                     } label: {
                         HStack(spacing: 10) {
@@ -947,11 +946,13 @@ private struct AddRepoView: View {
         }
         .navigationTitle("Add Repository")
         .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .automatic) { Button { Task { await model.loadRepos() } } label: { Image(systemName: "arrow.clockwise") }.help("Refresh repositories") }
             ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
         }
-        .task { if model.repos.isEmpty { await model.loadRepos() } }
+        .task { await model.loadRepos() }
         .navigationDestination(item: $picked) { repo in
-            BoardPickerView(repo: repo, onDone: { dismiss() })
+            BoardPickerView(repo: repo, onDone: { dismiss() }, removeOnCancel: removePickedOnCancel)
         }
     }
 }
@@ -964,8 +965,10 @@ private struct BoardPickerView: View {
     @Environment(\.dismiss) private var dismiss
     let repo: AddedRepo
     var onDone: (() -> Void)? = nil
+    var removeOnCancel: Bool = false
 
     @State private var selected: [String: String] = [:]
+    @State private var didCommit = false
     /// The folders next to the boards the repo already has, per parent folder.
     @State private var siblings: [(parent: String, folders: [BoardFileEntry])]?
     @State private var filter = ""
@@ -981,6 +984,7 @@ private struct BoardPickerView: View {
     private func commit() {
         let boards = selected.map { SelectedBoard(folder: $0.key, name: $0.value) }
         model.setBoards(boards, for: repo.id)
+        didCommit = true
         if let onDone { onDone() } else { dismiss() }
     }
 
@@ -1002,6 +1006,8 @@ private struct BoardPickerView: View {
                 selected = Dictionary(uniqueKeysWithValues: repo.boards.map { ($0.folder, $0.name) })
             }
         }
+        .onDisappear { if !didCommit && removeOnCancel { model.removeAddedRepo(repo) } }
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
     }
 
     private var quickPicker: some View {
