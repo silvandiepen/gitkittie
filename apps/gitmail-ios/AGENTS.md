@@ -17,7 +17,7 @@ MAIL-050..053, MAIL-067..070, MAIL-072 and MAIL-073..080, ThreatModel.md) first.
   `Compose/` (compose, drafts, outbox), `Accounts/`, `Settings/` (with `NotificationsScreen`: account, space and list levels, MAIL-085). Tapping a notification opens its conversation (`AppModel.openFromNotification`, MAIL-086; `RootView` pushes the reader).
 - `Tests` — hosted in the app (the Keychain test needs its entitlement); `UITests` — the flow
   against the local test server, with screenshots. Every UI test adds its account through
-  `UITests/AddAccountForm.swift`, which reads each replaced field back (GKM-086); a tapped
+  `UITests/AddAccountForm.swift`, which reads each replaced field back (GKM-086), taps TLS only once the Security menu has stopped moving and chooses again once if the read-back is wrong (GKM-114), and logs its steps to a file so a killed runner (GKM-092) is attached to the next add-account's result; a tapped
   notification is `UITestLaunch.notificationTapped` plus `GKM_UITEST_NOTIFICATION_SUBJECT`
   (Debug only, GKM-085).
 

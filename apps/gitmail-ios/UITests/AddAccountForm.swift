@@ -26,15 +26,21 @@ struct AddAccountForm {
 
     /// Other IMAP, pointed at the local server; the sheet is left open.
     func fillIn(_ user: LocalMailServer.User, on server: LocalMailServer) {
+        reportPreviousRunKilled()
+        step("start")
+        step("provider")
         let picker = app.segmentedControls["providerPicker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 5))
         picker.buttons["Other IMAP"].tap()
+        step("address")
         type(user.address, into: app.textFields["addressField"])
+        step("password")
         type(user.password, into: app.secureTextFields["passwordField"])
         // When the password field scrolls away, iOS may offer to save it.
         for (field, value) in [("imapHostField", "localhost"), ("imapPortField", String(server.imapsPort)),
                                ("smtpHostField", "localhost"), ("smtpPortField", String(server.smtpsPort))] {
             declineSavePassword(wait: 1)
+            step(field)
             replace(app.textFields[field], with: value)
         }
         declineSavePassword(wait: 1)
@@ -45,6 +51,7 @@ struct AddAccountForm {
     /// offer to save the password meanwhile, over the sheet, where it holds the sheet open until
     /// it is answered; the test declines.
     func confirm() {
+        step("confirm")
         hideKeyboard()
         app.buttons["addAccountConfirm"].tap()
         let added = waitFor(timeout: 60) {
@@ -57,6 +64,7 @@ struct AddAccountForm {
             shot.lifetime = .keepAlways
             test.add(shot)
         }
+        step("done (added: \(added))")
         XCTAssertTrue(added, "the account was not added: \(errorText())")
     }
 
@@ -131,21 +139,105 @@ struct AddAccountForm {
         return false
     }
 
+    /// Chooses TLS in the Security menu and reads it back. The menu's items exist, and report
+    /// hittable, while it is still opening; a tap then is dropped and the menu stays open with
+    /// STARTTLS ticked (GKM-114, the CI screenshot). So the tap waits for the menu to stop moving,
+    /// and a choice that did not take is made once more; a second miss fails with both readings.
     private func chooseTLS() {
+        step("choose TLS")
         hideKeyboard()
         let picker = app.buttons["smtpSecurityPicker"]
         for _ in 0..<6 where !(picker.exists && picker.isHittable) { app.swipeUp() }
-        // The menu's items exist while it is still opening, before they can be tapped ("activation
-        // point invalid"): tap TLS once it can be, and open the menu again if it never could.
-        let tls = app.buttons["TLS"]
-        for _ in 0..<3 {
-            picker.tap()
-            if tls.waitForExistence(timeout: 5), waitFor(timeout: 5, { tls.isHittable }) { break }
+        var readings: [String] = []
+        for attempt in 1...2 {
+            if !app.buttons["TLS"].exists { picker.tap() }
+            guard let tls = settledMenuItem("TLS") else {
+                // Never settled: close what is open and open it again on the next attempt.
+                readings.append("attempt \(attempt): the menu never offered a settled TLS item, picker reads \(picker.label)")
+                dismissMenu()
+                continue
+            }
+            tls.tap()
+            let chosen = waitFor(timeout: 5) { Self.readsTLS(picker.label) && !app.buttons["TLS"].exists }
+            readings.append("attempt \(attempt): picker reads \(picker.label), menu \(app.buttons["TLS"].exists ? "still open" : "closed")")
+            if chosen { return }
+            dismissMenu()
         }
-        XCTAssertTrue(tls.isHittable, "the Security menu offers TLS")
-        tls.tap()
-        XCTAssertTrue(waitFor(timeout: 5) { picker.label.hasSuffix("TLS") && !picker.label.hasSuffix("STARTTLS") },
-                      "Security reads \(picker.label), not TLS")
+        attachScreenshot("security-not-tls")
+        XCTFail("Security is not TLS after two tries (\(readings.joined(separator: "; ")))")
+    }
+
+    private static func readsTLS(_ label: String) -> Bool { label.hasSuffix("TLS") && !label.hasSuffix("STARTTLS") }
+
+    /// The menu item once it is hittable and its frame has not changed between two looks, so the
+    /// menu has stopped opening; nil when that does not happen in 10 seconds.
+    private func settledMenuItem(_ name: String) -> XCUIElement? {
+        let item = app.buttons[name]
+        var last = CGRect.null
+        let settled = waitFor(timeout: 10) {
+            guard item.exists, item.isHittable else { last = .null; return false }
+            let frame = item.frame
+            defer { last = frame }
+            return frame == last
+        }
+        return settled ? item : nil
+    }
+
+    /// A menu left open is closed by a tap on its picker's row label, outside the menu.
+    private func dismissMenu() {
+        guard app.buttons["TLS"].exists else { return }
+        app.staticTexts["Servers"].firstMatch.tap()
+        _ = app.buttons["TLS"].waitForNonExistence(timeout: 3)
+    }
+
+    private func attachScreenshot(_ name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "\(UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")-\(name)"
+        shot.lifetime = .keepAlways
+        test.add(shot)
+    }
+
+    // MARK: Breadcrumbs
+
+    /// "Test crashed with signal kill" leaves nothing behind (GKM-092): the runner is gone with
+    /// whatever it knew. So each step is appended to a file, with the runner's memory, and the
+    /// next add-account in the same run (the runner is relaunched into the same container)
+    /// attaches the file when its last line is not "done": that is what was running when it died.
+    private static let breadcrumbFile = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("gkm-add-account-steps.log")
+
+    private func step(_ name: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(test.name) \(name) runner-footprint=\(Self.footprintMB()) MB\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: Self.breadcrumbFile) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: Self.breadcrumbFile)
+        }
+    }
+
+    private func reportPreviousRunKilled() {
+        defer { try? FileManager.default.removeItem(at: Self.breadcrumbFile) }
+        guard let log = try? String(contentsOf: Self.breadcrumbFile, encoding: .utf8),
+              let last = log.split(separator: "\n").last, !last.contains(" done") else { return }
+        let note = XCTAttachment(string: "The previous add-account did not finish; it was running:\n\(log)")
+        note.name = "previous-add-account-did-not-finish"
+        note.lifetime = .keepAlways
+        test.add(note)
+    }
+
+    /// The runner's own physical footprint in MB (the app's is not readable from the runner).
+    private static func footprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : -1
     }
 
     private func errorText() -> String {
