@@ -227,7 +227,17 @@ public struct TaskImage: Identifiable, Sendable {
         let hasAlpha = Self.hasTransparency(cropped)
         guard let encoded = Self.encode(cropped, as: hasAlpha ? .png : .jpeg,
                                         quality: hasAlpha ? nil : 0.8) else { return nil }
-        return TaskImage(data: encoded, fileExtension: hasAlpha ? "png" : "jpg", annotations: annotations)
+        let croppedAnnotations = annotations.compactMap { annotation -> ImageAnnotation? in
+            let visible = annotation.rect.standardized.intersection(rect)
+            guard !visible.isNull, visible.width > 0, visible.height > 0 else { return nil }
+            return ImageAnnotation(id: annotation.id,
+                                   rect: CGRect(x: (visible.minX - rect.minX) / rect.width,
+                                                y: (visible.minY - rect.minY) / rect.height,
+                                                width: visible.width / rect.width,
+                                                height: visible.height / rect.height),
+                                   comment: annotation.comment)
+        }
+        return TaskImage(data: encoded, fileExtension: hasAlpha ? "png" : "jpg", annotations: croppedAnnotations)
     }
 
     /// The file name an image gets on a card: `screenshot-<stamp>.png`, numbered when a

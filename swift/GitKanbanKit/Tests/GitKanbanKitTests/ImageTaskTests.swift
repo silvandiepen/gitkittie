@@ -260,9 +260,13 @@ final class ImageTaskTests: XCTestCase {
     }
 
     func testCroppingUsesNormalizedTopLeftCoordinates() throws {
-        let source = try XCTUnwrap(TaskImage.from(image(width: 400, height: 200)))
+        var source = try XCTUnwrap(TaskImage.from(image(width: 400, height: 200)))
+        source.annotations = [ImageAnnotation(rect: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), comment: "inside"),
+                              ImageAnnotation(rect: CGRect(x: 0, y: 0, width: 0.1, height: 0.1), comment: "outside")]
         let cropped = try XCTUnwrap(source.cropped(to: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)))
         XCTAssertEqual(cropped.pixelSize, CGSize(width: 200, height: 100))
+        XCTAssertEqual(cropped.annotations.map(\.comment), ["inside"])
+        XCTAssertEqual(cropped.annotations.first?.rect, CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
     func testPlainTextIsNotAnImageDrop() {
