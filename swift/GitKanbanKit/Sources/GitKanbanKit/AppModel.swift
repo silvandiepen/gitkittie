@@ -75,7 +75,7 @@ public final class AppModel {
     /// Storage private to the running app (macOS, tests).
     public init() {
         defaults = .standard
-        rateLimitResetAt = defaults.object(forKey: Self.rateLimitResetKey) as? Date
+        rateLimitResetAt = Self.pendingRateLimitReset(in: defaults)
         keychain = KeychainService(service: Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban")
         gitPontCredentialStore = KeychainCredentialStore(service: (Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban") + ".git-pont")
         bucketCredentials = BucketCredentialStore(service: (Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban") + ".storage")
@@ -93,7 +93,7 @@ public final class AppModel {
     /// asking macOS for a group's container makes the folder, under ~/Library/Group Containers.
     public init(appGroup: String, keychainService: String, migratesLegacyStorage: Bool, storageDirectory: URL? = nil) {
         defaults = UserDefaults(suiteName: appGroup) ?? .standard
-        rateLimitResetAt = defaults.object(forKey: Self.rateLimitResetKey) as? Date
+        rateLimitResetAt = Self.pendingRateLimitReset(in: defaults)
         keychain = KeychainService(service: keychainService, accessGroup: appGroup)
         gitPontCredentialStore = KeychainCredentialStore(service: keychainService + ".git-pont", accessGroup: appGroup)
         bucketCredentials = BucketCredentialStore(service: keychainService + ".storage", accessGroup: appGroup)
@@ -281,6 +281,17 @@ public final class AppModel {
         formatter.dateStyle = .none
         let provider = connection?.choice == .gitlabCloud || connection?.choice == .gitlabSelfHosted ? "GitLab" : "GitHub"
         return "\(provider)'s limit for your account is used up until \(formatter.string(from: rateLimitResetAt)) — showing the last copy"
+    }
+
+    /// A reset saved by an earlier run, only while it is still ahead: one that has passed
+    /// would otherwise keep the banner up and refreshes paused for good.
+    static func pendingRateLimitReset(in defaults: UserDefaults, now: Date = Date()) -> Date? {
+        guard let reset = defaults.object(forKey: rateLimitResetKey) as? Date else { return nil }
+        guard reset > now else {
+            defaults.removeObject(forKey: rateLimitResetKey)
+            return nil
+        }
+        return reset
     }
 
     func recordRateLimit(_ error: Error) {
