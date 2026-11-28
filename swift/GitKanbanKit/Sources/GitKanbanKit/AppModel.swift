@@ -128,6 +128,18 @@ public final class AppModel {
     public var selectedProject: BoardProject?
     public var board: LoadedBoard?
     public var isLoadingBoard = false
+    #if GITPONT_ISSUES
+    /// Read-only issues loaded on demand for the active provider repository.
+    public internal(set) var githubIssues: [GitIssue] = []
+    public internal(set) var isLoadingGitHubIssues = false
+    public var githubIssuesHasMore: Bool { issueNextPage != nil }
+    public internal(set) var githubIssuesError: String?
+    @ObservationIgnored var issueListKey: IssueListKey?
+    @ObservationIgnored var issueLastRefresh: Date?
+    @ObservationIgnored var issueRequest: UUID?
+    @ObservationIgnored var issueRetryNextPage = false
+    var issueNextPage: Int?
+    #endif
     /// Set to ask the board screen for the open board's full settings (lanes, priorities, members).
     public var wantsProjectSettings = false
     /// Asked for from the sidebar's footer; the board screen shows the sheet.
