@@ -20,6 +20,7 @@ final class LaneSwipeUITests: XCTestCase {
 
     private func openPets() throws -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchArguments += ["-gitkanban.activeRepo", ""]  // start on the home list, not in the board the last test opened
         app.launch()
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Pets'")).firstMatch
         guard row.waitForExistence(timeout: 15) else {
@@ -101,6 +102,7 @@ final class LaneSwipeUITests: XCTestCase {
 
     func testFavouritesAreAtTheTopOfTheList() throws {
         let app = XCUIApplication()
+        app.launchArguments += ["-gitkanban.activeRepo", ""]  // start on the home list, not in the board the last test opened
         app.launch()
         guard app.buttons["homeAllTasksRow"].waitForExistence(timeout: 15) else { throw XCTSkip("No boards: run scripts/seed-polish-fixture.sh first") }
         let favorites = app.otherElements["homeFavorites"]

@@ -19,6 +19,7 @@ final class ReviewAcknowledgeUITests: XCTestCase {
 
     func testAcknowledgingAFileNeedsNoResponse() throws {
         let app = XCUIApplication()
+        app.launchArguments += ["-gitkanban.activeRepo", ""]  // start on the home list, not in the board the last test opened
         app.launch()
         let row = app.buttons["homeReviewsRow"]
         guard row.waitForExistence(timeout: 15) else {
