@@ -26,6 +26,33 @@ extension AppModel {
     private static let channelsKey = "gitkanban.push.channels"
     private static let pushedKey = "gitkanban.push.announced"
     private static let urgentOnlyKey = "gitkanban.notify.urgentOnly"
+    private static let dismissedOffersKey = "gitkanban.push.dismissedOffers"
+
+    /// Whether the repository just added can be turned on now and has not been dismissed before.
+    public var shouldOfferReviewPushForAddedRepo: Bool {
+        guard notifiesReviews, notificationsAllowed == true,
+              let repoID = reviewPushOfferRepoID,
+              !(defaults.stringArray(forKey: Self.dismissedOffersKey) ?? []).contains(repoID) else { return false }
+        return instantNotifications[repoID] == .needsChannel || {
+            if case .needsInstall? = instantNotifications[repoID] { return true }
+            return false
+        }()
+    }
+
+    func noteNewRepoForReviewPushOffer(_ repo: AddedRepo) {
+        guard !repo.kind.isFolder else { return }
+        reviewPushOfferRepoID = repo.id
+        Task { await registerForReviewPushes() }
+    }
+
+    /// Dismiss the post-add offer permanently for this repo.
+    public func dismissReviewPushOffer() {
+        guard let repoID = reviewPushOfferRepoID else { return }
+        var dismissed = defaults.stringArray(forKey: Self.dismissedOffersKey) ?? []
+        if !dismissed.contains(repoID) { dismissed.append(repoID) }
+        defaults.set(dismissed, forKey: Self.dismissedOffersKey)
+        reviewPushOfferRepoID = nil
+    }
 
     /// Notify only about requests marked `notify: urgent`; others still count on the badge.
     public var notifiesUrgentReviewsOnly: Bool {
