@@ -609,7 +609,7 @@ struct CardDetailInspector: View {
 
 /// Create a task in a lane — typed, or from images (dropped on the board, dropped on this
 /// sheet or added with Add Images…). Images can be marked up, and an empty title and
-/// description are written from them, the way the iPhone's share sheet does.
+/// description are suggested from them, and used only when accepted.
 struct NewTaskSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -632,9 +632,8 @@ struct NewTaskSheet: View {
     @State private var isCreating = false
     /// Why the last draft gave nothing, or why an image could not be added.
     @State private var draftProblem: String?
-    /// What was last written for the user, so a new draft may replace it but never their own text.
-    @State private var draftedTitle = ""
-    @State private var draftedBody = ""
+    /// What the model suggests, waiting to be accepted or rejected one by one (GITKITTIE-152).
+    @State private var suggestions = DraftSuggestionSet()
     @State private var recognizedText: [TaskImage.ID: String] = [:]
 
     private var config: EffectiveConfig? { model.board?.config }
@@ -651,7 +650,10 @@ struct NewTaskSheet: View {
             Form {
                 if !images.isEmpty, !canDraft { noDraftingNotice }
                 Section {
-                    TextField("Title", text: $title, prompt: Text(images.isEmpty ? "Title" : "Written from the image if empty"))
+                    HStack {
+                        TextField("Title", text: $title, prompt: Text(images.isEmpty ? "Title" : "Suggested from the image"))
+                        DictationButton(text: $title, identifier: "dictateTitle")
+                    }
                     Picker("Lane", selection: $laneID) {
                         ForEach(lanes) { Text($0.name).tag($0.id) }
                     }
@@ -700,7 +702,12 @@ struct NewTaskSheet: View {
                         }
                     }
                 }
-                Section("Description") { TextEditor(text: $body_).frame(minHeight: 140) }
+                DraftSuggestionsSection(suggestions: suggestions.items, accept: accept, reject: { suggestions.reject($0.id) })
+                Section {
+                    TextEditor(text: $body_).frame(minHeight: 140)
+                } header: {
+                    HStack { Text("Description"); Spacer(); DictationButton(text: $body_, identifier: "dictateDescription") }
+                }
                 imagesSection
             }
             .formStyle(.grouped)
@@ -752,7 +759,17 @@ struct NewTaskSheet: View {
                         Button { Task { await enhance() } } label: {
                             Label("Enhance", systemImage: "wand.and.stars")
                         }
-                        .help("Write the title and description from what is typed and the images")
+                        .help("Suggest a title and description from what is typed and the images")
+                        .disabled(isDrafting || (title.trimmingCharacters(in: .whitespaces).isEmpty
+                                                 && body_.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty))
+                    }
+                }
+                if canDraft {
+                    ToolbarItem {
+                        Button { Task { await suggestSplit() } } label: {
+                            Label("Split", systemImage: "square.split.2x1")
+                        }
+                        .help("Suggest splitting what is typed into separate tasks")
                         .disabled(isDrafting || (title.trimmingCharacters(in: .whitespaces).isEmpty
                                                  && body_.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty))
                     }
@@ -794,7 +811,7 @@ struct NewTaskSheet: View {
                 Spacer()
                 if isDrafting {
                     ProgressView().controlSize(.small)
-                    Text("Writing a title and description").foregroundStyle(.secondary)
+                    Text("Thinking of suggestions").foregroundStyle(.secondary)
                 }
             }
         } header: {
@@ -802,7 +819,7 @@ struct NewTaskSheet: View {
         } footer: {
             Text(images.isEmpty
                  ? "Drop a screenshot here or on the board to make a task from it."
-                 : "Click an image to mark what is wrong. An empty title and description are written from the images and your marks.")
+                 : "Click an image to mark what is wrong. A title and description are suggested from the images and your marks; you decide what to use.")
                 .foregroundStyle(.secondary)
         }
     }
@@ -844,8 +861,9 @@ struct NewTaskSheet: View {
 
     // MARK: Drafting
 
-    /// "Enhance": what is typed (and the images, if any) are pointers, and the draft
-    /// replaces the title and description. Why nothing came back is said in `draftProblem`.
+    /// "Enhance": what is typed (and the images, if any) are pointers, and the model's
+    /// draft comes back as suggestions to accept or reject one by one (GITKITTIE-152). Why
+    /// nothing came back is said in `draftProblem`.
     private func enhance() async {
         guard !isDrafting else { return }
         let pointers = [title, body_].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
@@ -860,47 +878,60 @@ struct NewTaskSheet: View {
             draftProblem = "The task was not written: \(model.aiError ?? OnDeviceAI.unavailableReason ?? "the model gave nothing back.")"
             return
         }
-        title = ticket.title; draftedTitle = ticket.title
-        body_ = ticket.description; draftedBody = ticket.description
-        if priority.isEmpty, let suggested = ticket.priority, priorities.contains(where: { $0.id == suggested }) { priority = suggested }
-        if type.isEmpty, let suggested = ticket.type, types.contains(suggested) { type = suggested }
+        propose(ticket)
+        if suggestions.isEmpty { draftProblem = "The model had nothing to add to what is already there." }
     }
 
-    /// Write the title and description from the images and marks, where the user has not
-    /// written their own: a field is only filled when it is empty or still an earlier draft.
+    /// Put a draft in the suggestions. The fields are not touched.
+    private func propose(_ ticket: AIGeneratedTicket) {
+        suggestions.propose(ticket, current: DraftFields(title: title, body: body_, priority: priority, type: type),
+                            priorities: priorities.map(\.id), types: types)
+    }
+
+    /// Accept one suggestion: only now is it written into the task.
+    private func accept(_ suggestion: DraftSuggestion) {
+        var fields = DraftFields(title: title, body: body_, priority: priority, type: type)
+        let split = suggestions.accept(suggestion.id, into: &fields)
+        (title, body_, priority, type) = (fields.title, fields.body, fields.priority, fields.type)
+        if let split {
+            // A split-off task is its own card, made at once in the lane chosen here.
+            let model = model, lane = targetLane
+            Task { await model.createFromGeneratedTicket(split, in: lane) }
+        }
+    }
+
+    /// Ask for the text (and images) to be split into separate tasks, as suggestions.
+    private func suggestSplit() async {
+        guard !isDrafting else { return }
+        let pointers = [title, body_].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+        guard !pointers.isEmpty || !images.isEmpty else { return }
+        isDrafting = true
+        draftProblem = nil
+        var known = recognizedText
+        let tickets = await ImageTaskDrafter.splitProposals(app: model, images: images, pointers: pointers, recognizedText: &known)
+        recognizedText = known
+        isDrafting = false
+        suggestions.proposeSplit(tickets)
+        if tickets.isEmpty { draftProblem = model.aiError.map { "Nothing was split: \($0)" } ?? "This reads as one task, so there is nothing to split." }
+    }
+
+    /// Suggest a title and description from the images and marks, where the user has not
+    /// written their own. Nothing is filled in: the draft is offered under Suggestions.
     private func draftFromImages() async {
         guard !images.isEmpty, !isDrafting else { return }
-        func open(_ text: String, _ draft: String) -> Bool {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty || trimmed == draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        guard open(title, draftedTitle) || open(body_, draftedBody) else { return }
-        guard canDraft else {
-            // Nobody writes the task: the first comment on a mark is the title.
-            if open(title, draftedTitle), let comment = ImageTaskDrafter.firstComment(images) {
-                title = comment
-                draftedTitle = comment
-            }
-            return
-        }
-        let titleAtStart = title, bodyAtStart = body_
-        let own = [(title, draftedTitle), (body_, draftedBody)].filter { !open($0.0, $0.1) }.map(\.0).joined(separator: "\n")
+        let typed = [title, body_].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
         isDrafting = true
         var known = recognizedText
-        let ticket = await ImageTaskDrafter.draft(app: model, images: images, pointers: own, recognizedText: &known)
+        let ticket = await ImageTaskDrafter.draft(app: model, images: images, pointers: typed, recognizedText: &known)
         recognizedText = known
         isDrafting = false
         if let ticket {
-            // Only where nothing was typed while the draft was being written.
-            if open(title, draftedTitle), title == titleAtStart { title = ticket.title; draftedTitle = ticket.title }
-            if open(body_, draftedBody), body_ == bodyAtStart { body_ = ticket.description; draftedBody = ticket.description }
-            if priority.isEmpty, let suggested = ticket.priority, priorities.contains(where: { $0.id == suggested }) { priority = suggested }
-            if type.isEmpty, let suggested = ticket.type, types.contains(suggested) { type = suggested }
+            propose(ticket)
         } else {
             if let error = model.aiError { draftProblem = "The task was not written: \(error)" }
-            if open(title, draftedTitle), let comment = ImageTaskDrafter.firstComment(images) {
-                title = comment
-                draftedTitle = comment
+            // Nobody writes the task: the first comment on a mark is offered as the title.
+            if title.trimmingCharacters(in: .whitespaces).isEmpty, let comment = ImageTaskDrafter.firstComment(images) {
+                propose(AIGeneratedTicket(title: comment, description: ""))
             }
         }
     }
@@ -993,6 +1024,12 @@ struct QuickCreateSheet: View {
     @State private var input = ""
     @State private var showSettings = false
     @State private var selectedLaneID: String = ""
+    /// Images added for the model to look at (GITKITTIE-143); they are attached to the created tasks.
+    @State private var images: [TaskImage] = []
+    @State private var annotating: TaskImage.ID?
+    @State private var isImporting = false
+    @State private var isDropTargeted = false
+    @State private var recognizedText: [TaskImage.ID: String] = [:]
 
     private var lanes: [Lane] {
         model.board?.config.lanes.filter { !$0.folder.isEmpty } ?? []
@@ -1002,20 +1039,50 @@ struct QuickCreateSheet: View {
         lanes.first { $0.id == selectedLaneID }
     }
 
+    private var canGenerate: Bool {
+        !(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty) && !model.isGeneratingTickets
+    }
+
+    private func generate() async {
+        if images.isEmpty {
+            await model.generateTicketsFromInput(input)
+        } else {
+            model.generatedTickets = []
+            model.aiError = nil
+            var known = recognizedText
+            await ImageTaskDrafter.generate(app: model, images: images, text: input, recognizedText: &known)
+            recognizedText = known
+        }
+    }
+
+    private var annotatingBinding: Binding<Binding<TaskImage>?> {
+        Binding(
+            get: { $images.first { $0.wrappedValue.id == annotating } },
+            set: { if $0 == nil { annotating = nil } })
+    }
+
     var body: some View {
         @Bindable var model = model
         NavigationStack {
             VStack(spacing: 0) {
                 // Input area
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Describe what you need")
-                        .font(.headline)
+                    HStack {
+                        Text("Describe what you need")
+                            .font(.headline)
+                        Spacer()
+                        DictationButton(text: $input, identifier: "quickCreateDictate")
+                    }
                     TextEditor(text: $input)
                         .font(.body)
                         .frame(minHeight: 100)
                         .padding(8)
                         .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
-                    Text("AI will analyze your input and create one or more tickets with appropriate fields.")
+                        .accessibilityIdentifier("quickCreateInput")
+                    imagesRow
+                    Text(images.isEmpty
+                         ? "AI will analyze your input and create one or more tickets with appropriate fields. Drop screenshots here to have them read too."
+                         : "AI reads the images and your words together. The images are attached to the tasks you create.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1027,7 +1094,7 @@ struct QuickCreateSheet: View {
                 if model.isGeneratingTickets {
                     VStack(spacing: 12) {
                         ProgressView()
-                        Text("Generating tickets…").font(.callout).foregroundStyle(.secondary)
+                        Text(images.isEmpty ? "Generating tickets…" : "Reading the images and generating tickets…").font(.callout).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let error = model.aiError {
@@ -1078,7 +1145,7 @@ struct QuickCreateSheet: View {
                         ScrollView {
                             LazyVStack(spacing: 12) {
                                 ForEach(model.generatedTickets) { ticket in
-                                    GeneratedTicketRow(ticket: ticket, targetLane: selectedLane)
+                                    GeneratedTicketRow(ticket: ticket, targetLane: selectedLane, images: images)
                                 }
                             }
                             .padding()
@@ -1087,23 +1154,56 @@ struct QuickCreateSheet: View {
                 }
             }
             .navigationTitle("Quick Create")
+            .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
+                guard TaskImage.canLoad(from: providers) else { return false }
+                Task { images += await TaskImage.load(from: providers) }
+                return true
+            }
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                        .background(Theme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .fileImporter(isPresented: $isImporting, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+                guard case .success(let urls) = result else { return }
+                images += urls.compactMap { TaskImage.from(fileURL: $0) }
+            }
+            .sheet(item: annotatingBinding) { $image in
+                ImageMarkupEditor(image: $image)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(model.isCreatingGeneratedTickets)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     if model.generatedTickets.isEmpty {
                         Button("Generate") {
-                            Task { await model.generateTicketsFromInput(input) }
+                            Task { await generate() }
                         }
-                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isGeneratingTickets)
+                        .disabled(!canGenerate)
+                        .accessibilityIdentifier("quickCreateGenerate")
+                    } else if model.isCreatingGeneratedTickets {
+                        // GITKITTIE-141: the tickets are being written; a second click would do nothing.
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Creating…")
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Creating tasks")
+                        .accessibilityIdentifier("quickCreateLoader")
                     } else {
                         Button("Create All") {
                             Task {
-                                await model.createAllGeneratedTickets(in: selectedLane)
+                                await model.createAllGeneratedTickets(in: selectedLane, images: images)
                                 dismiss()
                             }
                         }
+                        .accessibilityIdentifier("quickCreateAll")
                     }
                 }
                 ToolbarItem(placement: .automatic) {
@@ -1118,12 +1218,32 @@ struct QuickCreateSheet: View {
             }
             .onAppear {
                 // Set default lane
-                if selectedLaneID.isEmpty, let defaultLane = model.quickCreateDefaultLane {
-                    selectedLaneID = defaultLane.id
+                if selectedLaneID.isEmpty, let lane = model.quickCreateLane ?? model.quickCreateDefaultLane {
+                    selectedLaneID = lane.id
                 }
             }
         }
         .frame(minWidth: 520, minHeight: 480)
+        .interactiveDismissDisabled(model.isCreatingGeneratedTickets)
+    }
+
+    /// The images added so far and the button to add more (GITKITTIE-143).
+    private var imagesRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(images) { image in
+                            TaskImageThumbnail(image: image, mark: { annotating = image.id },
+                                               remove: { images.removeAll { $0.id == image.id } })
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            Button(images.isEmpty ? "Add Images…" : "Add More…", systemImage: "photo.on.rectangle") { isImporting = true }
+                .accessibilityIdentifier("quickCreateAddImages")
+        }
     }
 }
 
@@ -1132,6 +1252,8 @@ private struct GeneratedTicketRow: View {
     @Environment(AppModel.self) private var model
     let ticket: AIGeneratedTicket
     var targetLane: Lane?
+    var images: [TaskImage] = []
+    @State private var isEditing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1140,12 +1262,13 @@ private struct GeneratedTicketRow: View {
                     .font(.headline)
                 Spacer()
                 Button {
-                    Task { await model.createFromGeneratedTicket(ticket, in: targetLane) }
+                    Task { await model.createFromGeneratedTicket(ticket, in: targetLane, images: images) }
                 } label: {
                     Label("Create", systemImage: "plus.circle.fill")
                         .labelStyle(.iconOnly)
                 }
                 .buttonStyle(.borderless)
+                .disabled(model.isCreatingGeneratedTickets)
                 Button {
                     model.generatedTickets.removeAll { $0.title == ticket.title }
                 } label: {
@@ -1160,7 +1283,7 @@ private struct GeneratedTicketRow: View {
                 Text(ticket.description)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {

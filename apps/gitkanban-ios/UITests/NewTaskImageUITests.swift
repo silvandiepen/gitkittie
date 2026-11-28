@@ -2,7 +2,7 @@ import XCTest
 
 /// In the app: a new task with an image from the photo library, marked up before it is
 /// created. Runs on the offline demo board. The title is left empty on purpose: it has to
-/// be written from the mark.
+/// be suggested from the mark (and the task is made with the first comment as its title if none is accepted).
 final class NewTaskImageUITests: XCTestCase {
     override func setUp() {
         super.setUp()
@@ -46,7 +46,7 @@ final class NewTaskImageUITests: XCTestCase {
         XCTAssertTrue(create.waitForExistence(timeout: 10))
         wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: create)], timeout: 30)
         // Give an automatic draft the chance to finish, so the title is the drafted one.
-        let drafting = app.staticTexts["Writing a title and description"]
+        let drafting = app.staticTexts["Thinking of suggestions"]
         if drafting.exists { wait(for: [expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: drafting)], timeout: 40) }
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = "new-task-with-image"

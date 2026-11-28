@@ -139,9 +139,11 @@ struct BoardScreen: View {
                 .help("Reviews")
             }
             if let lane = firstLane {
+                // Tap: a new task. Touch and hold: a context menu to choose New Task or Quick Create.
                 Button { model.newTaskLane = lane } label: { Image(systemName: "plus") }
                     // ⌘N on an iPad with a keyboard, as on the Mac.
                     .keyboardShortcut("n")
+                    .contextMenu { AddTaskMenuItems(lane: lane) }
                     .help("New task")
                     .accessibilityLabel("New task")
                     .accessibilityIdentifier("newTaskButton")
@@ -171,7 +173,7 @@ struct BoardScreen: View {
         @Bindable var model = model
         return Menu {
             Button("Search…", systemImage: "magnifyingglass") { model.isShowingSearch = true }
-            Button("Quick Create with AI…", systemImage: "sparkles") { model.showQuickCreate = true }
+            Button("Quick Create with AI…", systemImage: "sparkles") { model.openQuickCreate(in: firstLane) }
             Divider()
             Picker("Sort", selection: $model.cardSort) {
                 ForEach(CardSort.allCases) { Text($0.title).tag($0) }
@@ -358,13 +360,17 @@ private struct LaneSection: View {
                         LaneCardCell(card: card, done: column.lane.terminal == true)
                     }
                     if isLane {
-                        Button { model.newTaskLane = column.lane } label: {
+                        // The Add button at the bottom of a lane offers both ways (GITKITTIE-150).
+                        Menu {
+                            AddTaskMenuItems(lane: column.lane)
+                        } label: {
                             Label("Add task", systemImage: "plus")
                                 .font(.callout).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity).padding(.vertical, 10)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("laneAddTask")
                     }
                 }
             }
