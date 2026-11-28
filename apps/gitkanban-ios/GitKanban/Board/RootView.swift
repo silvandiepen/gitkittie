@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 /// Top-level flow: restore → connect → pick a repo → board.
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
     @State private var updates = AppUpdates()
 
     var body: some View {
@@ -32,6 +33,23 @@ struct RootView: View {
         // A task asked for by another app with no board open (GKM-033).
         .sheet(isPresented: Binding(get: { model.isChoosingBoardForNewTask }, set: { model.isChoosingBoardForNewTask = $0 })) {
             NewTaskBoardPicker().environment(model)
+        }
+        .alert("Turn on instant review notifications?", isPresented: Binding(
+            get: { model.shouldOfferReviewPushForAddedRepo },
+            set: { if !$0 { model.dismissReviewPushOffer() } }
+        )) {
+            Button("Turn On") {
+                guard let id = model.reviewPushOfferRepoID else { return }
+                switch model.instantNotifications[id] {
+                case .needsChannel: Task { await model.turnOnInstantNotifications(for: id) }
+                case .needsInstall(let url): openURL(url)
+                default: break
+                }
+                model.dismissReviewPushOffer()
+            }
+            Button("Not Now", role: .cancel) { model.dismissReviewPushOffer() }
+        } message: {
+            Text("Get a notification as soon as someone asks you to review a task in this repository.")
         }
     }
 }

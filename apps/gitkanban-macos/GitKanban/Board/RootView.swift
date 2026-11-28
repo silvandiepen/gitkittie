@@ -7,16 +7,36 @@ import SwiftUI
 /// Top-level flow: restore → connect → a split view with the boards sidebar + board.
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
-        if model.isRestoring {
-            SplashView()
-        } else if model.isDemo {
-            NavigationStack { if model.isShowingDocs { DocsScreen() } else { BoardScreen() } }
-        } else if !model.hasHome {
-            ConnectView()
-        } else {
-            WorkspaceSplit()
+        Group {
+            if model.isRestoring {
+                SplashView()
+            } else if model.isDemo {
+                NavigationStack { if model.isShowingDocs { DocsScreen() } else { BoardScreen() } }
+            } else if !model.hasHome {
+                ConnectView()
+            } else {
+                WorkspaceSplit()
+            }
+        }
+        .alert("Turn on instant review notifications?", isPresented: Binding(
+            get: { model.shouldOfferReviewPushForAddedRepo },
+            set: { if !$0 { model.dismissReviewPushOffer() } }
+        )) {
+            Button("Turn On") {
+                guard let id = model.reviewPushOfferRepoID else { return }
+                switch model.instantNotifications[id] {
+                case .needsChannel: Task { await model.turnOnInstantNotifications(for: id) }
+                case .needsInstall(let url): openURL(url)
+                default: break
+                }
+                model.dismissReviewPushOffer()
+            }
+            Button("Not Now", role: .cancel) { model.dismissReviewPushOffer() }
+        } message: {
+            Text("Get a notification as soon as someone asks you to review a task in this repository.")
         }
     }
 }

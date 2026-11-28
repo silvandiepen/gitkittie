@@ -49,6 +49,20 @@ final class AppModelWriteTests: XCTestCase {
         XCTAssertEqual(created?.fields.status, "to-do")
     }
 
+    func testCreateTaskCanBeDueOnTheDayChosenInTheCalendar() async {
+        let model = await loaded()
+        await model.createTask(title: "Plan this day", lane: lane(model, "to-do"),
+                               priority: nil, type: nil, assignee: nil, due: "2026-11-30", body: "")
+        XCTAssertEqual(cards(model, "to-do").first { $0.fields.title == "Plan this day" }?.fields.due, "2026-11-30")
+    }
+
+    func testDraggingTaskToAnotherCalendarDayChangesItsDueDate() async {
+        let model = await loaded()
+        let card = cards(model, "to-do").first!
+        await model.setDueDate("2026-12-03", for: card)
+        XCTAssertEqual(cards(model, "to-do").first { $0.fields.id == card.fields.id }?.fields.due, "2026-12-03")
+    }
+
     func testMoveCard() async {
         let model = await loaded()
         let card = cards(model, "to-do").first!

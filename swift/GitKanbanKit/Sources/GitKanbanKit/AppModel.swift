@@ -239,6 +239,8 @@ public final class AppModel {
     public var reviewsFocusRequest: ReviewRef?
     /// Instant (push) review notifications per added repo (AppModel+Push.swift).
     public internal(set) var instantNotifications: [String: InstantNotificationState] = [:]
+    /// The repository just added, eligible for the one-time instant-review offer.
+    public internal(set) var reviewPushOfferRepoID: String?
     public var searchText = ""
 
     public var hasActiveFilters: Bool {
@@ -506,6 +508,7 @@ public final class AppModel {
         addedRepos.append(added)
         addedRepos.sort { $0.fullName.localizedCaseInsensitiveCompare($1.fullName) == .orderedAscending }
         persistAddedRepos()
+        noteNewRepoForReviewPushOffer(added)
         return added
     }
 
@@ -1318,7 +1321,8 @@ public final class AppModel {
     @discardableResult
     public func createTask(
         title rawTitle: String, lane: Lane,
-        priority: String?, type: String?, assignee: String?, epic: String? = nil, product: String? = nil, body: String
+        priority: String?, type: String?, assignee: String?, epic: String? = nil, product: String? = nil,
+        due: String? = nil, body: String
     ) async -> String? {
         let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let source, let project = selectedProject, !title.isEmpty, !lane.folder.isEmpty else { return nil }
@@ -1337,6 +1341,7 @@ public final class AppModel {
         )
         if let epic, !epic.isEmpty { content = CardText.update(content, set: ["epic": epic]) }
         if let product, !product.isEmpty { content = CardText.update(content, set: ["product": product]) }
+        if let due, !due.isEmpty { content = CardText.update(content, set: ["due": due]) }
         await performWrite { try await source.write(path: path, text: content, message: "Add task \(id)") }
         guard errorMessage == nil else { return nil }
         transientListing?.files[lane.id, default: []].append(fileName)
@@ -1427,6 +1432,11 @@ public final class AppModel {
         let original = (try? await source.readText(location.path)) ?? card.body
         let updated = CardText.update(original, set: updates)
         await performWrite { try await source.write(path: location.path, text: updated, message: "Update \(card.fields.id)") }
+    }
+
+    /// Change a task's due day, preserving the rest of its frontmatter and description.
+    public func setDueDate(_ due: String?, for card: Card) async {
+        await setCardField(card, ["due": due])
     }
 
     /// Duplicate a card into the same lane with a fresh id.

@@ -614,6 +614,7 @@ struct NewTaskSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let lane: Lane
+    var initialDueDate: Date? = nil
 
     @State private var title = ""
     @State private var laneID = ""
@@ -948,7 +949,8 @@ struct NewTaskSheet: View {
         let product = product.isEmpty ? nil : product
         if images.isEmpty {
             await model.createTask(title: title, lane: targetLane, priority: priority, type: type,
-                                   assignee: assignee, epic: epic, product: product, body: body_)
+                                   assignee: assignee, epic: epic, product: product,
+                                   due: initialDueDate.map(CardDates.day), body: body_)
             dismiss()
             return
         }
