@@ -296,16 +296,18 @@ private struct CalendarTaskChip: View {
     var body: some View {
         let isSelected = model.selectedCard?.id == item.card.id
         Button { model.selectedCard = item.card } label: {
-            HStack(spacing: 5) {
-                Circle().fill(item.isOverdue ? Color.red : item.color).frame(width: 6, height: 6)
-                Text(item.card.fields.title.isEmpty ? item.card.fields.id : item.card.fields.title)
-                    .font(.caption).lineLimit(1).truncationMode(.tail)
-                Spacer(minLength: 0)
-            }
-            if showsDetails {
-                Text("\(item.laneName) · \(item.priority) · \(item.assignee)")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle().fill(item.isOverdue ? Color.red : item.color).frame(width: 6, height: 6)
+                    Text(item.card.fields.title.isEmpty ? item.card.fields.id : item.card.fields.title)
+                        .font(.caption).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                if showsDetails {
+                    Text("\(item.laneName) · \(item.priority) · \(item.assignee)")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(.horizontal, 6).padding(.vertical, 3)
             .background(isSelected ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.06),
