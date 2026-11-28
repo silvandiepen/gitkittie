@@ -1,12 +1,12 @@
 {
   "meta": {
-    "title": "GitKittie Tasks — Your task board is a git repo",
-    "description": "GitKittie Tasks is a task board whose only data source is a git repo of markdown files. One file = one card, history from git, agents work on it through the app, and you review what they make. On Mac, iPhone and iPad."
+    "title": "GitKittie Tasks — Work with agents, keep the files",
+    "description": "Plan work in a Markdown task board you own. Let coding agents pick up tasks, review their work, and keep every change in your Git repository."
   },
   "hero": {
     "badge": "On Mac, iPhone & iPad",
     "title": "Your task board *is a git repo.*",
-    "subtitle": "GitKittie Tasks is a task board whose only data source is a git repo of markdown files. Every edit is a change to a file and a commit, written straight to your own remote. No backend, no accounts.",
+    "subtitle": "Plan work, let coding agents pick it up, and review what comes back. Your board is Markdown files in a Git repository you own, with no GitKittie account to create.",
     "download": "Download on the Mac App Store",
     "downloadIos": "Also on iPhone & iPad",
     "shot": {
@@ -16,180 +16,158 @@
       "alt": "GitKittie Tasks on the Mac: a board with To do, In Progress, Done and Backlog lanes, each card showing its priority and assignee."
     }
   },
-  "features": {
-    "eyebrow": "Everything it does",
-    "title": "A board made of *plain files.*",
-    "subtitle": "The board is a folder of markdown you own. The Mac, iPhone and iPad apps read and write the same files.",
-    "items": [
-      {
-        "icon": "columns",
-        "title": "Your board is a git repo",
-        "desc": "Point it at a repo and a folder of markdown files. There is no backend and no hosted database — the board is a folder you own."
-      },
-      {
-        "icon": "file",
-        "title": "One file = one card",
-        "desc": "Each card is a markdown file: YAML frontmatter for machines, a markdown body for humans. Labels, due dates, comments and the activity log are written in the same file, so anything that reads a folder can read your board."
-      },
-      {
-        "icon": "git-branch",
-        "title": "A lane is a folder",
-        "desc": "Moving a card moves its file into the lane's folder and updates one line (status: todo → done). Folder and status always agree, so the repo reads the same as the board."
-      },
-      {
-        "icon": "history",
-        "title": "History from git",
-        "desc": "Every change is a commit in your repository. Who changed a card and when is in the history you already have, not in a separate activity database."
-      },
-      {
-        "icon": "menu",
-        "title": "A window made for the Mac",
-        "desc": "A sidebar with All Tasks, Reviews and your repositories, folding per repository. Board, List and Calendar in the toolbar, with filters and Command-K search beside them."
-      },
-      {
-        "icon": "file",
-        "title": "A task in its own window",
-        "desc": "Double-click a card on the Mac and it opens in a window of its own, with Details, Activity and Files, and notes you read and edit in the same place."
-      },
-      {
-        "icon": "clock",
-        "title": "Due dates and a calendar",
-        "desc": "Give a task a day. It shows on the card, turns red once the day has passed, and on the Mac the Calendar puts every task on the day it is due."
-      },
-      {
-        "icon": "folder",
-        "title": "Docs next to the board",
-        "desc": "A board can keep its own documents — specs, rules, notes — in the repository beside the tasks, and Tasks opens them as rendered pages."
-      },
-      {
-        "icon": "bot",
-        "title": "Agents work through the app",
-        "desc": "On the Mac, turn on Agent Access and Claude Code, Codex and other agents can list, create, claim and update cards through Tasks. They need no copy of the repository, and they get the board's own rules with it."
-      },
-      {
-        "icon": "check",
-        "title": "Review what agents make",
-        "desc": "An agent that made images, models, audio or video asks you to judge them. Reviews lists every request across your boards; approve, reject or ask for changes, and comment. On iPhone and iPad you go through them one per screen and can draw on an image to show what you mean."
-      },
-      {
-        "icon": "file",
-        "title": "From a screenshot to a task",
-        "desc": "On iPhone and iPad, share a screenshot or photo to Tasks. Pick the project, mark the part that is wrong, add a comment, and the task gets a drafted title, description, type and priority that you can change."
-      },
-      {
-        "icon": "refresh",
-        "title": "Live updates, offline sending",
-        "desc": "Turn on live updates for a repository on GitHub or GitLab and a push shows up on the open board within seconds. On iPhone and iPad an edit is saved at once and sent in the background, also after you were offline."
-      },
-      {
-        "icon": "bell",
-        "title": "Notifications you choose",
-        "desc": "Get told when a review is waiting for you, and if you want, when tasks are new or moved. The app icon can show how many items are waiting. Each one is a switch under Notifications."
-      },
-      {
-        "icon": "check",
-        "title": "Validated & lenient",
-        "desc": "Cards are checked against a board config with root → project inheritance, while frontmatter the app does not know is kept as it is. A card with a broken header still shows its title."
-      }
-    ]
-  },
-  "status": {
-    "badge": "Now on Mac",
-    "title": "The same board, on every device",
-    "text": "The Mac app is on the Mac App Store alongside the iPhone and iPad app — one purchase, one board, the same repository. Connect GitHub, GitLab.com or a self-hosted GitLab with a token, sign in to GitHub without one, or open the built-in demo board and try the whole thing without an account.",
-    "support": "Ask about GitKittie Tasks"
-  },
   "cta": {
     "eyebrow": "Available now",
     "title": "Your board, *in your own repo.*",
-    "subtitle": "Available now on Mac, iPhone and iPad.",
+    "subtitle": "Available now on Mac, iPhone and iPad. Choose the app for your device.",
     "download": "Download on the Mac App Store",
-    "downloadIos": "Get it for iPhone & iPad"
+    "downloadIos": "Get it for iPhone & iPad",
+    "support": "Questions about GitKittie Tasks? Contact support."
   },
-  "showcase": {
-    "eyebrow": "A closer look",
-    "title": "Built like *the apps you already use.*",
-    "subtitle": "One design across the Mac, iPhone and iPad: a calm navy window, cards a step lighter, and colour only where it means something — a priority, a label, a due date that has passed.",
-    "items": [
-      {
-        "eyebrow": "The task panel",
-        "title": "Click a card, *read the task.*",
-        "text": "A task opens beside the board with its details, activity and files. Status, priority, assignee, labels and type are one click each, the notes are rendered Markdown you edit in place, and comments go at the bottom. Double-click a card for a window of its own.",
-        "points": [
-          "Details, Activity and Files",
-          "Rendered notes, edited where you read them",
-          "Comments kept in the task's own file"
-        ],
-        "shot": {
-          "device": "mac",
-          "dark": "/screenshots/tasks/mac-task-dark.webp",
-          "alt": "Tasks on the Mac with Design onboarding open in the panel beside the board: status, priority, assignee, labels, type and notes."
-        }
-      },
-      {
-        "eyebrow": "List",
-        "title": "Every lane, *as rows.*",
-        "text": "Switch the board to List for every task under its lane, with priority and assignee at a glance — the quickest way to scan a long board. Calendar puts tasks with a due date on their day.",
-        "points": [
-          "Board, List and Calendar in the toolbar",
-          "Filters and ⌘K search beside them"
-        ],
-        "shot": {
-          "device": "mac",
-          "dark": "/screenshots/tasks/mac-list-dark.webp",
-          "alt": "Tasks on the Mac in List view: To do, In Progress, Done and Backlog as sections of rows."
-        }
-      },
-      {
-        "eyebrow": "The board",
-        "title": "Every lane, *on every screen.*",
-        "text": "Lanes are folders, and a card is a file. On the Mac they sit side by side as boxed columns; on iPhone and iPad they fold into sections you open and close. A card drops anywhere in a lane, also between two others.",
-        "points": [
-          "Board and List on every device, and Calendar on the Mac",
-          "Filters and sorting on the board",
-          "See which cards changed since you last looked"
-        ],
-        "shot": {
-          "device": "tablet",
-          "light": "/screenshots/tasks/ipad-board-light.webp",
-          "dark": "/screenshots/tasks/ipad-board-dark.webp",
-          "alt": "GitKittie Tasks on iPad: the demo board with To do and In Progress sections of cards."
-        }
-      }
-    ]
+  "files": {
+    "eyebrow": "Your files, your history",
+    "title": "A card is a file. A lane is a folder.",
+    "text": "Tasks reads the Markdown board in your repository. Move a task and the app moves its file into the next lane folder, updates its status, and records the change in Git. Open those same files in Tasks, an editor, or an agent.",
+    "fileLabel": "A task file",
+    "formatLabel": "Markdown · Git",
+    "folder": "2. In Progress",
+    "file": "GITKITTIE-071-website-tasks-story.md",
+    "after": "Moved to 2. In Progress/ · status: in-progress · committed to your repository",
+    "caption": "Illustration based on this page's real task. Moving a card changes its lane folder and matching status together.",
+    "boardLabel": "Board card",
+    "cardId": "GITKITTIE-071",
+    "cardTitle": "Give the Tasks landing page a workflow-led structure",
+    "statusLabel": "To do"
   },
-  "workflow": {
-    "eyebrow": "Workflow",
-    "title": "Check on the board, *from your phone.*",
-    "subtitle": "The same repository on iPhone: open the board, read a task, and find any other in a moment.",
+  "agents": {
+    "eyebrow": "Work with coding agents",
+    "title": "Give agents a task. Review what they return.",
+    "text": "On Mac, turn on Agent Access and connect an agent with the command Tasks provides. The agent can read the board rules, claim a task, and report its work through Tasks. You stay in control of review decisions.",
+    "flow": [
+      "Choose a task",
+      "Agent claims and updates",
+      "Work is ready for review",
+      "You decide what happens next"
+    ],
+    "flowNote": "Illustrative workflow; the Reviews and Updates panels below are also illustrations, not app screenshots. Agent Access runs through the Mac app; iPhone and iPad do not host agents.",
+    "reviewsEyebrow": "Reviews",
+    "reviewsTitle": "Review images, files, and browser checks.",
+    "reviewsText": "Review requests from your boards appear together. Inspect submitted assets, answer questions, and approve, reject, or ask for changes. For a browser check, open the requested page at its listed sizes and record your decision.",
+    "reviewWindow": "Review · onboarding-check",
+    "reviewWaiting": "Waiting for your review",
+    "checkLabel": "Browser check · desktop and phone sizes",
+    "decision": "Approve · Ask for changes · Reject",
+    "notification": "Turn on instant notifications for new review requests, then choose whether to be notified about other changes.",
+    "cliEyebrow": "Tasks CLI + guide",
+    "cliTitle": "A clear starting point for an agent.",
+    "cliText": "Install the command from Agent Access, then start with `tasks guide`. It explains the board rules, task lifecycle, reviews, and the commands the agent can use.",
+    "cliExampleLabel": "Example commands",
+    "cliList": "$ tasks list --board GitKittie\n$ tasks claim GITKITTIE-071\n$ tasks guide",
+    "updatesEyebrow": "Agent Updates",
+    "updatesTitle": "See what agents changed.",
+    "updatesText": "The Updates feed gathers agent activity across your boards, so you can see when an agent comments, changes a task, or moves work forward.",
+    "updateOne": "Hermio updated the task",
+    "updateTwo": "Review question answered",
+    "updateThree": "Moved to In Review",
+    "justNow": "Just now",
+    "minutesAgo": "8 min ago",
+    "moreMinutesAgo": "22 min ago"
+  },
+  "capture": {
+    "eyebrow": "Capture from iPhone or iPad",
+    "title": "Spot it. Mark it. Turn it into a task.",
+    "text": "Share a screenshot or photo to Tasks, choose a board, mark the problem, and add a note. AI can suggest task details; review and edit them before saving.",
+    "inputLabel": "Screenshot or photo",
+    "markLabel": "Mark the issue",
+    "taskStatus": "Draft task · To do",
+    "taskTitle": "Button clips on narrow screens",
+    "taskNote": "Draft details · edit before saving",
+    "note": "Illustrative workflow, not an app screenshot. Drafting uses Apple Foundation Models on supported devices or an AI provider you configure; review and edit any suggestion. Capture real share-sheet, markup, and saved-task screens before publishing."
+  },
+  "mac": {
+    "eyebrow": "Plan and edit on Mac",
+    "title": "Scan a board. Focus on one task. Plan due work.",
+    "text": "Switch between Board, List, and Calendar. Open a task beside the board or in its own window, then read and edit its rendered notes in place.",
+    "taskAlt": "Real GitKittie Tasks Mac screenshot showing a task open beside its board, with rendered notes and editable task details.",
+    "listTitle": "Scan the board in List",
+    "listText": "See tasks grouped by lane, with priority and assignee at a glance.",
+    "listAlt": "Real GitKittie Tasks Mac screenshot showing tasks arranged as a scannable list by lane.",
+    "calendarTitle": "Plan around due dates",
+    "calendarText": "Calendar places tasks with due dates on the day they are due.",
+    "calendarNote": "Calendar view illustration. Capture a real Calendar screen before publishing.",
+    "taskCaption": "Open a task beside the board and edit its rendered notes in place."
+  },
+  "setup": {
+    "eyebrow": "Get started",
+    "title": "Start with a board you can keep.",
+    "text": "On Mac, sign in with GitHub or open the built-in demo. Choose a board in a connected repository, open a local folder, or create a board in a new private GitHub repository. On iPhone and iPad, connect to GitHub or GitLab with a personal access token.",
     "steps": [
       {
-        "title": "Open the board",
-        "text": "Lanes fold into sections you open and close; each card shows its priority and who has it.",
-        "shot": {
-          "device": "phone",
-          "light": "/screenshots/tasks/iphone-board-light.webp",
-          "dark": "/screenshots/tasks/iphone-board-dark.webp",
-          "alt": "Tasks on iPhone: the demo board's To do and In Progress lanes."
-        }
+        "title": "Sign in or try the demo",
+        "text": "GitHub sign-in authorizes Tasks with GitHub. The demo lets you explore without connecting a repository."
       },
       {
-        "title": "Read the task",
-        "text": "Status, priority, assignee and labels at the top, then the notes. Change any of them in place.",
-        "shot": {
-          "device": "phone",
-          "light": "/screenshots/tasks/iphone-task-light.webp",
-          "alt": "A task on iPhone: Design onboarding with its details and notes."
-        }
+        "title": "Open or create a board",
+        "text": "Choose a board in a repository, open a local folder on Mac, or create a board in a new private GitHub repository."
       },
       {
-        "title": "Find any task",
-        "text": "Search by title, id, text or assignee across the board.",
-        "shot": {
-          "device": "phone",
-          "light": "/screenshots/tasks/iphone-search-light.webp",
-          "alt": "Search on iPhone listing every task with its priority and lane."
-        }
+        "title": "Keep working in your files",
+        "text": "Git boards are committed to the repository you connected. A local Mac folder is managed by its existing sync setup."
+      }
+    ],
+    "note": "GitHub sign-in and New Board are Mac setup flows. iPhone and iPad connect to GitHub or GitLab with a personal access token and work with remote boards."
+  },
+  "reference": {
+    "eyebrow": "At a glance",
+    "title": "The parts of the workflow",
+    "items": [
+      {
+        "title": "Board and List",
+        "text": "Read the same board on Mac, iPhone, and iPad. Filter, search, and reorder tasks as you work."
+      },
+      {
+        "title": "Calendar and due dates",
+        "text": "Plan dated work in Calendar on Mac; due dates stay with the task."
+      },
+      {
+        "title": "Task details",
+        "text": "Edit fields, comments, and rendered Markdown notes. On Mac, open a task in its own window."
+      },
+      {
+        "title": "Docs",
+        "text": "Keep project notes and specifications beside the board and read them as rendered pages."
+      },
+      {
+        "title": "Agent Access",
+        "text": "On Mac, agents use the local Tasks connection, CLI, and `tasks guide`."
+      },
+      {
+        "title": "Reviews and browser checks",
+        "text": "Review agent submissions, answer questions, and check pages at requested sizes. Your decision is recorded."
+      },
+      {
+        "title": "Review notifications",
+        "text": "Enable instant review notifications and choose which other board changes to hear about."
+      },
+      {
+        "title": "Agent Updates",
+        "text": "Follow agent comments, task edits, and status changes across your boards."
+      },
+      {
+        "title": "Screenshot capture",
+        "text": "Share an image on iPhone or iPad, mark it, then review and edit the suggested task details."
+      },
+      {
+        "title": "Live updates and offline work",
+        "text": "GitHub and GitLab boards can reload on a push. iPhone and iPad queue edits for sending after reconnecting."
+      },
+      {
+        "title": "Card format",
+        "text": "Tasks validates known fields and keeps fields it does not recognize when it writes a card."
+      },
+      {
+        "title": "Your repository",
+        "text": "Git boards are Markdown files and lane folders with their history in Git. Mac can also open local folders."
       }
     ]
   }
