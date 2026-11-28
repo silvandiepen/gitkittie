@@ -32,19 +32,23 @@ public enum ImageTaskDrafter {
             .first { !$0.isEmpty }
     }
 
-    /// Draft one task. `pointers` is text the user wrote themselves and wants followed;
-    /// `confirmed` is extra context (problems they ticked). `recognizedText` caches the
-    /// text read out of each image between calls. Returns `nil` when there is nothing to
-    /// work from or the model gave nothing back (see `app.aiError`).
-    public static func draft(
-        app: AppModel, images: [TaskImage], pointers: String, confirmed: String = "",
-        recognizedText: inout [TaskImage.ID: String]
-    ) async -> AIGeneratedTicket? {
-        guard let provider = provider(app) else { return nil }
-        var parts = [provider == .onDevice
-            // Stated outright, or the small model fills in what the picture "shows".
-            ? "A screenshot belongs to these notes, but you cannot see it."
-            : "Create exactly one ticket from the attached screenshot(s)."]
+    /// What the model is told: the user's words, the marks, and what was read out of each
+    /// image (the on-device model cannot see the picture). `one` asks for a single ticket
+    /// (the new-task sheet), otherwise for as many as the notes hold (Quick Create, Split).
+    /// `nil` when there is nothing to work from. `attachments` is what a cloud provider
+    /// is sent to look at.
+    static func prompt(
+        app: AppModel, provider: AIPontProvider, images: [TaskImage], pointers: String, confirmed: String = "",
+        one: Bool, recognizedText: inout [TaskImage.ID: String]
+    ) async -> (text: String, attachments: [AIImageAttachment])? {
+        var parts: [String] = []
+        if !images.isEmpty {
+            parts.append(provider == .onDevice
+                // Stated outright, or the small model fills in what the picture "shows".
+                ? "A screenshot belongs to these notes, but you cannot see it."
+                : (one ? "Create exactly one ticket from the attached screenshot(s)."
+                       : "Create the tickets the attached screenshot(s) and notes call for."))
+        }
         let own = pointers.trimmingCharacters(in: .whitespacesAndNewlines)
         if !own.isEmpty { parts.append("The user's own pointers. Follow them and keep their intent:\n\(own)") }
         if !confirmed.isEmpty { parts.append("Problems the user confirmed:\n\(confirmed)") }
@@ -71,19 +75,74 @@ public enum ImageTaskDrafter {
             }
         }
         let attachments = provider == .onDevice ? [] : images.compactMap { $0.analysisAttachment() }
-        guard parts.count > 1 || !attachments.isEmpty else { return nil }
-        await app.generateTicketsFromInput(parts.joined(separator: "\n\n"), using: provider, images: attachments, single: true)
+        // The first part alone is only the instruction about the screenshot.
+        let hasContent = images.isEmpty ? !parts.isEmpty : parts.count > 1
+        guard hasContent || !attachments.isEmpty else { return nil }
+        return (parts.joined(separator: "\n\n"), attachments)
+    }
+
+    /// Draft one task. `pointers` is text the user wrote themselves and wants followed;
+    /// `confirmed` is extra context (problems they ticked). `recognizedText` caches the
+    /// text read out of each image between calls. Returns `nil` when there is nothing to
+    /// work from or the model gave nothing back (see `app.aiError`).
+    /// The draft is a proposal: nothing is written to a task until the user accepts it
+    /// (`DraftSuggestionSet`, GITKITTIE-152).
+    public static func draft(
+        app: AppModel, images: [TaskImage], pointers: String, confirmed: String = "",
+        recognizedText: inout [TaskImage.ID: String]
+    ) async -> AIGeneratedTicket? {
+        guard let provider = provider(app),
+              let input = await prompt(app: app, provider: provider, images: images, pointers: pointers,
+                                       confirmed: confirmed, one: true, recognizedText: &recognizedText) else { return nil }
+        await app.generateTicketsFromInput(input.text, using: provider, images: input.attachments, single: true)
         guard var ticket = app.generatedTickets.first else { return nil }
         // The on-device model often hands a comment back as the title. A title that is
         // just what the user said is not a title: have it rewritten on its own.
         if provider == .onDevice {
-            let said = images.flatMap(\.annotations).map(\.comment) + own.components(separatedBy: "\n")
+            let said = images.flatMap(\.annotations).map(\.comment) + pointers.components(separatedBy: "\n")
             if said.contains(where: { OnDeviceAI.sameWording($0, ticket.title) }),
                let rewritten = await OnDeviceAI.title(for: ticket.title, details: ticket.description) {
                 ticket.title = rewritten
             }
         }
         return ticket
+    }
+
+    /// Tickets from text and images for Quick Create (GITKITTIE-143): the same reading of
+    /// the images as a new task (text read out of them, marks, the picture itself for a
+    /// cloud provider), but as many tickets as the input calls for. They land in
+    /// `app.generatedTickets`; why none did is in `app.aiError`. False when there was
+    /// nothing to work from or nobody to write it.
+    @discardableResult
+    public static func generate(
+        app: AppModel, images: [TaskImage], text: String, recognizedText: inout [TaskImage.ID: String]
+    ) async -> Bool {
+        guard let provider = provider(app) else {
+            app.aiError = OnDeviceAI.unavailableReason ?? "No AI is available. Add an AI key in AI Settings."
+            return false
+        }
+        guard let input = await prompt(app: app, provider: provider, images: images, pointers: text,
+                                       one: false, recognizedText: &recognizedText) else { return false }
+        await app.generateTicketsFromInput(input.text, using: provider, images: input.attachments, single: false)
+        return !app.generatedTickets.isEmpty
+    }
+
+    /// Proposals to split what is typed (and the images) into separate tasks (GITKITTIE-152).
+    /// Empty when the model found one task or nothing; the tickets are left out of
+    /// `app.generatedTickets` so Quick Create's list is not touched.
+    public static func splitProposals(
+        app: AppModel, images: [TaskImage], pointers: String, recognizedText: inout [TaskImage.ID: String]
+    ) async -> [AIGeneratedTicket] {
+        guard let provider = provider(app),
+              let input = await prompt(app: app, provider: provider, images: images, pointers: pointers,
+                                       one: false, recognizedText: &recognizedText) else { return [] }
+        let before = app.generatedTickets
+        await app.generateTicketsFromInput(
+            "Split this into separate, independent tickets, one per distinct piece of work. If it is only one piece of work, return one ticket.\n\n" + input.text,
+            using: provider, images: input.attachments, single: false)
+        let tickets = app.generatedTickets
+        app.generatedTickets = before
+        return tickets.count > 1 ? tickets : []
     }
 }
 

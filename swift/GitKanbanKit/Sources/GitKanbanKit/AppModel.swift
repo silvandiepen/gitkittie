@@ -168,6 +168,11 @@ public final class AppModel {
     public var aiModel: String = AIPontProvider.anthropic.defaultModel
     public var aiAPIKey: String = ""
     public var isGeneratingTickets = false
+    /// True while Quick Create is writing tickets to the board (GITKITTIE-141): "Create All"
+    /// shows a loader and is disabled until this is false again.
+    public private(set) var isCreatingGeneratedTickets = false
+    /// The lane Quick Create opens on, when it was opened from a lane's Add button.
+    public var quickCreateLane: Lane?
     public var generatedTickets: [AIGeneratedTicket] = []
     public var aiError: String?
 
@@ -1573,8 +1578,27 @@ public final class AppModel {
         return config.lanes.first { !$0.folder.isEmpty }
     }
 
-    /// Create a ticket from an AI-generated ticket into a specific lane.
-    public func createFromGeneratedTicket(_ ticket: AIGeneratedTicket, in targetLane: Lane? = nil) async {
+    /// Open Quick Create, on `lane` when it was opened from that lane's Add button.
+    public func openQuickCreate(in lane: Lane? = nil) {
+        quickCreateLane = lane
+        showQuickCreate = true
+    }
+
+    /// Replace a suggested ticket with the user's edit of it (GITKITTIE-154). The title is
+    /// kept non-empty and no other suggestion is touched. False when `original` is gone.
+    @discardableResult
+    public func updateGeneratedTicket(_ original: AIGeneratedTicket, to edited: AIGeneratedTicket) -> Bool {
+        guard let index = generatedTickets.firstIndex(where: { $0.title == original.title }) else { return false }
+        var edited = edited
+        edited.title = edited.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if edited.title.isEmpty { edited.title = original.title }
+        generatedTickets[index] = edited
+        return true
+    }
+
+    /// Create a ticket from an AI-generated ticket into a specific lane. With `images`
+    /// the card gets them in its attachments folder, as a task made from images does.
+    public func createFromGeneratedTicket(_ ticket: AIGeneratedTicket, in targetLane: Lane? = nil, images: [TaskImage] = []) async {
         guard let config = board?.config else { return }
 
         // Use target lane, or find lane from ticket, or use default
@@ -1590,25 +1614,36 @@ public final class AppModel {
             return
         }
 
-        await createTask(
-            title: ticket.title,
-            lane: lane,
-            priority: ticket.priority,
-            type: ticket.type,
-            assignee: nil,
-            epic: ticket.epic,
-            body: ticket.description
-        )
+        if images.isEmpty {
+            await createTask(
+                title: ticket.title,
+                lane: lane,
+                priority: ticket.priority,
+                type: ticket.type,
+                assignee: nil,
+                epic: ticket.epic,
+                body: ticket.description
+            )
+        } else {
+            await createTask(
+                fromImages: images, title: ticket.title, lane: lane,
+                priority: ticket.priority, type: ticket.type, epic: ticket.epic, notes: ticket.description
+            )
+        }
 
         // Remove from generated list
         generatedTickets.removeAll { $0.title == ticket.title }
     }
 
-    /// Create all generated tickets at once into a specific lane.
-    public func createAllGeneratedTickets(in targetLane: Lane? = nil) async {
+    /// Create all generated tickets at once into a specific lane. `isCreatingGeneratedTickets`
+    /// is true until the last one is written; a second call while it runs does nothing.
+    public func createAllGeneratedTickets(in targetLane: Lane? = nil, images: [TaskImage] = []) async {
+        guard !isCreatingGeneratedTickets else { return }
+        isCreatingGeneratedTickets = true
+        defer { isCreatingGeneratedTickets = false }
         let tickets = generatedTickets
         for ticket in tickets {
-            await createFromGeneratedTicket(ticket, in: targetLane)
+            await createFromGeneratedTicket(ticket, in: targetLane, images: images)
         }
     }
 }
