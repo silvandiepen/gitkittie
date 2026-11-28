@@ -482,11 +482,19 @@ private struct Context {
         case "handle":
             let request = try positional(1, "request")
             let item = try positional(2, "item")
-            try noMorePositionals(than: 3)
-            var arguments: [String: JSONValue] = ["request": .string(request), "item": .string(item)]
+            let remaining = Array(positionals.dropFirst(3))
+            let batched = !remaining.isEmpty
+            try noMorePositionals(than: batched ? positionals.count : 3)
+            var arguments: [String: JSONValue]
+            if batched {
+                guard args.value("shipped-to") == nil else { throw CLIError.usage("--shipped-to applies to one item; handle approved files individually when recording their destination.") }
+                arguments = ["request": .string(request), "items": .array(([item] + remaining).map(JSONValue.string))]
+            } else {
+                arguments = ["request": .string(request), "item": .string(item)]
+            }
             if let shipped = args.value("shipped-to") { arguments["shipped_to"] = .string(shipped) }
             if args.has("keep") { arguments["keep"] = .bool(true) }
-            return try plan("handle_review_item", arguments, view: .handled)
+            return try plan(batched ? "handle_review_items" : "handle_review_item", arguments, view: .handled)
         case "close":
             let request = try positional(1, "request")
             try noMorePositionals(than: 2)

@@ -456,6 +456,7 @@ struct ReadCache: Sendable {
     /// A copy for reading offline. It holds nothing that is not on the server, so a copy
     /// that cannot be stored (a full disk) only means an older copy, or none, offline.
     func store(_ data: Data, for key: String) { try? data.write(to: url(key), options: .atomic) }
+    func remove(_ key: String) { try? FileManager.default.removeItem(at: url(key)) }
     func data(for key: String) -> Data? { try? Data(contentsOf: url(key)) }
 
     private struct Entry: Codable { let name: String; let path: String; let isDirectory: Bool }
@@ -600,10 +601,25 @@ struct OutboxSource: BatchWritable, BulkTextSource, WebLinkingSource {
     /// False when the provider cannot, or when one of the files still has an unsent
     /// change that would overwrite this one later; the caller then writes them singly.
     func writeTexts(_ texts: [String: String], message: String) async throws -> Bool {
+        try await writeFiles(texts.mapValues { Data($0.utf8) }, message: message)
+    }
+
+    func writeFiles(_ files: [String: Data], message: String) async throws -> Bool {
         guard let batch = base as? any BatchWritable else { return false }
-        for item in await waiting() where texts[item.path] != nil { return false }
-        guard try await batch.writeTexts(texts, message: message) else { return false }
-        for (path, text) in texts { cache.store(Data(text.utf8), for: "text|\(repoKey)|\(path)") }
+        for item in await waiting() where files[item.path] != nil { return false }
+        guard try await batch.writeFiles(files, message: message) else { return false }
+        for (path, data) in files where String(data: data, encoding: .utf8) != nil {
+            cache.store(data, for: "text|\(repoKey)|\(path)")
+        }
+        return true
+    }
+
+    func deleteFiles(_ paths: [String], message: String) async throws -> Bool {
+        guard let batch = base as? any BatchWritable else { return false }
+        let pending = await waiting()
+        guard !pending.contains(where: { paths.contains($0.path) }) else { return false }
+        guard try await batch.deleteFiles(paths, message: message) else { return false }
+        for path in paths { cache.remove("text|\(repoKey)|\(path)") }
         return true
     }
 

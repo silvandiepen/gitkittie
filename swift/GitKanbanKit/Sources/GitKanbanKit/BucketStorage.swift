@@ -295,6 +295,18 @@ struct BucketSource: BatchWritable, BulkTextSource, WebLinkingSource, TreeListin
         return try await batch.writeTexts(texts, message: message)
     }
 
+    func writeFiles(_ files: [String: Data], message: String) async throws -> Bool {
+        guard files.keys.allSatisfy({ !Self.offloads($0) }) else { return false }
+        guard let batch = base as? any BatchWritable else { return false }
+        return try await batch.writeFiles(files, message: message)
+    }
+
+    func deleteFiles(_ paths: [String], message: String) async throws -> Bool {
+        guard paths.allSatisfy({ !Self.offloads($0) }) else { return false }
+        guard let batch = base as? any BatchWritable else { return false }
+        return try await batch.deleteFiles(paths, message: message)
+    }
+
     func writeData(path: String, data: Data, message: String) async throws {
         guard Self.offloads(path), let config = await config(), config.isUsable,
               let keys = self.keys(config) else {
