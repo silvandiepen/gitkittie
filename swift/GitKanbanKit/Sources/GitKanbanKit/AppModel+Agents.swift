@@ -396,6 +396,12 @@ extension AppModel {
                                                           shippedTo: string("shipped_to"), keep: args["keep"] as? Bool ?? false)
             await agentReviewsDidChange(repo, selected.folder)
             return json(result)
+        case "handle_review_items":
+            guard let items = args["items"] as? [String] else { throw AgentBoardError("\"items\" must be a list of item ids.") }
+            let result = try await board.handleReviewItems(request: try required("request"), items: items,
+                                                          keep: args["keep"] as? Bool ?? false)
+            await agentReviewsDidChange(repo, selected.folder)
+            return json(result)
         case "close_review":
             let result = try await board.closeReview(request: try required("request"), force: args["force"] as? Bool ?? false)
             await agentReviewsDidChange(repo, selected.folder)
