@@ -25,14 +25,15 @@ struct BoardScreen: View {
             if model.isLoadingBoard && model.board == nil {
                 ProgressView("Loading board…")
             } else if let board = model.board {
-                VStack(spacing: 0) {
-                    modeBar
+                Group {
                     switch model.boardViewMode {
                     // The calendar is a Mac view; on iPhone it shows as the board.
                     case .lanes, .calendar: LanesView(columns: displayColumns(board))
                     case .list: ListBoardView(columns: displayColumns(board))
                     }
                 }
+                // The switch floats over the tasks: they scroll under it, it takes no band of its own (GITKITTIE-148).
+                .safeAreaInset(edge: .top, spacing: 0) { modeBar }
                 .background(Theme.window)
             } else {
                 ContentUnavailableView("No board", systemImage: "square.stack.3d.up",
@@ -91,8 +92,8 @@ struct BoardScreen: View {
             filterMenu.frame(width: 76, height: 36)
         }
         .padding(4)
-        .background(Theme.panel, in: Capsule())
-        .padding(.top, 6).padding(.bottom, 8)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 2).padding(.bottom, 4)
     }
 
     private func modeButton(_ symbol: String, _ name: String, isOn: Bool, action: @escaping () -> Void) -> some View {
@@ -101,7 +102,7 @@ struct BoardScreen: View {
                 .font(.body.weight(.medium))
                 .foregroundStyle(isOn ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .frame(width: 76, height: 36)
-                .background(isOn ? Theme.card : .clear, in: Capsule())
+                .background(isOn ? Theme.accent.opacity(0.28) : .clear, in: Capsule())
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -186,6 +187,13 @@ struct BoardScreen: View {
             Button("New Project…", systemImage: "plus") { showNewProject = true }
             if let project = model.selectedProject {
                 Button("Project Settings…", systemImage: "gearshape") { settingsProject = project }
+            }
+            if let active = model.activeRepo, let repo = model.addedRepos.first(where: { $0.id == active.id }),
+               let board = repo.boards.first(where: { $0.folder == model.activeBoardFolder }) {
+                Button(board.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                       systemImage: board.isFavorite ? "star.slash" : "star") {
+                    model.setFavorite(board, in: repo, !board.isFavorite)
+                }
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -405,11 +413,14 @@ private struct LaneCardCell: View {
                 .accessibilityLabel("Task menu")
             }
             TaskMetaLine(card: card, priorities: priorities, done: done)
+            // Created and last updated (GITKITTIE-145).
+            TaskDatesLine(card: card)
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
         .background(Theme.panel, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.stroke, lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 14))
+        .swipeToMoveLane(card: card)
         .onTapGesture { model.selectedCard = card }
         .draggable(card.fields.id) {
             // Drag preview: a compact chip of the card title.
