@@ -232,6 +232,7 @@
     "approved": 0,
     "rejected": 0,
     "changes_requested": 1,
+    "acknowledged": 0,
     "awaiting_agent": 1,
     "questions": 0,
     "answered": 0,

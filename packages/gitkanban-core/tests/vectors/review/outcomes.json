@@ -80,6 +80,7 @@
     "approved": 3,
     "rejected": 1,
     "changes_requested": 0,
+    "acknowledged": 0,
     "awaiting_agent": 4,
     "questions": 0,
     "answered": 0,
