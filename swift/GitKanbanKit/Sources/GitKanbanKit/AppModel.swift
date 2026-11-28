@@ -278,6 +278,7 @@ public final class AppModel {
     @ObservationIgnored let defaults: UserDefaults
     /// The MCP server agents connect to (see `AppModel+Agents.swift`).
     @ObservationIgnored var agentServer: MCPHTTPServer?
+    @ObservationIgnored var agentWriteGate = AgentWriteGate()
     @ObservationIgnored private let storageMigratedKey = "gitkanban.storageMigratedToGroup"
     @ObservationIgnored private let connectionKey = "gitkanban.connection"
     @ObservationIgnored let addedReposKey = "gitkanban.addedReposV2"

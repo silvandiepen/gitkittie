@@ -1,6 +1,23 @@
 import Foundation
 import GitKittieKit
 
+/// Agent polling often repeats the same review listing in quick succession. Keep parsed
+/// requests briefly so a warm list call does not refetch every review.md over the provider API.
+private actor AgentReviewReadCache {
+    static let shared = AgentReviewReadCache()
+    private struct Entry { let at: Date; let requests: [ReviewRequest] }
+    private var entries: [String: Entry] = [:]
+
+    func requests(key: String, load: @Sendable () async -> [ReviewRequest]) async -> [ReviewRequest] {
+        if let entry = entries[key], Date().timeIntervalSince(entry.at) < 3 { return entry.requests }
+        let value = await load()
+        entries[key] = Entry(at: Date(), requests: value)
+        return value
+    }
+
+    func invalidate(key: String) { entries[key] = nil }
+}
+
 // Review requests, for an agent: ask for a review, read the decisions, record that they
 // were acted on, and clear a finished request away. The files are the same ones the
 // review screens read and write (`<board>/review/<request>/review.md` and its assets).
@@ -18,7 +35,13 @@ extension AgentBoard {
     }
 
     private func requests() async throws -> [ReviewRequest] {
-        await RemoteBoardStore.loadReviews(source: source, folder: try await reviewFolder())
+        let folder = try await reviewFolder()
+        guard let reviewCacheKey else {
+            return await RemoteBoardStore.loadReviews(source: source, folder: folder)
+        }
+        return await AgentReviewReadCache.shared.requests(key: "\(reviewCacheKey)|\(folder)") {
+            await RemoteBoardStore.loadReviews(source: source, folder: folder)
+        }
     }
 
     private func request(_ id: String) async throws -> ReviewRequest {
@@ -251,7 +274,12 @@ extension AgentBoard {
     }
 
     static func safeFileName(_ raw: String) throws -> String {
-        let name = String(raw.map { $0.isLetter || $0.isNumber || "._-".contains($0) ? $0 : "-" })
+        guard raw == raw.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.contains("/"), !raw.contains("\\"), !raw.contains(":"), raw != ".", raw != "..",
+              raw.allSatisfy({ $0.isLetter || $0.isNumber || "._-".contains($0) }) else {
+            throw AgentBoardError("\"\(raw)\" must be a plain file name inside the review request folder.")
+        }
+        let name = raw
         guard !name.trimmingCharacters(in: CharacterSet(charactersIn: ".-")).isEmpty, !name.hasPrefix("."), name.lowercased() != Review.fileName else {
             throw AgentBoardError("\"\(raw)\" cannot be a file name here.")
         }
@@ -321,6 +349,11 @@ extension AgentBoard {
         let requestFolder = current?.folder ?? path(root, id)
         let requestCard = card ?? current?.card
 
+        if let current {
+            let existingText = try await source.readText(current.path)
+            try Review.validateForWrite(existingText, folder: current.folder)
+        }
+
         var taken = Set(((current?.items.map(\.id) ?? []) + (current?.questions.map(\.id) ?? []) + (current?.checks.map(\.id) ?? [])).map { $0.lowercased() })
         try Self.validate(questions, taken: &taken)
         var warnings: [String] = []
@@ -377,6 +410,7 @@ extension AgentBoard {
                                      requestedBy: agent, at: now(), notes: notes, items: items, questions: questions,
                                      checks: checks, notify: notify, options: options ?? Review.RequestOptions())
         }
+        try Review.validateForWrite(text, folder: requestFolder)
         let message = current == nil ? "chore(tasks): request review \(id)" : "chore(tasks): add a round to review \(id)"
         let filePaths = files.map(\.0)
         guard Set(filePaths).count == filePaths.count, !filePaths.contains(Review.fileName) else {
@@ -391,6 +425,7 @@ extension AgentBoard {
             }
             try await source.write(path: path(requestFolder, Review.fileName), text: text, message: message)
         }
+        await AgentReviewReadCache.shared.invalidate(key: "\(reviewCacheKey ?? "")|\(root)")
         var out: [String: Any] = ["request": id, "folder": requestFolder, "items": items.map(\.id)]
         if !questions.isEmpty { out["questions"] = questions.map(\.id) }
         if !checks.isEmpty { out["checks"] = checks.map(\.id) }
@@ -462,6 +497,7 @@ extension AgentBoard {
         let text = try await updateReviewFile(path: found.path, message: "chore(tasks): handle \(itemID) of review \(found.id)") {
             try handledText($0, request: found, itemID: itemID, shippedTo: shippedTo)
         }
+        await AgentReviewReadCache.shared.invalidate(key: "\(reviewCacheKey ?? "")|\(try await reviewFolder())")
         let fresh = Review.parse(text, folder: found.folder)
         let summary = fresh.summary
         var out: [String: Any] = ["request": fresh.id, "item": itemID, "pending": summary.pending, "to_handle": summary.awaitingAgent]
@@ -522,7 +558,9 @@ extension AgentBoard {
                 + found.checks.filter(\.awaitingAgent).map(\.id)
             throw AgentBoardError("\(found.id) is not finished. Waiting for the reviewer: \(open.isEmpty ? "none" : open.joined(separator: ", ")). Decided or answered but not handled: \(unhandled.isEmpty ? "none" : unhandled.joined(separator: ", ")). Handle those first, or pass force.")
         }
-        return ["request": found.id, "closed": try await remove(found)]
+        let removed = try await remove(found)
+        await AgentReviewReadCache.shared.invalidate(key: "\(reviewCacheKey ?? "")|\(try await reviewFolder())")
+        return ["request": found.id, "closed": removed]
     }
 
     /// Delete a request's files (those directly in its folder, and one level below).

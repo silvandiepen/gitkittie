@@ -11,7 +11,11 @@ import TasksAgentTools
 extension AppModel {
     private var agentEnabledKey: String { "gitkanban.agentAccessEnabled" }
     private var agentPortKey: String { "gitkanban.agentAccessPort" }
+    #if DEBUG
+    public static let defaultAgentPort = 47_811
+    #else
     public static let defaultAgentPort = 47_810
+    #endif
 
     /// The token lives in a file only this user can read, next to the bridge that needs to
     /// read it. (Not in the keychain: the bridge is a shell script and cannot use it, so the
@@ -22,7 +26,13 @@ extension AppModel {
     public var agentAccessEnabled: Bool { defaults.bool(forKey: agentEnabledKey) }
 
     public var agentPort: Int {
-        get { let port = defaults.integer(forKey: agentPortKey); return (1024...65_535).contains(port) ? port : Self.defaultAgentPort }
+        get {
+            let port = defaults.integer(forKey: agentPortKey)
+            #if DEBUG
+            if port == 47_810 { return Self.defaultAgentPort }
+            #endif
+            return (1024...65_535).contains(port) ? port : Self.defaultAgentPort
+        }
         set { defaults.set(newValue, forKey: agentPortKey) }
     }
 
@@ -116,7 +126,10 @@ extension AppModel {
             agentServer = server
             writeAgentBridge()
         } catch {
-            agentServerError = "Could not listen on port \(agentPort): \(error.localizedDescription)"
+            let owner = MCPHTTPServer.portOwnerDescription(UInt16(agentPort))
+            agentServerError = owner.map {
+                "Another process (\($0)) is already using Agent Access port \(agentPort). Quit that Tasks copy, then turn Agent Access off and on again."
+            } ?? "Could not listen on port \(agentPort): \(error.localizedDescription)"
         }
     }
 
@@ -234,6 +247,21 @@ extension AppModel {
     // MARK: Tools
 
     func runAgentTool(_ name: String, arguments: Data) async throws -> String {
+        let writes: Set<String> = ["create_board", "create_card", "update_card", "claim_card", "attach_file", "create_review",
+                                   "handle_review_item", "close_review", "write_doc", "delete_doc"]
+        guard writes.contains(name) else { return try await runAgentToolUnlocked(name, arguments: arguments) }
+        await agentWriteGate.acquire()
+        do {
+            let result = try await runAgentToolUnlocked(name, arguments: arguments)
+            await agentWriteGate.release()
+            return result
+        } catch {
+            await agentWriteGate.release()
+            throw error
+        }
+    }
+
+    private func runAgentToolUnlocked(_ name: String, arguments: Data) async throws -> String {
         let args = (try? JSONSerialization.jsonObject(with: arguments) as? [String: Any]) ?? [:]
         func string(_ key: String) -> String? { (args[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         func required(_ key: String) throws -> String {
@@ -291,7 +319,7 @@ extension AppModel {
         }
 
         let (repo, selected) = try await agentBoard(try required("board"))
-        var board = AgentBoard(source: try agentSource(for: repo), folder: selected.folder)
+        var board = AgentBoard(source: try agentSource(for: repo), folder: selected.folder, reviewCacheKey: repo.id)
         board.linkedSource = { [weak self] linked in await self?.linkedDocSource(linked) }
         switch name {
         case "get_board":

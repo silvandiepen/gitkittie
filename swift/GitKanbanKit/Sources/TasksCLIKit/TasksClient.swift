@@ -228,7 +228,7 @@ public actor TasksClient {
         case 200: break
         case 401:
             throw TransportFailure(isNotListening: false, cliError: .auth(
-                "The Tasks app turned the token down. If a new token was made in Agent Access, the connection file should have it; turn Agent Access off and on again in Tasks."))
+                "Port \(connection.port) answered with a different Agent Access token. Another Tasks copy may be serving it instead of the configured app\(connection.app.map { " at \($0)" } ?? ""); quit that copy or turn Agent Access off and on again in the intended app."))
         default:
             throw TransportFailure(isNotListening: false, cliError: .unreachable("The Tasks app answered HTTP \(status)."))
         }

@@ -424,6 +424,67 @@ final class AgentAccessTests: XCTestCase {
         XCTAssertEqual(try object(handled.text)["closed"] as? Int, 1)
     }
 
+    func testSecondListenerIsRefusedAndOwnerIsReported() async throws {
+        let other = MCPHTTPServer(token: token, dispatcher: MCPDispatcher(serverName: "other", serverVersion: "1", instructions: "", tools: []) { _, _ in "{}" })
+        do {
+            _ = try await other.start(port: UInt16(port))
+            XCTFail("a second server must not share the port")
+        } catch {
+            XCTAssertNotNil(MCPHTTPServer.portOwnerDescription(UInt16(port)))
+        }
+    }
+
+    func testConcurrentAgentUpdatesKeepEveryActivityEntryAndBoardLanes() async throws {
+        try await withThrowingTaskGroup(of: (String, Bool).self) { group in
+            for index in 0..<50 {
+                group.addTask {
+                    try await self.call("update_card", ["board": "Pets", "card": "PETS-007", "agent": "codex",
+                                                         "activity": "parallel-update-entry[\(index)]"])
+                }
+            }
+            for try await (_, failed) in group { XCTAssertFalse(failed) }
+        }
+        let card = try read("Pets/1. To do/PETS-007-feed-the-cat.md")
+        for index in 0..<50 { XCTAssertEqual(card.components(separatedBy: "parallel-update-entry[\(index)]").count - 1, 1) }
+        let (text, failed) = try await call("get_board", ["board": "Pets"])
+        XCTAssertFalse(failed)
+        XCTAssertTrue(text.contains("In Progress"), text)
+    }
+
+    func testListReviewsOnFortySyntheticRequests() async throws {
+        for index in 0..<40 {
+            let request = "Pets/review/request-\(index)"
+            try write("\(request)/review.md", """
+            ---
+            id: request-\(index)
+            title: Synthetic request \(index)
+            items:
+              - id: item-\(index)
+                file: image-\(index).png
+                status: pending
+            ---
+            """)
+        }
+        let start = ContinuousClock.now
+        let (text, failed) = try await call("list_reviews", ["board": "Pets", "state": "all"])
+        let elapsed = start.duration(to: .now)
+        XCTAssertFalse(failed)
+        XCTAssertTrue(text.contains("request-39"), text)
+        XCTAssertLessThan(elapsed, .seconds(10), "40 local review requests took \(elapsed)")
+        let warmStart = ContinuousClock.now
+        let (_, warmFailed) = try await call("list_reviews", ["board": "Pets", "state": "all"])
+        XCTAssertFalse(warmFailed)
+        XCTAssertLessThan(warmStart.duration(to: .now), .seconds(2), "the cached 40 request listing was not warm")
+    }
+
+    func testCreateReviewRejectsAnItemPathOutsideItsFolder() async throws {
+        let (_, failed) = try await call("create_review", ["board": "Pets", "title": "Unsafe item", "agent": "codex",
+                                                             "items": [["id": "escape", "file_name": "../outside.png",
+                                                                        "content_base64": Data("image".utf8).base64EncodedString()]]])
+        XCTAssertTrue(failed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Pets/review/outside.png").path))
+    }
+
     func testPostUpdateOverMCPWritesAnAppendOnlyFileAndLinksQuestionReview() async throws {
         let progress = try await call("post_update", ["board": "Pets", "agent": "codex", "kind": "progress", "card": "PETS-007", "text": "Parser milestone reached."])
         XCTAssertFalse(progress.isError, progress.text)

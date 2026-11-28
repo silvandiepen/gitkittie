@@ -558,6 +558,7 @@ final class TasksCLIIntegrationTests: XCTestCase {
         let refused = await tasks(["boards"], connection: wrong)
         XCTAssertEqual(refused.code, 4, refused.err)
         XCTAssertTrue(refused.err.contains("token"), refused.err)
+        XCTAssertTrue(refused.err.contains("Another Tasks copy"), refused.err)
 
         let nothing = await tasks(["boards"], connection: root.appendingPathComponent("none/connection.json"))
         XCTAssertEqual(nothing.code, 5)
