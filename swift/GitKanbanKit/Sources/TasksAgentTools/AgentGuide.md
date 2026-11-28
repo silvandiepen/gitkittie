@@ -69,6 +69,8 @@ without a handle, so nothing is ever recorded under a guessed name.
 
 ## 3. The start of every session
 
+Post an update when you begin work, at meaningful milestones, and when you stop. Use `tasks update-post --kind progress --card <card> "…"`; finish with `--kind done` when complete, `--kind blocked` when blocked, or `--kind question` when a human needs to decide. A question creates a Review request and links it from the update; use that Review for the answer instead of making a duplicate request.
+
 Before you write code, in this order:
 
 1. **Find the board.** `tasks boards` (`list_boards`). Board names roughly match the project; the

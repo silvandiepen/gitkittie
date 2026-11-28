@@ -19,7 +19,7 @@ public enum OnDeviceAI {
             case .unavailable(.appleIntelligenceNotEnabled):
                 return "Turn on Apple Intelligence in Settings to use the on-device model."
             case .unavailable(.modelNotReady):
-                return "The on-device model is still downloading. Try again in a few minutes."
+                return "Apple Intelligence's on-device model isn't ready yet. iOS manages its download; check Settings → Apple Intelligence & Siri. If it stays unavailable, use an AI key in Tasks → AI Settings."
             case .unavailable:
                 return "The on-device model is not available right now."
             }

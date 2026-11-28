@@ -141,7 +141,7 @@ final class TasksCLIParsingTests: XCTestCase {
         let lines: [[String]] = [
             ["boards"], ["board", "Pets"], ["rules", "Pets"], ["list", "-b", "Pets"], ["show", "P-1"],
             ["create", "-b", "Pets", "-t", "T"], ["update", "P-1", "-p", "P1"], ["move", "P-1", "done"], ["claim", "P-1"],
-            ["comment", "P-1", "x"], ["reviews", "-b", "Pets"], ["review", "show", "r", "-b", "Pets"],
+            ["comment", "P-1", "x"], ["update-post", "--kind", "progress", "--card", "P-1", "x"], ["reviews", "-b", "Pets"], ["review", "show", "r", "-b", "Pets"],
             ["review", "handle", "r", "i", "-b", "Pets"], ["review", "close", "r", "-b", "Pets"], ["review", "wait", "-b", "Pets"],
             ["review", "create", "-b", "Pets", "--title", "T"], ["review", "check", "-b", "Pets", "--title", "T", "--url", "https://x.example", "--item", "Loads"],
             ["review", "file", "r", "results/a.png", "-b", "Pets"],

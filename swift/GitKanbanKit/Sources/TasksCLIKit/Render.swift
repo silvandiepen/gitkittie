@@ -20,6 +20,7 @@ public struct Renderer: Sendable {
         case .moved: return change("Moved", value)
         case .claimed: return change("Claimed", value)
         case .commented: return change("Logged on", value)
+        case .updatePosted: return "Posted update. " + compact(value)
         case .attached:
             let object = value as? [String: Any] ?? [:]
             return "Attached \(object["path"] as? String ?? "the file") (\(object["bytes"] as? Int ?? 0) bytes) to \(object["id"] as? String ?? "the card")."

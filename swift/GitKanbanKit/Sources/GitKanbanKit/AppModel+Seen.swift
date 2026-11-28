@@ -30,14 +30,14 @@ public enum CardSort: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// A board on the home screen, from its directory listing.
-public struct BoardSummary: Sendable, Equatable {
+public struct BoardSummary: Codable, Sendable, Equatable {
     public var total: Int
     /// Cards that are new or changed lane since the board was last opened.
     public var changed: Int
     /// Cards per lane, for lanes that are neither backlog nor terminal (the live work).
     public var active: [LaneCount]
 
-    public struct LaneCount: Sendable, Equatable, Identifiable {
+    public struct LaneCount: Codable, Sendable, Equatable, Identifiable {
         public var name: String
         public var count: Int
         public var id: String { name }
@@ -48,6 +48,12 @@ extension AppModel {
     private var seenCardsKey: String { "gitkanban.seenCards" }
     private var seenBaselinesKey: String { "gitkanban.seenBaselines" }
     private var boardSnapshotsKey: String { "gitkanban.boardSnapshots" }
+    private var boardSummariesKey: String { "gitkanban.boardSummaries" }
+
+    private struct CachedBoardSummary: Codable {
+        var summary: BoardSummary
+        var refreshedAt: Date
+    }
 
     /// The storage key of the open board.
     var openBoardKey: String? {
@@ -64,6 +70,11 @@ extension AppModel {
            let saved = try? JSONDecoder().decode([String: [String: String]].self, from: data) {
             boardSnapshots = saved
         }
+        if let data = defaults.data(forKey: boardSummariesKey),
+           let saved = try? JSONDecoder().decode([String: CachedBoardSummary].self, from: data) {
+            boardSummaries = saved.mapValues(\.summary)
+            boardSummaryLoadedAt = saved.mapValues(\.refreshedAt)
+        }
     }
 
     private static func decodeDates(_ data: Data?) -> [String: Date] {
@@ -77,6 +88,14 @@ extension AppModel {
 
     private func persistSnapshots() {
         if let data = try? JSONEncoder().encode(boardSnapshots) { defaults.set(data, forKey: boardSnapshotsKey) }
+    }
+
+    private func persistBoardSummaries() {
+        var saved: [String: CachedBoardSummary] = [:]
+        for (key, summary) in boardSummaries {
+            saved[key] = CachedBoardSummary(summary: summary, refreshedAt: boardSummaryLoadedAt[key] ?? Date())
+        }
+        if let data = try? JSONEncoder().encode(saved) { defaults.set(data, forKey: boardSummariesKey) }
     }
 
     // MARK: Cards
@@ -171,15 +190,36 @@ extension AppModel {
     /// current state becomes the reference, so nothing shows as changed until it does.
     public func loadBoardSummary(_ repo: AddedRepo, _ folder: String, force: Bool) async {
         let key = "\(repo.id)|\(folder)"
-        guard force || boardSummaries[key] == nil, let source = source(for: repo),
-              let listing = try? await RemoteBoardStore.listing(source: source, folder: folder) else { return }
+        guard !boardSummaryRefreshes.contains(key) else { return }
+        if !force, boardSummaries[key] != nil,
+           Date().timeIntervalSince(boardSummaryLoadedAt[key] ?? .distantPast) < 300 { return }
+        guard let source = source(for: repo) else { return }
+        boardSummaryRefreshes.insert(key)
+        if boardSummaries[key] == nil { loadingBoardSummaries.insert(key) }
+        defer {
+            boardSummaryRefreshes.remove(key)
+            loadingBoardSummaries.remove(key)
+        }
+        guard let listing = try? await RemoteBoardStore.listing(source: source, folder: folder) else { return }
         if boardSnapshots[key] == nil {
             boardSnapshots[key] = listing.locations
             persistSnapshots()
         }
         boardSummaries[key] = Self.summary(listing, since: boardSnapshots[key] ?? [:])
+        boardSummaryLoadedAt[key] = Date()
+        persistBoardSummaries()
         if listing.readAppearance {
             rememberAppearance(name: listing.name, icon: listing.icon, color: listing.color, repoID: repo.id, folder: folder)
+        }
+    }
+
+    /// Load from disk first, then refresh stale cached stats without holding up the home list.
+    public func loadBoardCount(_ repo: AddedRepo, _ folder: String) async {
+        let key = "\(repo.id)|\(folder)"
+        if boardSummaries[key] == nil {
+            await loadBoardSummary(repo, folder, force: false)
+        } else if Date().timeIntervalSince(boardSummaryLoadedAt[key] ?? .distantPast) >= 300 {
+            Task { await loadBoardSummary(repo, folder, force: true) }
         }
     }
 
@@ -204,6 +244,8 @@ extension AppModel {
         boardSnapshots[key] = listing.locations
         persistSnapshots()
         boardSummaries[key] = Self.summary(listing, since: listing.locations)
+        boardSummaryLoadedAt[key] = Date()
+        persistBoardSummaries()
         if listing.readAppearance {
             rememberAppearance(name: listing.name, icon: listing.icon, color: listing.color, repoID: repo.id, folder: folder)
         }
