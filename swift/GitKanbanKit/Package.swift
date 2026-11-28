@@ -23,7 +23,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../GitKittieKit"),
-        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "feat/organization-listing")
+        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "master")
     ],
     targets: [
         // The agent guide's prose is compiled into the binary (`PackageResources.AgentGuide_md`):

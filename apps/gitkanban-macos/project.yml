@@ -20,7 +20,7 @@ packages:
   # Provider REST transport types used by the UI (GitRepository, OAuth session).
   git-pont:
     url: https://github.com/silvandiepen/git-pont.git
-    branch: feat/organization-listing
+    branch: master
   # The shared GitKanban app layer (AppModel + provider transport), tested once.
   GitKanbanKit:
     path: ../../swift/GitKanbanKit
