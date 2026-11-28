@@ -80,6 +80,11 @@ targets:
       properties:
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
+        # Review checks can open an exactly sized window in Safari or Chrome (TASKS-28).
+        com.apple.security.automation.apple-events: true
+        com.apple.security.temporary-exception.apple-events:
+          - com.apple.Safari
+          - com.google.Chrome
         # Agent access: the app listens on 127.0.0.1 for agents on this Mac (MCPServer.swift).
         com.apple.security.network.server: true
         com.apple.security.files.user-selected.read-write: true
@@ -97,6 +102,7 @@ targets:
         CFBundleDisplayName: Tasks
         CFBundleName: Tasks
         NSLocalNetworkUsageDescription: Tasks looks for folder servers on your network so you can add one without typing its address.
+        NSAppleEventsUsageDescription: Tasks opens a review check in Safari or Chrome at the check's exact page viewport.
         NSBonjourServices:
           - _gitkanban._tcp
         # The mic button next to a task's text (GITKITTIE-140). Recognition is on the Mac when the
