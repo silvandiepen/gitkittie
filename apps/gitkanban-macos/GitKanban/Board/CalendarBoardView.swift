@@ -49,6 +49,7 @@ struct CalendarBoardView: View {
                             LazyVStack(spacing: Self.spacing) {
                                 ForEach(weekOnly ? [span.week(of: selectedDay)].compactMap { $0 } : span.weeks, id: \.self) { week in
                                     CalendarWeekRow(days: span.days(of: week), content: content, height: rowHeight,
+                                        showsDetails: weekOnly,
                                         selectedDay: $selectedDay, createForDay: { createForDay = $0 },
                                         moveCard: { id, day in
                                             if let card = columns.flatMap(\.cards).first(where: { $0.fields.id == id }) {
@@ -147,6 +148,8 @@ private struct CalendarContent {
         let card: Card
         let laneName: String
         let color: Color
+        let priority: String
+        let assignee: String
         let isDone: Bool
         let isOverdue: Bool
         var id: String { card.id }
@@ -166,7 +169,10 @@ private struct CalendarContent {
             for card in column.cards {
                 if hidesDone && column.lane.terminal == true { continue }
                 let dueDay = card.fields.due.flatMap(CardDates.date).map(CardDates.day) ?? "9999"
+                let priority = config.priorities.first(where: { $0.id == card.fields.priority })?.name ?? card.fields.priority ?? "No priority"
+                let assignee = config.users.first(where: { $0.id == card.fields.assignee })?.name ?? card.fields.assignee ?? "Unassigned"
                 let item = Item(card: card, laneName: column.lane.name, color: color,
+                                priority: priority, assignee: assignee,
                                 isDone: column.lane.terminal == true,
                                 isOverdue: column.lane.terminal != true && dueDay < CardDates.day(Date()))
                 // A due date written with a time still lands on its day.
@@ -185,6 +191,7 @@ private struct CalendarWeekRow: View {
     let days: [Date]
     let content: CalendarContent
     let height: CGFloat
+    let showsDetails: Bool
     @Binding var selectedDay: Date
     let createForDay: (Date) -> Void
     let moveCard: (String, Date) -> Void
@@ -193,7 +200,8 @@ private struct CalendarWeekRow: View {
         HStack(alignment: .top, spacing: 6) {
             ForEach(days, id: \.self) { day in
                 CalendarDayCell(day: day, tasks: content.byDay[CardDates.day(day)] ?? [], height: height,
-                                selectedDay: $selectedDay, createForDay: createForDay, moveCard: moveCard)
+                                selectedDay: $selectedDay, createForDay: createForDay, moveCard: moveCard,
+                                showsDetails: showsDetails)
             }
         }
         .frame(height: height)
@@ -210,6 +218,7 @@ private struct CalendarDayCell: View {
     @Binding var selectedDay: Date
     let createForDay: (Date) -> Void
     let moveCard: (String, Date) -> Void
+    let showsDetails: Bool
 
     private var calendar: Calendar { Calendar.current }
     /// Rows that fit under the day's number, one kept for "N more" when they do not all fit.
@@ -235,7 +244,7 @@ private struct CalendarDayCell: View {
                         .font(.caption.weight(.bold))
                 }
             }
-            ForEach(tasks.prefix(fitting)) { item in CalendarTaskChip(item: item) }
+            ForEach(tasks.prefix(fitting)) { item in CalendarTaskChip(item: item, showsDetails: showsDetails) }
             if tasks.count > fitting {
                 Button("\(tasks.count - fitting) more") { showsAll = true }
                     .buttonStyle(.plain)
@@ -244,7 +253,7 @@ private struct CalendarDayCell: View {
                     .popover(isPresented: $showsAll, arrowEdge: .trailing) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(day.formatted(.dateTime.weekday(.wide).month().day())).font(.headline).padding(.bottom, 4)
-                            ForEach(tasks) { item in CalendarTaskChip(item: item) }
+                            ForEach(tasks) { item in CalendarTaskChip(item: item, showsDetails: showsDetails) }
                         }
                         .padding(12)
                         .frame(width: 280)
@@ -282,6 +291,7 @@ private struct CalendarDayCell: View {
 private struct CalendarTaskChip: View {
     @Environment(AppModel.self) private var model
     let item: CalendarContent.Item
+    var showsDetails = false
 
     var body: some View {
         let isSelected = model.selectedCard?.id == item.card.id
@@ -291,6 +301,11 @@ private struct CalendarTaskChip: View {
                 Text(item.card.fields.title.isEmpty ? item.card.fields.id : item.card.fields.title)
                     .font(.caption).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
+            }
+            if showsDetails {
+                Text("\(item.laneName) · \(item.priority) · \(item.assignee)")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 6).padding(.vertical, 3)
             .background(isSelected ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.06),
