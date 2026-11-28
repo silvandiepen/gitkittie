@@ -89,7 +89,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         # Folder servers on the local network (http://my-mac.local:4417) or loopback in
         # the simulator. Tailscale serve URLs are HTTPS and don't need this.
-        NSLocalNetworkUsageDescription: GitKanban looks for folder servers on your Mac so you can add one without typing its address.
+        NSLocalNetworkUsageDescription: Tasks looks for folder servers on your Mac so you can add one without typing its address.
         NSBonjourServices:
           - _gitkanban._tcp
         # The mic button next to a task's text (GITKITTIE-140). Recognition is on the phone when

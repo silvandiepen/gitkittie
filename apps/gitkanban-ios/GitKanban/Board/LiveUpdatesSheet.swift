@@ -41,7 +41,7 @@ struct LiveUpdatesSheet: View {
                         } header: {
                             Text("Relay address")
                         } footer: {
-                            Text("The address of your GitKanban relay (apps/gitkanban-relay, deployed to Cloudflare).")
+                            Text("The address of your Tasks relay (apps/gitkanban-relay, deployed to Cloudflare).")
                         }
                         Section {
                             Button("Turn On") {
