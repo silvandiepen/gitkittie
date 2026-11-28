@@ -180,6 +180,7 @@ public actor MCPHTTPServer {
     /// Best-effort diagnosis for the UI when another Tasks copy owns the configured port.
     /// This is intentionally read-only and is only used after listener startup fails.
     public nonisolated static func portOwnerDescription(_ port: UInt16) -> String? {
+        #if os(macOS)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
         process.arguments = ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"]
@@ -202,6 +203,10 @@ public actor MCPHTTPServer {
         owner.waitUntilExit()
         let path = String(data: command, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return "process \(processID)" + (path?.isEmpty == false ? " (\(path!))" : "")
+        #else
+        // iOS has no way to ask which process owns a port (no Process, no lsof); the error says the port is taken.
+        return nil
+        #endif
     }
 }
 
