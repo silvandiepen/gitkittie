@@ -66,7 +66,7 @@ struct MarkdownView: View {
                         .font(.system(.callout, design: .monospaced))
                         .padding(10)
                 }
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
             }
         }
 

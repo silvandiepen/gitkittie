@@ -107,6 +107,35 @@ struct TaskMetaLine: View {
     }
 }
 
+/// When a task was created and last updated: "Created Nov 24 · Updated 2 hours ago". Either
+/// half is left out when the task has no such date, and the line is empty when it has neither.
+struct TaskDatesLine: View {
+    let card: Card
+
+    /// The two halves, for the line and for VoiceOver ("Created Nov 24", "Updated 2 hours ago").
+    static func parts(created: String?, updated: String?, now: Date = Date()) -> [String] {
+        var parts: [String] = []
+        if let day = CardDates.short(created) { parts.append("Created \(day)") }
+        if let updated, let date = CardDates.date(updated) {
+            let text = abs(date.timeIntervalSince(now)) < 60
+                ? "just now" : RelativeDateTimeFormatter().localizedString(for: date, relativeTo: now)
+            parts.append("Updated \(text)")
+        }
+        return parts
+    }
+
+    var body: some View {
+        let parts = Self.parts(created: card.fields.createdAt, updated: card.fields.updatedAt)
+        if !parts.isEmpty {
+            Text(parts.joined(separator: " · "))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .accessibilityIdentifier("taskDates")
+        }
+    }
+}
+
 /// A person as a circle with their initial.
 struct Avatar: View {
     let name: String?

@@ -68,6 +68,9 @@ struct SearchSheet: View {
                     }
                 }
             }
+            // Rows on the navy, not the system grey (GITKITTIE-149).
+            .themedRows()
+            .themedList()
             .navigationTitle("Search")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $model.searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title, id, body, assignee…")

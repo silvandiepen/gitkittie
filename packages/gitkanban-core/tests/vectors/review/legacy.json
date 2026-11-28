@@ -72,6 +72,7 @@
     "approved": 1,
     "rejected": 1,
     "changes_requested": 0,
+    "acknowledged": 0,
     "awaiting_agent": 1,
     "questions": 1,
     "answered": 0,

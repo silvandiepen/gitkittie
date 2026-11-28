@@ -76,6 +76,9 @@ struct SyncFailureList: View {
                 }
                 ForEach(model.failedSyncItems) { item in SyncFailureRow(item: item) }
             }
+            // Rows on the navy, not the system grey (GITKITTIE-149).
+            .themedRows()
+            .themedList()
             .navigationTitle("Not Sent")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
@@ -193,7 +196,7 @@ struct QueuedChangeView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
             }
         case .binary(let bytes):
             Text("A file of \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)) that is not text (an image, say).")

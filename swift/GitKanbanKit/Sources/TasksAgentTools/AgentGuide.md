@@ -341,8 +341,9 @@ decided, and the app does it on the reviewer's device the moment the last file o
   `comment: true` copies the reviewer's comments into the card's activity log; `assign` sets the
   card's assignee. One action or a list.
 - The outcome: any changes requested → `changes`; else any rejected (losing options of a pick-one
-  group left out) → `reject`; else `accept`. Questions don't count. A request with only questions
-  has no outcome, so actions are refused on it.
+  group left out) → `reject`; else `accept`. Questions and acknowledged entries don't count. A request with only
+  questions has no outcome, so actions are refused on it; a request whose items are all
+  acknowledged has none either, so nothing runs.
 - Accept and changes also fill the card's `reviewer`, `review_outcome` and `review_completed_at`.
 - A card claimed by someone other than you, or already Done, is not moved by itself: the reviewer is
   asked "Move anyway?".
@@ -390,12 +391,15 @@ is answered, or an empty list when the time is up (call it again).
   `tasks review handle <request> <question id>`. The reviewer can change an answer until you handle
   it; after that it is fixed, so handle it only once you have acted on it.
 - A browser check is decided like an item; handle it with its id once you acted on it.
-- An item has `status` `approved`, `rejected` or `changes-requested`, with `decided_by` /
+- An item has `status` `approved`, `rejected`, `changes-requested` or `acknowledged`, with `decided_by` /
   `decided_at` and `comments`. Approved → put the file where it ships, then
   `tasks review handle <request> <item> --shipped-to <path>`. Rejected → don't use it; read the
   comments; make a new one if the card still needs it. Changes requested → add a new item with
-  `revises`, then handle the old one.
-- Handling sets `handled_at`. Never set `approved`, an answer, or any of the reviewer's fields
+  `revises`, then handle the old one. Acknowledged → the reviewer has seen it and wants nothing
+  done: no response, no comment needed, and it is neither an accept nor a reject (no actions run,
+  it never decides the request's outcome). Don't ship or redo it; just
+  `tasks review handle <request> <item>` so the request can finish.
+- Handling sets `handled_at`. Never set `approved`, `acknowledged`, an answer, or any of the reviewer's fields
   yourself, and only ever append to `comments`.
 - **Closing:** a request whose every item, check and question is decided and handled removes itself (pass
   `--keep` to keep it). `tasks review close <request>` removes a finished one; the app refuses while

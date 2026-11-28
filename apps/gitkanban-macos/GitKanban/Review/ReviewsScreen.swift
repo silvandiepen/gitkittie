@@ -129,6 +129,8 @@ struct ReviewsScreen: View {
                 .disabled(waiting == 0)
             Button("Reject All Waiting Files", systemImage: "xmark") { Task { await model.decideAll(request, status: .rejected) } }
                 .disabled(waiting == 0)
+            Button("Acknowledge All Waiting Files", systemImage: "eye") { Task { await model.decideAll(request, status: .acknowledged) } }
+                .disabled(waiting == 0)
             Divider()
             Button("Comment on All Files…", systemImage: "text.bubble") {
                 commentSheet = ReviewCommentRequest(
@@ -264,11 +266,12 @@ private struct ReviewRequestRow: View {
         var parts: [String] = []
         if let card = request.card { parts.append(card) }
         if request.problem != nil { parts.append("can't be read"); return parts.joined(separator: " · ") }
-        if s.pendingItems > 0, s.approved + s.changesRequested + s.rejected > 0 { parts.append("\(s.pendingItems) waiting") }
+        if s.pendingItems > 0, s.approved + s.changesRequested + s.rejected + s.acknowledged > 0 { parts.append("\(s.pendingItems) waiting") }
         if s.approved > 0 { parts.append("\(s.approved) approved") }
         if s.changesRequested > 0 { parts.append("\(s.changesRequested) changes") }
         if s.rejected > 0 { parts.append("\(s.rejected) rejected") }
-        if s.items > 0, s.approved + s.changesRequested + s.rejected == 0 { parts.append("\(s.items) file\(s.items == 1 ? "" : "s")") }
+        if s.acknowledged > 0 { parts.append("\(s.acknowledged) acknowledged") }
+        if s.items > 0, s.approved + s.changesRequested + s.rejected + s.acknowledged == 0 { parts.append("\(s.items) file\(s.items == 1 ? "" : "s")") }
         if s.checks > 0 { parts.append(s.pendingChecks > 0 ? "\(s.pendingChecks) of \(s.checks) check\(s.checks == 1 ? "" : "s") waiting" : "\(s.checks) check\(s.checks == 1 ? "" : "s")") }
         if let questions = s.questionsDescription { parts.append(questions) }
         return parts.joined(separator: " · ")
@@ -516,6 +519,8 @@ private struct ReviewDetailView: View {
                 .tint(.orange)
             Button { decideSelection(request, ids, .rejected) } label: { Label("Reject", systemImage: "xmark") }
                 .tint(.red)
+            Button { decideSelection(request, ids, .acknowledged) } label: { Label("Acknowledge", systemImage: "eye") }
+                .tint(.teal)
             Button { decideSelection(request, ids, .pending) } label: { Label("Back to Waiting", systemImage: "arrow.uturn.backward") }
             Button { commentOnSelection(request, ids, changes: false) } label: { Label("Comment…", systemImage: "text.bubble") }
             Divider().frame(height: 18)
@@ -788,6 +793,8 @@ private struct ReviewItemView: View {
                 .disabled(item.status == .changesRequested || readOnly)
             Button("Reject", systemImage: "xmark") { decide(.rejected) }
                 .disabled(item.status == .rejected || readOnly)
+            Button("Acknowledge", systemImage: "eye") { decide(.acknowledged) }
+                .disabled(item.status == .acknowledged || readOnly)
             Button("Back to Waiting", systemImage: "arrow.uturn.backward") { decide(.pending) }
                 .disabled(item.status == .pending || readOnly)
             Divider()
@@ -882,6 +889,9 @@ private struct ReviewDecisionButtons: View {
                 decisionButton("Reject", "xmark", .rejected, tint: .red) {
                     await model.decide(request, item: item, status: .rejected)
                 }
+                decisionButton("Acknowledge", "eye", .acknowledged, tint: .teal) {
+                    await model.decide(request, item: item, status: .acknowledged)
+                }
             }
             .disabled(blocked != nil)
             if item.status != .pending, blocked == nil {
@@ -960,6 +970,7 @@ private struct StatusChip: View {
         case .approved: return "checkmark.circle.fill"
         case .rejected: return "xmark.circle.fill"
         case .changesRequested: return "pencil.circle.fill"
+        case .acknowledged: return "eye.circle.fill"
         }
     }
 
@@ -970,6 +981,7 @@ private struct StatusChip: View {
         case .approved: return .green
         case .rejected: return .red
         case .changesRequested: return .orange
+        case .acknowledged: return .teal
         }
     }
 }

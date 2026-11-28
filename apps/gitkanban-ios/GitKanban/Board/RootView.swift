@@ -261,7 +261,7 @@ private struct HomeView: View {
             return board.folder.isEmpty ? "Loading…" : board.folder
         }
         var parts = ["\(summary.total) task\(summary.total == 1 ? "" : "s")"]
-        parts += summary.active.prefix(3).map { "\($0.count) \($0.name)" }
+        parts += summary.active.map { "\($0.count) \($0.name)" }
         return parts.joined(separator: " · ")
     }
 
@@ -324,7 +324,9 @@ private struct HomeView: View {
                     .font(.title3).foregroundStyle(Color(boardColor: board.color)).frame(width: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(board.name).font(.body).foregroundStyle(.primary)
-                    Text(boardSubtitle(repo, board)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    // Every count in full: wraps onto a second line instead of ending in "…" (GITKITTIE-151).
+                    Text(boardSubtitle(repo, board)).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
                 if changedCount(repo, board) > 0 {
@@ -338,6 +340,11 @@ private struct HomeView: View {
         .buttonStyle(.plain)
         .task { await model.loadBoardCount(repo, board.folder) }
         .contextMenu {
+            Button(board.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                   systemImage: board.isFavorite ? "star.slash" : "star") {
+                withAnimation(.snappy(duration: 0.25)) { model.setFavorite(board, in: repo, !board.isFavorite) }
+            }
+            Divider()
             Button("Remove", systemImage: "minus.circle", role: .destructive) { model.removeBoard(board, from: repo) }
         }
     }
@@ -416,6 +423,21 @@ private struct HomeView: View {
                     UpdateAvailableNotice(updates: updates)
                 }
 
+                // Pinned boards, across every repository (GITKITTIE-153).
+                if !model.favoriteBoards.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "star.fill").foregroundStyle(.yellow).frame(width: 28)
+                            Text("Favorites").font(.callout).foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.leading, 16).padding(.vertical, 10)
+                        .accessibilityAddTraits(.isHeader)
+                        ForEach(model.favoriteBoards) { favorite in boardRow(favorite.repo, favorite.board) }
+                    }
+                    .accessibilityIdentifier("homeFavorites")
+                }
+
                 ForEach(model.addedRepos) { repo in
                     VStack(alignment: .leading, spacing: 0) {
                         Button { toggleFolded(repo) } label: {
@@ -449,7 +471,7 @@ private struct HomeView: View {
                                         .padding(.leading, 30).padding(.vertical, 10)
                                 }
                             }
-                            ForEach(repo.boards) { board in boardRow(repo, board) }
+                            ForEach(model.unpinnedBoards(of: repo)) { board in boardRow(repo, board) }
                         }
                     }
                 }
@@ -625,6 +647,8 @@ private struct AddRepoView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                .themedRows()
+                .themedList()
                 .searchable(text: $query, prompt: "Filter repositories")
                 .refreshable { await model.loadRepos() }
             }

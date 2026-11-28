@@ -1,0 +1,64 @@
+{
+  "id": "PETS-7-acknowledged",
+  "title": "Acknowledged",
+  "card": null,
+  "notify": "normal",
+  "for": [],
+  "due": null,
+  "actions": {
+    "accept": [],
+    "changes": [],
+    "reject": []
+  },
+  "items": [
+    {
+      "id": "a",
+      "status": "acknowledged",
+      "actions": {
+        "accept": [],
+        "changes": [],
+        "reject": []
+      }
+    },
+    {
+      "id": "b",
+      "status": "acknowledged",
+      "actions": {
+        "accept": [],
+        "changes": [],
+        "reject": []
+      }
+    },
+    {
+      "id": "c",
+      "status": "acknowledged",
+      "actions": {
+        "accept": [],
+        "changes": [],
+        "reject": []
+      }
+    }
+  ],
+  "questions": [],
+  "checks": [],
+  "actions_run": [],
+  "outcome": null,
+  "waiting": [],
+  "waiting_for": {
+    "sil": [],
+    "herma": [],
+    "nobody": []
+  },
+  "summary": {
+    "total": 3,
+    "pending": 0,
+    "approved": 0,
+    "rejected": 0,
+    "changes_requested": 0,
+    "acknowledged": 3,
+    "awaiting_agent": 3,
+    "questions": 0,
+    "answered": 0,
+    "checks": 0
+  }
+}

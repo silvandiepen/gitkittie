@@ -97,7 +97,7 @@ export interface CheckResult {
   answers: Record<string, CheckAnswer>
 }
 
-export type ReviewCheckStatus = 'pending' | 'approved' | 'rejected' | 'changes-requested'
+export type ReviewCheckStatus = 'pending' | 'approved' | 'rejected' | 'changes-requested' | 'acknowledged'
 
 export interface ReviewCheck {
   id: string
@@ -189,7 +189,7 @@ function parseResults(value: unknown): Record<string, CheckResult> {
   return out
 }
 
-const STATUSES: readonly ReviewCheckStatus[] = ['pending', 'approved', 'rejected', 'changes-requested']
+const STATUSES: readonly ReviewCheckStatus[] = ['pending', 'approved', 'rejected', 'changes-requested', 'acknowledged']
 
 export function parseCheck(value: unknown, index: number): ReviewCheck | null {
   const r = record(value)

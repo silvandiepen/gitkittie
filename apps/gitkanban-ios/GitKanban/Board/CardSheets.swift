@@ -185,74 +185,89 @@ struct CardDetailSheet: View {
     private var readView: some View {
         let card = current
         let fields = card.fields
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        if let priority = fields.priority { PriorityBadge(id: priority, priorities: priorities) }
-                        if !fields.id.isEmpty && fields.id != fields.title {
-                            Text(fields.id).font(.caption.monospaced()).foregroundStyle(.secondary)
+        return VStack(spacing: 0) {
+            stickyHeader(card)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !fields.tags.isEmpty || fields.type != nil || fields.epic != nil {
+                        FlowLayout(spacing: 8) {
+                            if let epic = fields.epic { LabelChip(text: epics.first { $0.id == epic }?.name ?? epic, color: .purple) }
+                            ForEach(fields.tags, id: \.self) { LabelChip(text: $0) }
+                            if let type = fields.type { LabelChip(text: type, color: .secondary) }
                         }
                     }
-                    Text(fields.title.isEmpty ? fields.id : fields.title)
-                        .font(.title.weight(.bold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 20) {
-                        Label(fields.assignee.map { "@\($0)" } ?? "No assignee", systemImage: "person")
-                        Button { showDue = true } label: {
-                            Label(CardDates.short(fields.due, year: true) ?? "No due date", systemImage: "calendar")
+
+                    if isCheckedOff { readBanner }
+
+                    Text("Details").font(.headline)
+                    details(card)
+
+                    // The description: rendered, and edited where it is read.
+                    RichMarkdownEditor(text: $pageText, fontSize: 17, minHeight: 120, onEndEditing: savePage)
+                        .onAppear { pageText = notes; shownNotes = notes }
+                        // The task changed underneath: show that, unless something is being typed here.
+                        .onChange(of: current.body) { _, _ in
+                            let fresh = notes
+                            if pageText == shownNotes { pageText = fresh }
+                            shownNotes = fresh
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("Changes the due date")
+                        .onDisappear(perform: savePage)
+
+                    // Review requests linked to this card (`card:` in their review.md).
+                    let cardReviews = model.reviews(for: card)
+                    if !cardReviews.isEmpty {
+                        Divider()
+                        Button { showCardReviews = true } label: {
+                            let pending = cardReviews.reduce(0) { $0 + $1.summary.pending }
+                            Label(pending > 0 ? "\(pending) waiting for review" : "\(cardReviews.count) review\(cardReviews.count == 1 ? "" : "s")",
+                                  systemImage: "checkmark.seal")
+                        }
                     }
-                    .font(.callout).foregroundStyle(.secondary)
-                }
 
-                if !fields.tags.isEmpty || fields.type != nil || fields.epic != nil {
-                    FlowLayout(spacing: 8) {
-                        if let epic = fields.epic { LabelChip(text: epics.first { $0.id == epic }?.name ?? epic, color: .purple) }
-                        ForEach(fields.tags, id: \.self) { LabelChip(text: $0) }
-                        if let type = fields.type { LabelChip(text: type, color: .secondary) }
-                    }
-                }
-
-                if isCheckedOff { readBanner }
-
-                Text("Details").font(.headline)
-                details(card)
-
-                // The description: rendered, and edited where it is read.
-                RichMarkdownEditor(text: $pageText, fontSize: 17, minHeight: 120, onEndEditing: savePage)
-                    .onAppear { pageText = notes; shownNotes = notes }
-                    // The task changed underneath: show that, unless something is being typed here.
-                    .onChange(of: current.body) { _, _ in
-                        let fresh = notes
-                        if pageText == shownNotes { pageText = fresh }
-                        shownNotes = fresh
-                    }
-                    .onDisappear(perform: savePage)
-
-                // Review requests linked to this card (`card:` in their review.md).
-                let cardReviews = model.reviews(for: card)
-                if !cardReviews.isEmpty {
-                    Divider()
-                    Button { showCardReviews = true } label: {
-                        let pending = cardReviews.reduce(0) { $0 + $1.summary.pending }
-                        Label(pending > 0 ? "\(pending) waiting for review" : "\(cardReviews.count) review\(cardReviews.count == 1 ? "" : "s")",
-                              systemImage: "checkmark.seal")
+                    if !attachments.isEmpty {
+                        Divider()
+                        attachmentsSection
                     }
                 }
-
-                if !attachments.isEmpty {
-                    Divider()
-                    attachmentsSection
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 24)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 24)
+            .background(Theme.window.ignoresSafeArea())
         }
         .background(Theme.window.ignoresSafeArea())
         .safeAreaInset(edge: .bottom) { actionBar(card) }
+    }
+
+    /// The title block of a task: priority, id, title, assignee and due date. It stays at the top
+    /// while the rest scrolls under it, on its own band so nothing runs behind it (GITKITTIE-147).
+    private func stickyHeader(_ card: Card) -> some View {
+        let fields = card.fields
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if let priority = fields.priority { PriorityBadge(id: priority, priorities: priorities) }
+                if !fields.id.isEmpty && fields.id != fields.title {
+                    Text(fields.id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+            }
+            Text(fields.title.isEmpty ? fields.id : fields.title)
+                .font(.title.weight(.bold))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 20) {
+                Label(fields.assignee.map { "@\($0)" } ?? "No assignee", systemImage: "person")
+                Button { showDue = true } label: {
+                    Label(CardDates.short(fields.due, year: true) ?? "No due date", systemImage: "calendar")
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Changes the due date")
+            }
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 12)
+        .background(Theme.window)
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityIdentifier("taskStickyHeader")
     }
 
     /// Status, priority, assignee, product and labels: each row opens its choices.
@@ -715,7 +730,7 @@ struct NewTaskSheet: View {
                                                               systemImage: "pencil.tip.crop.circle")
                                                             .font(.caption2.weight(.semibold))
                                                             .padding(.horizontal, 6).padding(.vertical, 3)
-                                                            .background(.regularMaterial, in: Capsule())
+                                                            .themedBar(in: Capsule())
                                                             .padding(4)
                                                     }
                                             }
@@ -1292,7 +1307,7 @@ private struct AttachmentRow: View {
     var body: some View {
         HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.4))
+                RoundedRectangle(cornerRadius: 8).fill(Theme.card)
                 if let thumb {
                     Image(uiImage: thumb).resizable().scaledToFill()
                         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -1345,12 +1360,12 @@ private struct AttachmentImage: View {
                 if let image {
                     Image(uiImage: image).resizable().scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.stroke))
                 } else if failed {
                     Label("Couldn't load \(entry.name)", systemImage: "exclamationmark.triangle")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.4))
+                    RoundedRectangle(cornerRadius: 10).fill(Theme.card)
                         .frame(height: 180)
                         .overlay(ProgressView())
                 }

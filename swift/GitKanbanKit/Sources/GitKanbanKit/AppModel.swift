@@ -495,6 +495,7 @@ public final class AppModel {
             var kept = board
             kept.icon = board.icon ?? old.icon
             kept.color = board.color ?? old.color
+            kept.favorite = board.favorite ?? old.favorite
             if kept.laneCount == 0 { kept.laneCount = old.laneCount }
             if kept.memberCount == 0 { kept.memberCount = old.memberCount }
             return kept
@@ -502,6 +503,21 @@ public final class AppModel {
         addedRepos[index].boards = boards.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         persistAddedRepos()
     }
+
+    /// Pin a board at the top of the project list, or take it off again.
+    public func setFavorite(_ board: SelectedBoard, in repo: AddedRepo, _ isFavorite: Bool) {
+        guard let r = addedRepos.firstIndex(where: { $0.id == repo.id }),
+              let b = addedRepos[r].boards.firstIndex(where: { $0.id == board.id }) else { return }
+        guard addedRepos[r].boards[b].isFavorite != isFavorite else { return }
+        addedRepos[r].boards[b].isFavorite = isFavorite
+        persistAddedRepos()
+    }
+
+    /// The favourite boards across every repo, in the order the list shows them.
+    public var favoriteBoards: [FavoriteBoard] { FavoriteBoard.ordered(addedRepos) }
+
+    /// A repo's boards without the favourites: those are shown at the top instead.
+    public func unpinnedBoards(of repo: AddedRepo) -> [SelectedBoard] { repo.boards.filter { !$0.isFavorite } }
 
     /// Remove one board from a repo.
     public func removeBoard(_ board: SelectedBoard, from repo: AddedRepo) {

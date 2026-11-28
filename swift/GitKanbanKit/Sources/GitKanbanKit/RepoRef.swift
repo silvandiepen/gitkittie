@@ -28,7 +28,15 @@ public struct SelectedBoard: Codable, Identifiable, Hashable {
     /// show them without opening the board.
     public var icon: String?
     public var color: String?
+    /// Pinned at the top of the project list (GITKITTIE-153). Stored only when set, so a list
+    /// saved before favourites existed reads back unchanged.
+    public var favorite: Bool?
     public var id: String { folder }
+
+    public var isFavorite: Bool {
+        get { favorite == true }
+        set { favorite = newValue ? true : nil }
+    }
 
     public init(folder: String, name: String, laneCount: Int = 0, memberCount: Int = 0, hasBacklog: Bool = false) {
         self.folder = folder; self.name = name; self.laneCount = laneCount
