@@ -7,21 +7,31 @@ public enum BoardMarkdown {
     /// Split a document into its raw YAML frontmatter string and its body.
     /// Returns `nil` frontmatter when there is no leading `---` block.
     public static func splitFrontmatter(_ text: String) -> (frontmatter: String?, body: String) {
-        guard text.hasPrefix("---") else { return (nil, text) }
-        // Find the closing delimiter line.
-        let lines = text.components(separatedBy: "\n")
-        guard lines.first == "---" || lines.first?.trimmingCharacters(in: .whitespaces) == "---" else {
-            return (nil, text)
+        guard let bounds = frontmatterBounds(text) else { return (nil, text) }
+        let yaml = text[bounds.yaml].replacingOccurrences(of: "\r\n", with: "\n")
+        return (yaml, String(text[bounds.body...]))
+    }
+
+    /// Keep the original fences and line endings available to writers that splice the YAML.
+    static func frontmatterBounds(_ text: String) -> (yaml: Range<String.Index>, body: String.Index, newline: String)? {
+        guard text.hasPrefix("---") || text.hasPrefix("\u{FEFF}---"),
+              let firstBreak = text.firstIndex(where: \.isNewline) else { return nil }
+        let first = text.first == "\u{FEFF}" ? text.index(after: text.startIndex) : text.startIndex
+        guard text[first..<firstBreak].trimmingCharacters(in: .whitespaces) == "---" else { return nil }
+        let start = text.index(after: firstBreak)
+        var line = start
+        while line < text.endIndex {
+            let end = text[line...].firstIndex(where: \.isNewline) ?? text.endIndex
+            let candidate = text[line..<end]
+            // An indented rule can be part of a YAML literal block.
+            if candidate.hasPrefix("---"), candidate.trimmingCharacters(in: .whitespaces) == "---" {
+                let yamlEnd = line == start ? line : text.index(before: line)
+                return (start..<yamlEnd, end == text.endIndex ? end : text.index(after: end), String(text[firstBreak]))
+            }
+            guard end < text.endIndex else { break }
+            line = text.index(after: end)
         }
-        var closingIndex: Int?
-        for index in 1..<lines.count where lines[index].trimmingCharacters(in: .whitespaces) == "---" {
-            closingIndex = index
-            break
-        }
-        guard let close = closingIndex else { return (nil, text) }
-        let yaml = lines[1..<close].joined(separator: "\n")
-        let body = lines[(close + 1)...].joined(separator: "\n")
-        return (yaml, body)
+        return nil
     }
 
     /// The first `# H1` line, without the leading `# `.

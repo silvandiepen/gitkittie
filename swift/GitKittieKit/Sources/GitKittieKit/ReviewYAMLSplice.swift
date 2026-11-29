@@ -18,8 +18,7 @@ enum ReviewYAMLSplice {
     /// The frontmatter (without fences or a trailing newline) for `map`, reusing the lines of
     /// `text`, which holds `original`.
     static func render(_ map: Node.Mapping, original: Node.Mapping, text: String) throws -> String {
-        var lines = text.components(separatedBy: "\n")
-        while lines.last?.isEmpty == true { lines.removeLast() }
+        let lines = text.components(separatedBy: "\n")
         if let spliced = mapping(map, original: original, lines: lines[...], indent: 0) {
             let candidate = spliced.joined(separator: "\n")
             if let reread = try? Yams.compose(yaml: candidate), same(reread, .mapping(map)) { return candidate }

@@ -233,7 +233,7 @@ private struct ReviewRequestRow: View {
         let due = request.dueLabel()
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Text(request.title).font(.callout.weight(.medium)).lineLimit(2)
+                Text(MarkdownPage.inline(request.title)).font(.callout.weight(.medium)).lineLimit(2)
                 Spacer(minLength: 6)
                 if request.problem != nil {
                     Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
@@ -300,8 +300,9 @@ private struct ReviewDetailView: View {
     @State private var anchor: String?
     /// The message sheet for the selection: Changes (which needs a message) or a comment.
     @State private var selectionSheet: ReviewCommentRequest?
-    /// Groups whose answered files are folded away, so what waits is all that shows.
-    @State private var foldedGroups: Set<String> = []
+    /// Freeze which files were answered when a group was folded. A new answer stays at
+    /// the same grid position until the reviewer folds the group again.
+    @State private var foldedAnswers: [String: Set<String>] = [:]
     /// The entry last worked on or jumped to: "Next Waiting" goes on from there.
     @State private var current: String?
     @State private var notesExpanded = false
@@ -316,8 +317,9 @@ private struct ReviewDetailView: View {
             let questions = request.questions.filter { !hidden.questions.contains($0.id) }
             let checks = request.checks.filter { !hidden.checks.contains($0.id) }
             let readOnly = model.isReadOnly(request)
-            let shownIDs = readOnly ? [] : groups.flatMap { $0.items.map(\.id) }
-            let entries = questions.map(ReviewEntry.question) + checks.map(ReviewEntry.check) + groups.flatMap { $0.items.map(ReviewEntry.item) }
+            let visible = groups.flatMap(visibleItems)
+            let shownIDs = readOnly ? [] : visible.map(\.id)
+            let entries = questions.map(ReviewEntry.question) + checks.map(ReviewEntry.check) + visible.map(ReviewEntry.item)
             let notes = ReviewNotes.blocks(request)
             let preview = ReviewNotes.previewCount(notes)
             ScrollViewReader { proxy in
@@ -345,16 +347,15 @@ private struct ReviewDetailView: View {
                                 .id("check:\(check.id)")
                         }
                         ForEach(groups) { group in
-                            let folded = foldedGroups.contains(group.id)
+                            let folded = foldedAnswers[group.id]
                             let answeredHere = group.items.filter { $0.status != .pending }.count
                             VStack(alignment: .leading, spacing: 10) {
                                 if let name = group.name {
-                                    groupHeader(request, group: group, name: name, folded: folded, answeredHere: answeredHere)
+                                    groupHeader(request, group: group, name: name, folded: folded != nil, answeredHere: answeredHere)
                                 }
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320, maximum: 520), spacing: 18, alignment: .top)],
                                           alignment: .leading, spacing: 18) {
-                                    // Folded: only the files that still wait.
-                                    ForEach(folded ? group.items.filter { $0.status == .pending } : group.items) { item in
+                                    ForEach(visibleItems(group)) { item in
                                         ReviewItemView(request: request, item: item, group: group,
                                                        isSelected: selection.contains(item.id),
                                                        select: { mode in select(item.id, mode, shown: shownIDs) },
@@ -365,7 +366,7 @@ private struct ReviewDetailView: View {
                             }
                             .padding(.bottom, 26)
                         }
-                        if entries.isEmpty {
+                        if entries.isEmpty && groups.isEmpty {
                             emptyState(request).padding(.vertical, 30)
                         }
                         if request.summary.pending == 0, let next {
@@ -428,8 +429,16 @@ private struct ReviewDetailView: View {
                 notesExpanded = notes.count <= preview
                 hide(request)
             }
-            .onChange(of: filter) { _, _ in hide(request) }
+            .onChange(of: filter) { _, _ in
+                foldedAnswers.removeAll()
+                hide(request)
+            }
         }
+    }
+
+    private func visibleItems(_ group: ReviewGroup) -> [ReviewItem] {
+        guard let folded = foldedAnswers[group.id] else { return group.items }
+        return group.items.filter { $0.status == .pending || !folded.contains($0.id) }
     }
 
     /// A group's name, how many of its files wait (over the whole request, not only what is
@@ -450,10 +459,12 @@ private struct ReviewDetailView: View {
                     .font(.caption).foregroundStyle(.green)
             }
             Spacer()
-            if answeredHere > 0 {
-                Button(folded ? "Show \(answeredHere) Answered" : "Hide Answered") {
+            if folded || answeredHere > 0 {
+                Button(folded ? "Show Hidden Answers" : "Hide Answered") {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        if folded { foldedGroups.remove(group.id) } else { foldedGroups.insert(group.id) }
+                        let answers = group.items.filter { $0.status != .pending }.map(\.id)
+                        foldedAnswers[group.id] = folded ? nil : Set(answers)
+                        if !folded { selection.subtract(answers) }
                     }
                 }
                 .buttonStyle(.link).font(.caption)

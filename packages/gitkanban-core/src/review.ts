@@ -1,3 +1,4 @@
+import { spliceReviewEntry } from './review-splice.js'
 import { parseFrontmatter, serializeFrontmatter } from './frontmatter.js'
 import {
   actionRunRecord,
@@ -412,15 +413,14 @@ export class ReviewItemNotFoundError extends Error {
 
 type RawItem = Record<string, unknown>
 
-function withRawItem(text: string, itemId: string, mutate: (item: RawItem) => void): string {
-  const { data, body } = parseFrontmatter(text)
+function withRawItem(text: string, itemId: string, fields: (item: RawItem) => RawItem): string {
+  const { data } = parseFrontmatter(text)
   const items = Array.isArray(data.items) ? (data.items as unknown[]) : []
   const index = items.findIndex(
     (entry, i) => entry && typeof entry === 'object' && (str((entry as RawItem).id) ?? `item-${i + 1}`) === itemId,
   )
   if (index < 0) throw new ReviewItemNotFoundError(itemId)
-  mutate(items[index] as RawItem)
-  return serializeFrontmatter(data, body)
+  return spliceReviewEntry(text, 'items', index, fields(items[index] as RawItem))
 }
 
 export interface ReviewDecision {
@@ -436,16 +436,11 @@ export interface ReviewDecision {
  * `decided_at` change. Setting `pending` clears the decision.
  */
 export function applyReviewDecision(text: string, decision: ReviewDecision): string {
-  return withRawItem(text, decision.itemId, (item) => {
-    item.status = decision.status
-    if (decision.status === 'pending') {
-      item.decided_by = null
-      item.decided_at = null
-    } else {
-      item.decided_by = decision.by
-      item.decided_at = decision.at
-    }
-  })
+  return withRawItem(text, decision.itemId, () => ({
+    status: decision.status,
+    decided_by: decision.status === 'pending' ? null : decision.by,
+    decided_at: decision.status === 'pending' ? null : decision.at,
+  }))
 }
 
 export class ReviewQuestionNotFoundError extends Error {
@@ -475,7 +470,7 @@ export interface ReviewAnswer {
  * ids only, one choice in all for `select: one`, an own answer only where `other` allows.
  */
 export function applyReviewAnswer(text: string, answer: ReviewAnswer): string {
-  const { data, body } = parseFrontmatter(text)
+  const { data } = parseFrontmatter(text)
   const questions = Array.isArray(data.questions) ? (data.questions as unknown[]) : []
   const index = questions.findIndex(
     (entry, i) => entry && typeof entry === 'object' && (str((entry as RawItem).id) ?? `question-${i + 1}`) === answer.questionId,
@@ -494,16 +489,18 @@ export function applyReviewAnswer(text: string, answer: ReviewAnswer): string {
   if (question.select === 'one' && picked.length + (own === undefined ? 0 : 1) > 1) {
     throw new Error('This question takes one answer')
   }
-  raw.answer = picked
-  raw.answer_other = own ?? null
-  raw.answered_by = answer.by
-  raw.answered_at = answer.at
+  const fields: RawItem = {
+    answer: picked,
+    answer_other: own ?? null,
+    answered_by: answer.by,
+    answered_at: answer.at,
+  }
   const note = answer.comment?.trim()
   if (note) {
     const existing = Array.isArray(raw.comments) ? raw.comments : []
-    raw.comments = [...existing, { by: answer.by, at: answer.at, text: note }]
+    fields.comments = [...existing, { by: answer.by, at: answer.at, text: note }]
   }
-  return serializeFrontmatter(data, body)
+  return spliceReviewEntry(text, 'questions', index, fields)
 }
 
 /** Append a comment to one item. Existing comments are never rewritten. */
@@ -512,7 +509,7 @@ export function appendReviewComment(text: string, itemId: string, comment: Revie
   if (trimmed.length === 0) throw new Error('A review comment needs text')
   return withRawItem(text, itemId, (item) => {
     const existing = Array.isArray(item.comments) ? item.comments : []
-    item.comments = [...existing, { by: comment.by, at: comment.at, text: trimmed }]
+    return { comments: [...existing, { by: comment.by, at: comment.at, text: trimmed }] }
   })
 }
 

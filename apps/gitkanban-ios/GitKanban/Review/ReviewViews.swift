@@ -231,7 +231,7 @@ struct ReviewRequestRow: View {
         let due = request.dueLabel()
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text(request.title).font(.body.weight(.medium))
+                Text(MarkdownPage.inline(request.title)).font(.body.weight(.medium))
                 Spacer(minLength: 8)
                 if s.pending > 0 {
                     Text("\(s.pending)")
@@ -385,7 +385,7 @@ struct ReviewDetailView: View {
                         .tabViewStyle(.page(indexDisplayMode: .never))
                     }
                 }
-                .navigationTitle(request.title)
+                .navigationTitle(String(MarkdownPage.inline(request.title).characters))
                 .onAppear { if slideIDs.isEmpty { load(request) } }
                 .onChange(of: filter) { _, _ in load(request) }
                 .sheet(isPresented: $showsNotes) { ReviewNotesSheet(request: request).environment(model) }
@@ -581,9 +581,10 @@ struct ReviewDetailView: View {
         if let next = unanswered(request).first { withAnimation { selection = next.id } }
     }
 
-    /// After an answer: on to the next page that has none, when there is one.
+    /// Advance from the visible page only. An offscreen page can receive a decision
+    /// during a reload, or finish saving after the reviewer has swiped away.
     private func advance(after id: String) {
-        guard let request = model.reviewRequest(ref) else { return }
+        guard selection == id, let request = model.reviewRequest(ref) else { return }
         let pages = slides(request)
         guard pages.contains(where: { $0.id == id }), let later = ReviewEntry.nextWaiting(after: id, in: pages),
               later.id != id else { return }
