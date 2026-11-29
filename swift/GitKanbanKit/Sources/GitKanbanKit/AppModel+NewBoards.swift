@@ -35,22 +35,30 @@ extension AppModel {
 
     /// Look for new boards next to the ones in the sidebar, and say so once for each.
     public func refreshBoardSuggestions() async {
+        guard rateLimitResetAt.map({ $0 <= Date() }) ?? true else { return }
         var known = (defaults.dictionary(forKey: Self.knownFoldersKey) as? [String: [String]]) ?? [:]
         var announced = Set(defaults.stringArray(forKey: Self.announcedKey) ?? [])
         var found: [BoardSuggestion] = []
         for repo in addedRepos where !repo.boards.isEmpty {
+            if rateLimitResetAt.map({ $0 > Date() }) == true { return }
             guard let source = source(for: repo) else { continue }
             for parent in Self.boardParents(of: repo.boards) {
+                if rateLimitResetAt.map({ $0 > Date() }) == true { return }
                 let key = "\(repo.id)|\(parent)"
                 // A failed listing is not "no folders": leave what is known alone.
-                guard let entries = try? await source.list(parent) else { continue }
+                let entries: [BoardFileEntry]
+                do { entries = try await source.list(parent) }
+                catch { recordRateLimit(error); continue }
                 let folders = entries.filter { $0.kind == .directory && !$0.name.hasPrefix(".") }.map(\.path)
                 let fresh = Self.newFolders(now: folders, known: known[key], selected: repo.boards.map(\.folder))
                 if known[key] == nil { known[key] = folders; continue }
                 for folder in fresh {
                     // A board has lanes: at least one of its lane folders is there.
                     let (name, config) = await RemoteBoardStore.loadEffectiveConfig(source: source, folder: folder)
-                    let inside = Set(((try? await source.list(folder)) ?? []).filter { $0.kind == .directory }.map(\.name))
+                    let insideEntries: [BoardFileEntry]
+                    do { insideEntries = try await source.list(folder) }
+                    catch { recordRateLimit(error); continue }
+                    let inside = Set(insideEntries.filter { $0.kind == .directory }.map(\.name))
                     guard config.lanes.contains(where: { inside.contains($0.folder) }) else {
                         known[key, default: []].append(folder)   // not a board: never ask about it
                         continue

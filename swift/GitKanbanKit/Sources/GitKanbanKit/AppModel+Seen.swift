@@ -189,6 +189,7 @@ extension AppModel {
     /// Summarize a board from its listing. The first time a board is ever summarized its
     /// current state becomes the reference, so nothing shows as changed until it does.
     public func loadBoardSummary(_ repo: AddedRepo, _ folder: String, force: Bool) async {
+        guard rateLimitResetAt.map({ $0 <= Date() }) ?? true else { return }
         let key = "\(repo.id)|\(folder)"
         guard !boardSummaryRefreshes.contains(key) else { return }
         if !force, boardSummaries[key] != nil,
@@ -200,7 +201,9 @@ extension AppModel {
             boardSummaryRefreshes.remove(key)
             loadingBoardSummaries.remove(key)
         }
-        guard let listing = try? await RemoteBoardStore.listing(source: source, folder: folder) else { return }
+        let listing: BoardListing
+        do { listing = try await RemoteBoardStore.listing(source: source, folder: folder) }
+        catch { recordRateLimit(error); return }
         if boardSnapshots[key] == nil {
             boardSnapshots[key] = listing.locations
             persistSnapshots()
@@ -225,6 +228,7 @@ extension AppModel {
 
     /// Refresh every added board's summary (pull to refresh on the home screen).
     public func refreshBoardSummaries() async {
+        guard rateLimitResetAt.map({ $0 <= Date() }) ?? true else { return }
         for repo in addedRepos {
             for board in repo.boards { await loadBoardSummary(repo, board.folder, force: true) }
         }

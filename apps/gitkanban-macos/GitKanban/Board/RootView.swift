@@ -590,7 +590,18 @@ private struct WorkspaceSplit: View {
         } detail: {
             detail
                 // A change that could not be sent shows under every screen, with what can be done about it.
-                .safeAreaInset(edge: .bottom, spacing: 0) { SyncFailuresBanner() }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 0) {
+                        if let message = model.rateLimitBanner {
+                            Label(message, systemImage: "clock")
+                                .font(.callout).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                                .background(.regularMaterial)
+                        }
+                        SyncFailuresBanner()
+                    }
+                }
         }
         .navigationSplitViewStyle(.balanced)
         .toolbarBackground(Theme.window, for: .windowToolbar)

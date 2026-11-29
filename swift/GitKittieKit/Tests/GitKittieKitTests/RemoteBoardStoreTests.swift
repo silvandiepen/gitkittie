@@ -24,6 +24,34 @@ private struct DiskFileSource: BoardFileSource {
     }
 }
 
+private actor RequestCounter {
+    private(set) var listed: [String] = []
+    private(set) var treeRequests = 0
+    func didList(_ path: String) { listed.append(path) }
+    func didListTree() { treeRequests += 1 }
+}
+
+private struct TreeCountingFileSource: TreeListingSource {
+    let base: DiskFileSource
+    let counter: RequestCounter
+    func list(_ directory: String) async throws -> [BoardFileEntry] {
+        await counter.didList(directory)
+        return try await base.list(directory)
+    }
+    func readText(_ path: String) async throws -> String { try await base.readText(path) }
+    func listFiles(under directory: String) async -> [BoardFileEntry]? {
+        await counter.didListTree()
+        let baseURL = directory.isEmpty ? base.root : base.root.appendingPathComponent(directory)
+        guard let enumerator = FileManager.default.enumerator(at: baseURL, includingPropertiesForKeys: [.isDirectoryKey]) else { return nil }
+        return enumerator.compactMap { value in
+            guard let url = value as? URL,
+                  (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == false else { return nil }
+            let relative = String(url.path.dropFirst(base.root.path.count + 1))
+            return BoardFileEntry(name: url.lastPathComponent, path: relative, kind: .file)
+        }
+    }
+}
+
 final class RemoteBoardStoreTests: XCTestCase {
     private var root: URL!
 
@@ -124,6 +152,26 @@ final class RemoteBoardStoreTests: XCTestCase {
         // Backlog cards load into the backlog lane.
         let backlog = try XCTUnwrap(remote.columns.first { $0.lane.id == "backlog" })
         XCTAssertEqual(backlog.cards.map { $0.fields.id }, ["B-1"])
+    }
+
+    func testTreeLoadReplacesPerLaneDirectoryRequests() async throws {
+        try makeTree()
+        let workspace = try await RemoteBoardStore.loadWorkspace(source: DiskFileSource(root: root))
+        let project = try XCTUnwrap(workspace.projects.first)
+        let counter = RequestCounter()
+        let source = TreeCountingFileSource(base: DiskFileSource(root: root), counter: counter)
+
+        _ = try await RemoteBoardStore.loadProjectBoard(source: source, project: project, rootConfig: workspace.rootConfig)
+
+        let lists = await counter.listed
+        let treeRequests = await counter.treeRequests
+        XCTAssertEqual(treeRequests, 1)
+        XCTAssertEqual(lists.filter { $0 == "Alpha/0. Backlog" || $0 == "Alpha/1. To do" }.count, 0)
+        // The board has three lanes. Before the tree path, loading the board needed the
+        // project listing plus three lane listings (4). It now needs the project listing
+        // plus one recursive tree request (2).
+        XCTAssertEqual(lists.count + treeRequests, 2)
+        XCTAssertEqual(4 - (lists.count + treeRequests), 2, "two of four listing requests were eliminated")
     }
 
     /// A nested board (`Tasks/GitKit`) whose own README leaves `lanes: []` must inherit

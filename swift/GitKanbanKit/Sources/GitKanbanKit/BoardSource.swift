@@ -11,13 +11,6 @@ protocol BoardWritable: BoardFileSource {
     func readData(_ path: String) async throws -> Data
 }
 
-/// A source that can list everything under a folder, at any depth, in one go.
-protocol TreeListingSource: BoardFileSource {
-    /// Every file under `directory`, with source-relative paths; nil when this source
-    /// cannot do that here, or the answer was cut short. The caller then walks the folders.
-    func listFiles(under directory: String) async -> [BoardFileEntry]?
-}
-
 /// A source whose files have a page someone can open: in a host's web interface, or on disk.
 protocol WebLinkingSource: BoardFileSource {
     /// The link to `path` for a person, nil when there is none.

@@ -56,7 +56,19 @@ struct BoardScreen: View {
         .navigationTitle(model.selectedProject?.name ?? model.activeRepo?.name ?? "Board")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden()
-        .overlay(alignment: .top) { savingBanner }
+        .overlay(alignment: .top) {
+            VStack(spacing: 6) {
+                if let message = model.rateLimitBanner {
+                    Label(message, systemImage: "clock")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .frame(maxWidth: .infinity)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 12).padding(.top, 6)
+                }
+                savingBanner
+            }
+        }
         .toolbar { toolbarContent }
         .sheet(item: $model.selectedCard) { card in CardDetailSheet(card: card).environment(model) }
         .sheet(item: $model.newTaskLane) { lane in NewTaskSheet(lane: lane).environment(model) }
