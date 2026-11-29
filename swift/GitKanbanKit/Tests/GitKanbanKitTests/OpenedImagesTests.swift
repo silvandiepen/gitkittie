@@ -109,8 +109,8 @@ final class OpenedImagesTests: XCTestCase {
     // MARK: The board is open
 
     /// A screenshot dropped on the Dock icon while a board is open starts a new task in
-    /// its first open lane holding the image; a TIFF becomes a JPEG; anything that is not
-    /// an image is left out. Creating it writes the card and the attachments.
+    /// its first open lane holding the images; opaque PNG and TIFF become compressed JPEG;
+    /// anything that is not an image is left out. Creating writes the card and attachments.
     func testOpenedImagesStartANewTaskOnTheOpenBoardAndBecomeItsAttachments() async throws {
         await previousRunOpenedTheBoard()
         let app = await restored()
@@ -127,8 +127,8 @@ final class OpenedImagesTests: XCTestCase {
         XCTAssertEqual(app.newTaskLane?.id, "todo", "the first open lane, not the backlog")
         XCTAssertFalse(app.isChoosingBoardForNewTask, "a board is open: no need to ask")
         let images = app.takeNewTaskImages()
-        XCTAssertEqual(images.map(\.fileExtension), ["png", "jpg"])
-        XCTAssertEqual(images.first?.data, try Data(contentsOf: png), "a PNG is kept byte for byte")
+        XCTAssertEqual(images.map(\.fileExtension), ["jpg", "jpg"])
+        XCTAssertNotEqual(images.first?.data, try Data(contentsOf: png), "opaque PNGs are recompressed as JPEG")
 
         // What the new-task sheet does with them when Create is pressed.
         let lane = try XCTUnwrap(app.newTaskLane)
@@ -139,13 +139,13 @@ final class OpenedImagesTests: XCTestCase {
                                           at: formatter.date(from: "20261126-101500")!)
         let made = try XCTUnwrap(result)
         XCTAssertEqual(made.cardID, "MORROW-002")
-        XCTAssertEqual(made.attached, ["screenshot-20261126-101500-1.png", "screenshot-20261126-101500-2.jpg"])
+        XCTAssertEqual(made.attached, ["screenshot-20261126-101500-1.jpg", "screenshot-20261126-101500-2.jpg"])
         XCTAssertEqual(made.failed, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(
             "Tasks/Morrow/1. To do/MORROW-002-door-handle-is-loose.md").path))
         let attachments = root.appendingPathComponent("Tasks/Morrow/attachments/MORROW-002")
-        XCTAssertEqual(try Data(contentsOf: attachments.appendingPathComponent("screenshot-20261126-101500-1.png")),
-                       try Data(contentsOf: png))
+        let screenshot = try Data(contentsOf: attachments.appendingPathComponent("screenshot-20261126-101500-1.jpg"))
+        XCTAssertEqual(CGImageSourceGetType(try XCTUnwrap(CGImageSourceCreateWithData(screenshot as CFData, nil))) as String?, UTType.jpeg.identifier)
         let jpeg = try Data(contentsOf: attachments.appendingPathComponent("screenshot-20261126-101500-2.jpg"))
         let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg as CFData, nil))
         XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.jpeg.identifier)
@@ -181,7 +181,7 @@ final class OpenedImagesTests: XCTestCase {
         app.stopWatching()
         XCTAssertFalse(app.isChoosingBoardForNewTask)
         XCTAssertEqual(app.newTaskLane?.id, "todo")
-        XCTAssertEqual(app.takeNewTaskImages().map(\.fileExtension), ["png", "jpg"])
+        XCTAssertEqual(app.takeNewTaskImages().map(\.fileExtension), ["jpg", "jpg"])
     }
 
     /// The chooser was cancelled: ⌘N later starts a task without those images.
@@ -219,7 +219,7 @@ final class OpenedImagesTests: XCTestCase {
         XCTAssertFalse(app.isRestoring)
         XCTAssertNotNil(app.board)
         XCTAssertEqual(app.newTaskLane?.id, "todo")
-        XCTAssertEqual(app.takeNewTaskImages().map(\.fileExtension), ["png"])
+        XCTAssertEqual(app.takeNewTaskImages().map(\.fileExtension), ["jpg"])
     }
 
     /// Cold launch with no board open last: after restoring it asks which board.

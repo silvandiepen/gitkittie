@@ -12,8 +12,9 @@ extension AppModel {
     public func openFiles(_ urls: [URL]) async -> Int {
         // Read now: the sandbox lets the app read a file it was asked to open, and a large
         // HEIC is re-encoded, so it is read off the main thread.
+        let keepOriginals = keepsOriginalImages
         let images = await Task.detached(priority: .userInitiated) {
-            urls.compactMap { TaskImage.from(fileURL: $0) }
+            urls.compactMap { TaskImage.from(fileURL: $0, keepOriginals: keepOriginals) }
         }.value
         guard !images.isEmpty else {
             errorMessage = urls.count == 1
@@ -38,5 +39,16 @@ extension AppModel {
         requestAwaitingRestore = nil
         guard !images.isEmpty || request != nil else { return }
         requestNewTask(images: images, request: request)
+    }
+}
+
+extension AppModel {
+    static let keepOriginalImagesKey = "gitkanban.keepOriginalImages"
+
+    /// Attach images as they are instead of downsized and recompressed (TASKS-35). Kept in
+    /// the app group, so the share extension follows the same choice.
+    public var keepsOriginalImages: Bool {
+        get { defaults.bool(forKey: Self.keepOriginalImagesKey) }
+        set { defaults.set(newValue, forKey: Self.keepOriginalImagesKey) }
     }
 }

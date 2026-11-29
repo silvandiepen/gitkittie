@@ -141,11 +141,32 @@ struct BoardScreen: View {
                 .accessibilityLabel("Boards")
         }
         ToolbarItem(placement: .principal) {
-            HStack(spacing: 7) {
-                Image(systemName: "folder").foregroundStyle(.secondary)
-                Text(model.selectedProject?.name ?? model.activeRepo?.name ?? "Board").font(.headline).lineLimit(1)
+            Menu {
+                if projects.count > 1 {
+                    Picker("Project", selection: Binding(
+                        get: { model.selectedProject?.id ?? "" },
+                        set: { id in if let project = projects.first(where: { $0.id == id }) { Task { await model.selectProject(project) } } }
+                    )) {
+                        ForEach(projects) { project in
+                            HStack {
+                                Image(systemName: project.config.icon ?? "folder")
+                                    .foregroundStyle(Color(boardColor: project.config.color))
+                                Text(project.name)
+                            }.tag(project.id)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: model.selectedProject?.config.icon ?? "folder")
+                        .foregroundStyle(Color(boardColor: model.selectedProject?.config.color))
+                    Text(model.selectedProject?.name ?? model.activeRepo?.name ?? "Board")
+                        .font(.headline).lineLimit(1)
+                    if projects.count > 1 { Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary) }
+                }
+                .contentShape(Rectangle())
             }
-            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Project, \(model.selectedProject?.name ?? model.activeRepo?.name ?? "Board")")
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
             if !model.reviews.isEmpty {

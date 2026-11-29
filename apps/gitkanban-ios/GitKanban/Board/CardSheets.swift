@@ -104,7 +104,13 @@ struct CardDetailSheet: View {
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else { return }
         let name = url.lastPathComponent
-        Task { if await model.attachFile(to: card, data: data, filename: name) { await loadAttachments() } }
+        let prepared = TaskImage.from(data, keepOriginals: model.keepsOriginalImages)
+        let payload = prepared.map { ($0.data, "\(url.deletingPathExtension().lastPathComponent).\($0.fileExtension)") }
+        Task {
+            if let payload {
+                if await model.attachFile(to: card, data: payload.0, filename: payload.1) { await loadAttachments() }
+            } else if await model.attachFile(to: card, data: data, filename: name) { await loadAttachments() }
+        }
     }
 
     /// Attach images picked from Photos (screenshots, mostly), keeping their format.
@@ -115,9 +121,9 @@ struct CardDetailSheet: View {
             let stamp = Self.attachmentStamp.string(from: Date())
             for (index, item) in items.enumerated() {
                 guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "png"
+                guard let image = TaskImage.from(data, keepOriginals: model.keepsOriginalImages) else { continue }
                 let suffix = items.count > 1 ? "-\(index + 1)" : ""
-                await model.attachFile(to: card, data: data, filename: "photo-\(stamp)\(suffix).\(ext)")
+                await model.attachFile(to: card, data: image.data, filename: "photo-\(stamp)\(suffix).\(image.fileExtension)")
             }
             await loadAttachments()
         }
@@ -135,6 +141,10 @@ struct CardDetailSheet: View {
         Menu {
             Button { showPhotoPicker = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
             Button { showImporter = true } label: { Label("Files", systemImage: "folder") }
+            Toggle("Keep original image quality", isOn: Binding(
+                get: { model.keepsOriginalImages },
+                set: { model.keepsOriginalImages = $0 }
+            ))
         } label: { label() }
     }
 
@@ -628,6 +638,8 @@ struct NewTaskSheet: View {
     @State private var epic = ""
     @State private var body_ = ""
     @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var keepOriginals = false
+    @State private var cropImage: SharedImage?
     @State private var images: [SharedImage] = []
     /// The image open in the markup editor.
     @State private var annotating: SharedImage.ID?
@@ -733,17 +745,29 @@ struct NewTaskSheet: View {
                                                     .scaledToFit()
                                                     .frame(height: 120)
                                                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                                                    .overlay(alignment: .bottomLeading) {
+                                                        Text(image.sizeDescription).font(.caption2.weight(.medium))
+                                                            .padding(.horizontal, 6).padding(.vertical, 4)
+                                                            .themedBar(in: Capsule()).padding(4)
+                                                    }
                                                     .overlay(alignment: .bottomTrailing) {
-                                                        Label(image.annotations.isEmpty ? "Mark up" : "\(image.annotations.count)",
-                                                              systemImage: "pencil.tip.crop.circle")
-                                                            .font(.caption2.weight(.semibold))
-                                                            .padding(.horizontal, 6).padding(.vertical, 3)
-                                                            .themedBar(in: Capsule())
+                                                        ViewThatFits(in: .horizontal) {
+                                                            Label(image.annotations.isEmpty ? "Mark up" : "\(image.annotations.count) marks",
+                                                                  systemImage: "pencil.tip.crop.circle")
+                                                                .lineLimit(1).minimumScaleFactor(0.8)
+                                                            Image(systemName: "pencil.tip.crop.circle")
+                                                        }
+                                                        .font(.caption.weight(.semibold))
+                                                        .padding(.horizontal, 7).padding(.vertical, 4)
+                                                        .themedBar(in: Capsule())
                                                             .padding(4)
                                                     }
                                             }
                                             .buttonStyle(.plain)
                                             .accessibilityLabel("Mark up image")
+                                            .contextMenu {
+                                                Button("Crop Image…", systemImage: "crop") { cropImage = image }
+                                            }
                                             .overlay(alignment: .topTrailing) {
                                                 Button { images.removeAll { $0.id == image.id } } label: {
                                                     Image(systemName: "xmark.circle.fill")
@@ -764,6 +788,9 @@ struct NewTaskSheet: View {
                             Label(images.isEmpty ? "Add Images" : "Add More", systemImage: "photo.on.rectangle")
                         }
                         .accessibilityIdentifier("newTaskAddImages")
+                        Toggle("Keep original image quality", isOn: $keepOriginals)
+                            .onChange(of: keepOriginals) { _, value in model.keepsOriginalImages = value }
+                        if !keepOriginals { Text("Images are resized to 2048 px and compressed to reduce upload size.").font(.caption).foregroundStyle(.secondary) }
                         if isDrafting {
                             HStack(spacing: 10) { ProgressView(); Text("Thinking of suggestions").foregroundStyle(.secondary) }
                         }
@@ -783,6 +810,7 @@ struct NewTaskSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 if laneID.isEmpty { laneID = lane.id }
+                keepOriginals = model.keepsOriginalImages
                 fill(from: model.takeNewTaskRequest())
             }
             // Another app asked for a task while this sheet is up (Make Task in Mail, GKM-033).
@@ -796,17 +824,24 @@ struct NewTaskSheet: View {
                     for item in items {
                         guard let raw = try? await item.loadTransferable(type: Data.self) else { continue }
                         // PNG and JPEG are kept; anything else (HEIC) becomes JPEG so every client shows it.
-                        let isPNG = item.supportedContentTypes.contains(.png)
-                        let isJPEG = item.supportedContentTypes.contains(.jpeg)
-                        guard let data = isPNG || isJPEG ? raw : UIImage(data: raw)?.jpegData(compressionQuality: 0.85) else { continue }
-                        images.append(SharedImage(data: data, fileExtension: isPNG ? "png" : "jpg",
-                                                  thumbnail: SharedImage.downsampled(data, maxPixel: 480)))
+                        guard let image = TaskImage.from(raw, keepOriginals: keepOriginals) else { continue }
+                        images.append(SharedImage(image: image, thumbnail: SharedImage.downsampled(image.data, maxPixel: 480)))
                     }
                     await draftFromImages()
                 }
             }
             .sheet(item: annotatingBinding, onDismiss: { Task { await draftFromImages() } }) { $image in
                 AnnotationEditor(image: $image)
+            }
+            .sheet(item: $cropImage) { image in
+                if let thumbnail = image.thumbnail {
+                    ImageCropSheet(image: thumbnail) { rect in
+                        guard let cropped = image.image.cropped(to: rect),
+                              let index = images.firstIndex(where: { $0.id == image.id }) else { return }
+                        images[index].image = cropped
+                        images[index].thumbnail = SharedImage.downsampled(cropped.data, maxPixel: 480)
+                    }
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -936,6 +971,8 @@ struct QuickCreateSheet: View {
     @State private var showSettings = false
     @State private var selectedLaneID: String = ""
     @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var keepOriginals = false
+    @State private var cropImage: SharedImage?
     /// Images added for the model to look at (GITKITTIE-143); they are attached to the created tasks.
     @State private var images: [SharedImage] = []
     @State private var recognizedText: [SharedImage.ID: String] = [:]
@@ -1065,11 +1102,19 @@ struct QuickCreateSheet: View {
                     for item in items {
                         guard let raw = try? await item.loadTransferable(type: Data.self) else { continue }
                         // PNG and JPEG are kept; anything else (HEIC) becomes JPEG so every client shows it.
-                        let isPNG = item.supportedContentTypes.contains(.png)
-                        let isJPEG = item.supportedContentTypes.contains(.jpeg)
-                        guard let data = isPNG || isJPEG ? raw : UIImage(data: raw)?.jpegData(compressionQuality: 0.85) else { continue }
-                        images.append(SharedImage(data: data, fileExtension: isPNG ? "png" : "jpg",
-                                                  thumbnail: SharedImage.downsampled(data, maxPixel: 480)))
+                        guard let image = TaskImage.from(raw, keepOriginals: keepOriginals) else { continue }
+                        images.append(SharedImage(image: image, thumbnail: SharedImage.downsampled(image.data, maxPixel: 480)))
+                    }
+                }
+            }
+            .onAppear { keepOriginals = model.keepsOriginalImages }
+            .sheet(item: $cropImage) { image in
+                if let thumbnail = image.thumbnail {
+                    ImageCropSheet(image: thumbnail) { rect in
+                        guard let cropped = image.image.cropped(to: rect),
+                              let index = images.firstIndex(where: { $0.id == image.id }) else { return }
+                        images[index].image = cropped
+                        images[index].thumbnail = SharedImage.downsampled(cropped.data, maxPixel: 480)
                     }
                 }
             }
@@ -1136,6 +1181,11 @@ struct QuickCreateSheet: View {
                                     .resizable().scaledToFill()
                                     .frame(width: 72, height: 72)
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay(alignment: .bottomLeading) {
+                                        Text(image.sizeDescription).font(.caption2.weight(.medium))
+                                            .padding(.horizontal, 5).padding(.vertical, 3)
+                                            .themedBar(in: Capsule()).padding(3)
+                                    }
                                     .overlay(alignment: .topTrailing) {
                                         Button { images.removeAll { $0.id == image.id } } label: {
                                             Image(systemName: "xmark.circle.fill")
@@ -1147,6 +1197,7 @@ struct QuickCreateSheet: View {
                                         .padding(3)
                                         .accessibilityLabel("Remove image")
                                     }
+                                    .contextMenu { Button("Crop Image…", systemImage: "crop") { cropImage = image } }
                             }
                         }
                     }
@@ -1156,6 +1207,9 @@ struct QuickCreateSheet: View {
                 Label(images.isEmpty ? "Add Images" : "Add More", systemImage: "photo.on.rectangle")
             }
             .accessibilityIdentifier("quickCreateAddImages")
+            Toggle("Keep original image quality", isOn: $keepOriginals)
+                .onChange(of: keepOriginals) { _, value in model.keepsOriginalImages = value }
+            if !keepOriginals { Text("Images are resized to 2048 px and compressed to reduce upload size.").font(.caption).foregroundStyle(.secondary) }
         }
     }
 }

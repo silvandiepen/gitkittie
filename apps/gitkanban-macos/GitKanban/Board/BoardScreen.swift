@@ -162,9 +162,37 @@ struct BoardScreen: View {
     /// What is on screen, with a + for a new task and the board's own menu.
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "folder").font(.title3).foregroundStyle(.tint)
-            Text(model.filterProduct.flatMap { id in model.products.first { $0.id == id }?.name } ?? "Tasks")
-                .font(.title3.weight(.semibold))
+            if let project = model.selectedProject {
+                Menu {
+                    if projects.count > 1 {
+                        Picker("Project", selection: Binding(
+                            get: { model.selectedProject?.id ?? "" },
+                            set: { id in if let project = projects.first(where: { $0.id == id }) { Task { await model.selectProject(project) } } }
+                        )) {
+                            ForEach(projects) { project in
+                                HStack {
+                                    Image(systemName: project.config.icon ?? "folder")
+                                        .foregroundStyle(Color(boardColor: project.config.color))
+                                    Text(project.name)
+                                }.tag(project.id)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: project.config.icon ?? "folder")
+                            .foregroundStyle(Color(boardColor: project.config.color))
+                        Text(project.name).font(.title3.weight(.semibold)).lineLimit(1)
+                        if projects.count > 1 { Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .accessibilityLabel("Project, \(project.name)")
+            } else {
+                Image(systemName: "folder").font(.title3).foregroundStyle(.tint)
+                Text("Tasks").font(.title3.weight(.semibold))
+            }
             if let lane = firstLane {
                 Menu {
                     AddTaskMenuItems(lane: lane)
@@ -271,12 +299,6 @@ struct BoardScreen: View {
                 ForEach(model.cardSortOptions) { Text($0.title).tag($0) }
             }
             Divider()
-            if projects.count > 1 {
-                Picker("Project", selection: Binding(
-                    get: { model.selectedProject?.id ?? "" },
-                    set: { id in if let p = projects.first(where: { $0.id == id }) { Task { await model.selectProject(p) } } }
-                )) { ForEach(projects) { Text($0.name).tag($0.id) } }
-            }
             Menu("Assignee") {
                 Button("Anyone") { model.filterAssignee = nil }
                 ForEach(assignees, id: \.self) { a in

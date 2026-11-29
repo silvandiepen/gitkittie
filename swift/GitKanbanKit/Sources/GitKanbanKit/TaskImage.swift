@@ -38,7 +38,9 @@ public struct TaskImage: Identifiable, Sendable {
         self.annotations = annotations
     }
 
-    public var mimeType: String { fileExtension == "png" ? "image/png" : "image/jpeg" }
+    public var mimeType: String {
+        UTType(filenameExtension: fileExtension)?.preferredMIMEType ?? "application/octet-stream"
+    }
 
     /// The image's size in pixels, read from its header without decoding it.
     public var pixelSize: CGSize? {
@@ -51,26 +53,52 @@ public struct TaskImage: Identifiable, Sendable {
 
     // MARK: Reading images in
 
-    /// The image in `data` as an attachment: PNG and JPEG are kept as they are (the board
-    /// contract asks for those two); anything else, such as HEIC or TIFF, is re-encoded as
-    /// JPEG so every client can show it. `nil` when `data` is not an image.
-    public static func from(_ data: Data) -> TaskImage? {
+    /// Prepare an image for a task attachment. By default it is limited to 2048 pixels on
+    /// its longest edge and encoded as JPEG at 0.8 quality; images with transparency stay
+    /// PNG. `keepOriginals` skips resizing/recompression for PNG and JPEG inputs.
+    public static func from(_ data: Data, keepOriginals: Bool = false, maxPixel: Int = 2048, jpegQuality: Double = 0.8) -> TaskImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetCount(source) > 0,
               let typeID = CGImageSourceGetType(source) as String?,
-              let type = UTType(typeID) else { return nil }
-        if type.conforms(to: .png) { return TaskImage(data: data, fileExtension: "png") }
-        if type.conforms(to: .jpeg) { return TaskImage(data: data, fileExtension: "jpg") }
-        guard let image = oriented(source), let jpeg = encode(image, as: .jpeg, quality: 0.85) else { return nil }
+              let type = UTType(typeID), type.conforms(to: .image) else { return nil }
+        if keepOriginals, let original = originalFormat(data, type: type) { return original }
+        guard let prepared = downsampled(data, maxPixel: max(1, maxPixel)) else { return nil }
+        if hasTransparency(prepared), let png = encode(prepared, as: .png) {
+            return TaskImage(data: png, fileExtension: "png")
+        }
+        guard let jpeg = encode(prepared, as: .jpeg, quality: min(max(jpegQuality, 0), 1)) else { return nil }
         return TaskImage(data: jpeg, fileExtension: "jpg")
     }
 
+    private static func originalFormat(_ data: Data, type: UTType) -> TaskImage? {
+        let fileExtension = type.conforms(to: .jpeg) ? "jpg" : type.preferredFilenameExtension?.lowercased()
+        guard let fileExtension else { return nil }
+        return TaskImage(data: data, fileExtension: fileExtension)
+    }
+
+    private static func hasTransparency(_ image: CGImage) -> Bool {
+        let alphaInfo = image.alphaInfo
+        guard alphaInfo == .first || alphaInfo == .last || alphaInfo == .premultipliedFirst || alphaInfo == .premultipliedLast,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        let bytesPerRow = image.width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * image.height)
+        let didDraw = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: image.width, height: image.height,
+                                          bitsPerComponent: 8, bytesPerRow: bytesPerRow, space: colorSpace,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            return true
+        }
+        guard didDraw else { return false }
+        return stride(from: 3, to: pixels.count, by: 4).contains { pixels[$0] < 255 }
+    }
+
     /// The image file at `url`, or `nil` when it is not an image or cannot be read.
-    public static func from(fileURL url: URL) -> TaskImage? {
+    public static func from(fileURL url: URL, keepOriginals: Bool = false) -> TaskImage? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return from(data)
+        return from(data, keepOriginals: keepOriginals)
     }
 
     /// Whether a drag or share offers something `load(from:)` can read: image data, a
@@ -101,33 +129,33 @@ public struct TaskImage: Identifiable, Sendable {
     /// Every image from a share sheet's or a drop's item providers, in order. Providers
     /// that hold no image (a dragged PDF, a URL) are skipped.
     @MainActor
-    public static func load(from providers: [NSItemProvider]) async -> [TaskImage] {
+    public static func load(from providers: [NSItemProvider], keepOriginals: Bool = false) async -> [TaskImage] {
         var images: [TaskImage] = []
         for provider in providers where isCandidate(provider) {
-            if let image = await load(provider) { images.append(image) }
+            if let image = await load(provider, keepOriginals: keepOriginals) { images.append(image) }
         }
         return images
     }
 
     @MainActor
-    private static func load(_ provider: NSItemProvider) async -> TaskImage? {
+    private static func load(_ provider: NSItemProvider, keepOriginals: Bool) async -> TaskImage? {
         // The image as it is, when the provider offers PNG or JPEG bytes.
         for type in [UTType.png, .jpeg] where provider.hasItemConformingToTypeIdentifier(type.identifier) {
-            if let data = await data(from: provider, type: type), let image = from(data) { return image }
+            if let data = await data(from: provider, type: type), let image = from(data, keepOriginals: keepOriginals) { return image }
         }
         // A file: dragged from Finder, the desktop or the screenshot thumbnail.
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-           let url = await fileURL(from: provider), let image = from(fileURL: url) {
+           let url = await fileURL(from: provider), let image = from(fileURL: url, keepOriginals: keepOriginals) {
             return image
         }
         // Image data in another format (TIFF from another app, HEIC from Photos).
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
            let data = await data(from: provider, type: .image) {
-            return from(data)
+            return from(data, keepOriginals: keepOriginals)
         }
         // Bytes of no stated type: an image when Image I/O can read them as one.
         if let identifier = untypedIdentifier(of: provider), let data = await data(from: provider, typeIdentifier: identifier) {
-            return from(data)
+            return from(data, keepOriginals: keepOriginals)
         }
         return nil
     }
@@ -182,6 +210,34 @@ public struct TaskImage: Identifiable, Sendable {
         let image = annotations.isEmpty ? small : (Self.draw(annotations, on: small) ?? small)
         guard let jpeg = Self.encode(image, as: .jpeg, quality: 0.8) else { return nil }
         return AIImageAttachment(data: jpeg, mimeType: "image/jpeg")
+    }
+
+    /// Crop using a normalized rectangle with a top-left origin, then prepare the result
+    /// using the same size and format policy as a newly selected image.
+    public func cropped(to normalizedRect: CGRect) -> TaskImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = Self.oriented(source) else { return nil }
+        let rect = normalizedRect.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let pixelRect = CGRect(x: rect.minX * CGFloat(image.width),
+                               y: (1 - rect.maxY) * CGFloat(image.height),
+                               width: rect.width * CGFloat(image.width),
+                               height: rect.height * CGFloat(image.height)).integral
+        guard let cropped = image.cropping(to: pixelRect) else { return nil }
+        let hasAlpha = Self.hasTransparency(cropped)
+        guard let encoded = Self.encode(cropped, as: hasAlpha ? .png : .jpeg,
+                                        quality: hasAlpha ? nil : 0.8) else { return nil }
+        let croppedAnnotations = annotations.compactMap { annotation -> ImageAnnotation? in
+            let visible = annotation.rect.standardized.intersection(rect)
+            guard !visible.isNull, visible.width > 0, visible.height > 0 else { return nil }
+            return ImageAnnotation(id: annotation.id,
+                                   rect: CGRect(x: (visible.minX - rect.minX) / rect.width,
+                                                y: (visible.minY - rect.minY) / rect.height,
+                                                width: visible.width / rect.width,
+                                                height: visible.height / rect.height),
+                                   comment: annotation.comment)
+        }
+        return TaskImage(data: encoded, fileExtension: hasAlpha ? "png" : "jpg", annotations: croppedAnnotations)
     }
 
     /// The file name an image gets on a card: `screenshot-<stamp>.png`, numbered when a
