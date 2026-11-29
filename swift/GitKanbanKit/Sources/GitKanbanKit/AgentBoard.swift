@@ -272,28 +272,30 @@ public struct AgentBoard {
     /// Cards with their main fields. `lane` is a lane id, name or status; `query` matches
     /// id and title; `assignee` matches the assignee or the claimant.
     public func listCards(lane: String? = nil, query: String? = nil, assignee: String? = nil, limit: Int = 200) async throws -> [[String: Any]] {
-        let shell = try await shell()
-        var lanes = shell.config.lanes.filter { !$0.folder.isEmpty }
-        if let lane, !lane.isEmpty { lanes = [try Self.lane(lane, in: shell.config)] }
-        var cards: [[String: Any]] = []
-        for lane in lanes {
-            let names = (shell.listing.files[lane.id] ?? []).sorted()
-            guard !names.isEmpty else { continue }
-            let texts = try await texts(in: join(folder, lane.folder), names: names)
-            for name in names {
-                guard let text = texts[name] else { continue }
-                cards.append(summary(text, fileName: name, lane: lane))
+        try await BoardReadPass.$startedAt.withValue(ProcessInfo.processInfo.systemUptime) {
+            let shell = try await shell()
+            var lanes = shell.config.lanes.filter { !$0.folder.isEmpty }
+            if let lane, !lane.isEmpty { lanes = [try Self.lane(lane, in: shell.config)] }
+            var cards: [[String: Any]] = []
+            for lane in lanes {
+                let names = (shell.listing.files[lane.id] ?? []).sorted()
+                guard !names.isEmpty else { continue }
+                let texts = try await texts(in: join(folder, lane.folder), names: names)
+                for name in names {
+                    guard let text = texts[name] else { continue }
+                    cards.append(summary(text, fileName: name, lane: lane))
+                }
             }
-        }
-        if let query = query?.lowercased(), !query.isEmpty {
-            cards = cards.filter { card in
-                [card["id"], card["title"], card["file"]].contains { ($0 as? String)?.lowercased().contains(query) == true }
+            if let query = query?.lowercased(), !query.isEmpty {
+                cards = cards.filter { card in
+                    [card["id"], card["title"], card["file"]].contains { ($0 as? String)?.lowercased().contains(query) == true }
+                }
             }
+            if let assignee = assignee?.lowercased(), !assignee.isEmpty {
+                cards = cards.filter { ($0["assignee"] as? String)?.lowercased() == assignee || ($0["picked_up_by"] as? String)?.lowercased() == assignee }
+            }
+            return Array(cards.prefix(max(1, limit)))
         }
-        if let assignee = assignee?.lowercased(), !assignee.isEmpty {
-            cards = cards.filter { ($0["assignee"] as? String)?.lowercased() == assignee || ($0["picked_up_by"] as? String)?.lowercased() == assignee }
-        }
-        return Array(cards.prefix(max(1, limit)))
     }
 
     struct Found {
@@ -327,12 +329,14 @@ public struct AgentBoard {
 
     /// A card's whole text, where it is, and what is attached to it.
     public func getCard(_ card: String) async throws -> [String: Any] {
-        let shell = try await shell()
-        let found = try await find(card, in: shell)
-        let attachments = ((try? await source.list(join(folder, "attachments", found.id))) ?? [])
-            .filter { $0.kind == .file }.map(\.name).sorted()
-        return ["id": found.id, "file": found.fileName, "path": found.path, "lane": found.lane.name,
-                "lane_id": found.lane.id, "text": found.text, "attachments": attachments]
+        try await BoardReadPass.$startedAt.withValue(ProcessInfo.processInfo.systemUptime) {
+            let shell = try await shell()
+            let found = try await find(card, in: shell)
+            let attachments = ((try? await source.list(join(folder, "attachments", found.id))) ?? [])
+                .filter { $0.kind == .file }.map(\.name).sorted()
+            return ["id": found.id, "file": found.fileName, "path": found.path, "lane": found.lane.name,
+                    "lane_id": found.lane.id, "text": found.text, "attachments": attachments]
+        }
     }
 
     /// Read updates from this board. Each entry is a distinct file so appends never conflict.

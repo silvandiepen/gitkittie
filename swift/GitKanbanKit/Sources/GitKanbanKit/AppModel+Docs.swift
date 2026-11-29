@@ -37,7 +37,7 @@ extension AppModel {
             docBranches[linked.repo] = branch
         }
         return GitPontFileSource(provider: connection.provider, instance: connection.instance,
-                                 owner: linked.owner, repo: linked.name, branch: branch, token: connection.token)
+                                 owner: linked.owner, repo: linked.name, branch: branch, token: connection.token, httpClient: connection.httpClient)
     }
 
     /// Read the open board's pages. Linked folders are listed; their pages are read when opened.

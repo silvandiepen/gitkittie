@@ -11,6 +11,12 @@ public protocol BoardLoadHaltingError: Error {
 /// means the source cannot do that here or the provider truncated the result.
 public protocol TreeListingSource: BoardFileSource {
     func listFiles(under directory: String) async -> [BoardFileEntry]?
+    /// Directory validators may be finer-grained than a single recursive tree validator.
+    var prefersTreeForBoard: Bool { get }
+}
+
+public extension TreeListingSource {
+    var prefersTreeForBoard: Bool { true }
 }
 
 /// An async, transport-agnostic source of repository files. It lets board loading
@@ -45,6 +51,12 @@ public struct BoardFileEntry: Sendable, Equatable {
         self.path = path
         self.kind = kind
     }
+}
+
+/// Identifies the listings obtained for one load, so a remote source can reuse text
+/// covered by a freshly validated listing. Other sources can ignore it.
+public enum BoardReadPass {
+    @TaskLocal public static var startedAt: TimeInterval?
 }
 
 /// Loads a workspace and project boards through a `BoardFileSource`, mirroring
@@ -120,43 +132,50 @@ public enum RemoteBoardStore {
         rootConfig: BoardConfig,
         loadBacklog: Bool = true
     ) async throws -> LoadedBoard {
-        let effective = resolveEffectiveConfig(rootConfig, project.config)
-        let laneFolders = Set(effective.lanes.map(\.folder))
-        let treeEntries = await (source as? any TreeListingSource)?.listFiles(under: project.folder)
-
-        // Load all lanes concurrently (each lane's cards also load concurrently), so a
-        // board over the API isn't gated on sequential per-file round-trips. Backlog
-        // lanes are skipped unless requested — they can be large and load on demand.
-        let columns = try await withThrowingTaskGroup(of: (Int, Column).self) { group -> [Column] in
-            for (index, lane) in effective.lanes.enumerated() {
-                group.addTask {
-                    guard loadBacklog || !lane.isBacklog else {
-                        return (index, Column(lane: lane, cards: []))
-                    }
-                    let directory = join(project.folder, lane.folder)
-                    let knownEntries = treeEntries.map { all in all.filter { parentPath($0.path) == directory } }
-                    let cards = try await loadCards(
-                        source: source,
-                        dir: directory,
-                        fieldSource: effective.fieldSource,
-                        knownEntries: knownEntries
-                    )
-                    return (index, Column(lane: lane, cards: BoardStore.sortedCards(cards, config: effective)))
-                }
+        try await BoardReadPass.$startedAt.withValue(ProcessInfo.processInfo.systemUptime) {
+            let effective = resolveEffectiveConfig(rootConfig, project.config)
+            let laneFolders = Set(effective.lanes.map(\.folder))
+            let treeEntries: [BoardFileEntry]?
+            if let tree = source as? any TreeListingSource, tree.prefersTreeForBoard {
+                treeEntries = await tree.listFiles(under: project.folder)
+            } else {
+                treeEntries = nil
             }
-            var results: [(Int, Column)] = []
-            for try await pair in group { results.append(pair) }
-            return results.sorted { $0.0 < $1.0 }.map(\.1)
-        }
 
-        var uncategorised: [Card] = []
-        let subEntries = try await listIfPresent(source, project.folder)
-        for entry in subEntries where entry.kind == .directory {
-            guard !entry.name.hasPrefix("."), !laneFolders.contains(entry.name), entry.name != "attachments", entry.name != "docs", entry.name != Review.defaultReviewPath else { continue }
-            uncategorised += try await loadCards(source: source, dir: entry.path, fieldSource: effective.fieldSource)
-        }
+            // Load all lanes concurrently (each lane's cards also load concurrently), so a
+            // board over the API isn't gated on sequential per-file round-trips. Backlog
+            // lanes are skipped unless requested — they can be large and load on demand.
+            let columns = try await withThrowingTaskGroup(of: (Int, Column).self) { group -> [Column] in
+                for (index, lane) in effective.lanes.enumerated() {
+                    group.addTask {
+                        guard loadBacklog || !lane.isBacklog else {
+                            return (index, Column(lane: lane, cards: []))
+                        }
+                        let directory = join(project.folder, lane.folder)
+                        let knownEntries = treeEntries.map { all in all.filter { parentPath($0.path) == directory } }
+                        let cards = try await loadCards(
+                            source: source,
+                            dir: directory,
+                            fieldSource: effective.fieldSource,
+                            knownEntries: knownEntries
+                        )
+                        return (index, Column(lane: lane, cards: BoardStore.sortedCards(cards, config: effective)))
+                    }
+                }
+                var results: [(Int, Column)] = []
+                for try await pair in group { results.append(pair) }
+                return results.sorted { $0.0 < $1.0 }.map(\.1)
+            }
 
-        return LoadedBoard(config: effective, columns: columns, uncategorised: uncategorised)
+            var uncategorised: [Card] = []
+            let subEntries = try await listIfPresent(source, project.folder)
+            for entry in subEntries where entry.kind == .directory {
+                guard !entry.name.hasPrefix("."), !laneFolders.contains(entry.name), entry.name != "attachments", entry.name != "docs", entry.name != Review.defaultReviewPath else { continue }
+                uncategorised += try await loadCards(source: source, dir: entry.path, fieldSource: effective.fieldSource)
+            }
+
+            return LoadedBoard(config: effective, columns: columns, uncategorised: uncategorised)
+        }
     }
 
     /// Open a specific board by its project folder (`""` = the repo root board), without
@@ -260,10 +279,12 @@ public enum RemoteBoardStore {
     public static func loadLaneCards(
         source: BoardFileSource, project: BoardProject, lane: Lane, rootConfig: BoardConfig
     ) async throws -> [Card] {
-        let effective = resolveEffectiveConfig(rootConfig, project.config)
-        let cards = try await loadCards(
-            source: source, dir: join(project.folder, lane.folder), fieldSource: effective.fieldSource)
-        return BoardStore.sortedCards(cards, config: effective)
+        try await BoardReadPass.$startedAt.withValue(ProcessInfo.processInfo.systemUptime) {
+            let effective = resolveEffectiveConfig(rootConfig, project.config)
+            let cards = try await loadCards(
+                source: source, dir: join(project.folder, lane.folder), fieldSource: effective.fieldSource)
+            return BoardStore.sortedCards(cards, config: effective)
+        }
     }
 
     // MARK: - Helpers

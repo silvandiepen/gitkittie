@@ -113,13 +113,7 @@ extension AppModel {
 
     func startAgentServer() async {
         await stopAgentServer()
-        let dispatcher = MCPDispatcher(
-            serverName: "tasks", serverVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1",
-            instructions: AgentTools.instructions, tools: AgentTools.all
-        ) { [weak self] name, arguments in
-            guard let self else { throw AgentBoardError("The Tasks app is shutting down.") }
-            return try await self.runAgentTool(name, arguments: arguments)
-        }
+        let dispatcher = makeAgentDispatcher()
         let server = MCPHTTPServer(token: agentToken(), dispatcher: dispatcher)
         do {
             agentServerPort = Int(try await server.start(port: UInt16(agentPort)))
@@ -130,6 +124,16 @@ extension AppModel {
             agentServerError = owner.map {
                 "Another process (\($0)) is already using Agent Access port \(agentPort). Quit that Tasks copy, then turn Agent Access off and on again."
             } ?? "Could not listen on port \(agentPort): \(error.localizedDescription)"
+        }
+    }
+
+    func makeAgentDispatcher() -> MCPDispatcher {
+        MCPDispatcher(
+            serverName: "tasks", serverVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1",
+            instructions: AgentTools.instructions, tools: AgentTools.all
+        ) { [weak self] name, arguments, client in
+            guard let self else { throw AgentBoardError("The Tasks app is shutting down.") }
+            return try await self.runAgentTool(name, arguments: arguments, client: client)
         }
     }
 
@@ -232,31 +236,49 @@ extension AppModel {
 
     /// After an agent changed a board: show it, if that board is on screen, and recount it.
     private func agentDidChange(_ repo: AddedRepo, _ folder: String) async {
-        if activeRepo?.id == repo.id, activeBoardFolder == folder, let project = selectedProject {
-            await selectProject(project)
+        await ProviderAccess.$fresh.withValue(false) {
+            await ProviderAccess.$feature.withValue(.appRefresh) {
+                if activeRepo?.id == repo.id, activeBoardFolder == folder, let project = selectedProject {
+                    await selectProject(project)
+                }
+                await loadBoardSummary(repo, folder, force: true)
+            }
         }
-        await loadBoardSummary(repo, folder, force: true)
     }
 
     /// An agent changed a board's review requests: show it where reviews are on screen.
     private func agentReviewsDidChange(_ repo: AddedRepo, _ folder: String) async {
-        if activeRepo?.id == repo.id, activeBoardFolder == folder { await loadReviews() }
-        await loadReviewInbox()
+        await ProviderAccess.$fresh.withValue(false) {
+            if activeRepo?.id == repo.id, activeBoardFolder == folder { await loadReviews() }
+            await loadReviewInbox()
+        }
     }
 
     // MARK: Tools
 
-    func runAgentTool(_ name: String, arguments: Data) async throws -> String {
+    func runAgentTool(_ name: String, arguments: Data, client: String = "legacy") async throws -> String {
         let writes: Set<String> = ["create_board", "create_card", "update_card", "claim_card", "attach_file", "create_review",
-                                   "handle_review_item", "close_review", "write_doc", "delete_doc"]
-        guard writes.contains(name) else { return try await runAgentToolUnlocked(name, arguments: arguments) }
-        await agentWriteGate.acquire()
+                                   "handle_review_item", "handle_review_items", "close_review", "write_doc", "delete_doc", "post_update"]
+        let writesImmediately = writes.contains(name)
+        let call = AgentProviderCall(client: client, budget: agentProviderBudget)
+        if writesImmediately { await agentWriteGate.acquire() }
         do {
-            let result = try await runAgentToolUnlocked(name, arguments: arguments)
-            await agentWriteGate.release()
+            let result = try await ProviderAccess.$agent.withValue(call) {
+                try await ProviderAccess.$feature.withValue(.agentAccess) {
+                    try await ProviderAccess.$fresh.withValue(writesImmediately) {
+                        try await runAgentToolUnlocked(name, arguments: arguments)
+                    }
+                }
+            }
+            // Some readers intentionally treat a missing directory or README as optional.
+            // A budget refusal must still reach the client, even on those paths.
+            try await call.check()
+            if writesImmediately { await agentWriteGate.release() }
             return result
         } catch {
-            await agentWriteGate.release()
+            if writesImmediately { await agentWriteGate.release() }
+            try await call.check()
+            recordRateLimit(error)
             throw error
         }
     }
@@ -291,7 +313,10 @@ extension AppModel {
             for repo in addedRepos {
                 let source = repo.kind.isFolder ? "folder" : repo.fullName
                 for board in repo.boards {
-                    boards.append(["board": Self.agentReference(repo, board), "name": board.name, "source": source, "in_app_sidebar": true])
+                    var entry: [String: Any] = ["board": Self.agentReference(repo, board), "name": board.name,
+                                                "source": source, "in_app_sidebar": true]
+                    entry["cards"] = boardCount(repo, board.folder)
+                    boards.append(entry)
                 }
                 // Every other board of the repository is usable too; it joins the sidebar on first use.
                 for folder in await otherBoardFolders(in: repo) {
@@ -314,7 +339,7 @@ extension AppModel {
                 source: try agentSource(for: repo), parent: Self.boardParent(of: repo), name: try required("name"),
                 description: string("description"), agent: try required("agent"), lanePlaceholders: !repo.kind.isFolder)
             let adopted = adoptBoard(folder: made.folder, in: repo)
-            await loadBoardSummary(adopted.repo, made.folder, force: true)
+            await agentDidChange(adopted.repo, made.folder)
             return json(["board": Self.agentReference(adopted.repo, adopted.board), "folder": made.folder, "lanes": made.lanes])
         }
 
@@ -570,6 +595,7 @@ enum AgentBridge {
         DIR="$(cd "$(dirname "$0")" && pwd)"
         CONNECTION="$DIR/connection.json"
         BUNDLE="\#(bundleID)"
+        CLIENT_ID="$(/usr/bin/uuidgen)"
 
         load() {
           PORT="$(/usr/bin/plutil -extract port raw -o - "$CONNECTION" 2>/dev/null)"
@@ -578,7 +604,7 @@ enum AgentBridge {
         }
 
         post() {
-          printf '%s' "$1" | /usr/bin/curl -sS --max-time 300 -X POST "http://127.0.0.1:${PORT}/mcp"             -H "Authorization: Bearer ${TOKEN}" -H "Content-Type: application/json"             -H "Accept: application/json, text/event-stream" --data-binary @- 2>/dev/null
+          printf '%s' "$1" | /usr/bin/curl -sS --max-time 300 -X POST "http://127.0.0.1:${PORT}/mcp"             -H "Authorization: Bearer ${TOKEN}" -H "X-Tasks-Client: ${CLIENT_ID}" -H "Content-Type: application/json"             -H "Accept: application/json, text/event-stream" --data-binary @- 2>/dev/null
         }
 
         # Open Tasks in the background and wait until it listens.

@@ -42,6 +42,7 @@ public struct ProviderConnection {
     public let provider: any GitProvider
     public let token: String
     public let login: String
+    var httpClient: ProviderHTTPClient? = nil
 
     public var requestContext: GitProviderRequestContext {
         let now = Date()
@@ -411,6 +412,8 @@ public final class AppModel {
     // MARK: Outbox (see AppModel+Sync.swift and Outbox.swift)
 
     @ObservationIgnored let outbox: Outbox
+    @ObservationIgnored let providerCalls = ProviderCallCounter()
+    @ObservationIgnored var agentProviderBudget = AgentProviderBudget()
     @ObservationIgnored let readCache: ReadCache
     /// Writes that are waiting to be sent, being sent, or were refused. Oldest first.
     public internal(set) var syncItems: [OutboxOperation] = []
@@ -493,8 +496,9 @@ public final class AppModel {
         let token = credential.accessToken
         // A connection restored before: trust what was stored and start working right
         // away, online or not. A token that stopped being valid shows up on first use.
-        if let login = stored.login, let (instance, provider) = Self.provider(for: stored.choice, serverURL: stored.serverURL) {
-            connection = ProviderConnection(choice: stored.choice, instance: instance, provider: provider, token: token, login: login)
+        let http = ProviderHTTPClient(counter: providerCalls)
+        if let login = stored.login, let (instance, provider) = Self.provider(for: stored.choice, serverURL: stored.serverURL, http: http) {
+            connection = ProviderConnection(choice: stored.choice, instance: instance, provider: provider, token: token, login: login, httpClient: http)
             if loadRepositories { Task { await loadRepos() } }
             return
         }
@@ -653,7 +657,7 @@ public final class AppModel {
         guard !repo.kind.isFolder, let connection else { return nil }
         let provider = GitPontFileSource(
             provider: connection.provider, instance: connection.instance,
-            owner: repo.namespace, repo: repo.name, branch: repo.branch, token: connection.token)
+            owner: repo.namespace, repo: repo.name, branch: repo.branch, token: connection.token, httpClient: connection.httpClient)
         // Images and other big files go to the repository's bucket, when it has one.
         return BucketSource(base: provider, repoKey: repo.id, keys: { [bucketCredentials] in bucketCredentials.load(for: $0) })
     }
@@ -772,26 +776,27 @@ public final class AppModel {
         errorMessage = nil
         defer { isConnecting = false }
 
-        guard let (instance, provider) = Self.provider(for: choice, serverURL: rawServerURL) else {
+        let http = ProviderHTTPClient(counter: providerCalls)
+        guard let (instance, provider) = Self.provider(for: choice, serverURL: rawServerURL, http: http) else {
             errorMessage = "Enter a valid GitLab server URL."
             return
         }
 
         await establish(choice: choice, instance: instance, provider: provider, token: token,
-                        serverURL: rawServerURL, persist: persist, loadRepositories: loadRepositories)
+                        serverURL: rawServerURL, persist: persist, http: http, loadRepositories: loadRepositories)
     }
 
-    static func provider(for choice: ProviderChoice, serverURL rawServerURL: String?) -> (GitProviderInstance, any GitProvider)? {
+    private static func provider(for choice: ProviderChoice, serverURL rawServerURL: String?, http: ProviderHTTPClient) -> (GitProviderInstance, any GitProvider)? {
         switch choice {
         case .github:
-            return (.github, GitHubProvider(httpClient: UncachedHTTPClient()))
+            return (.github, GitHubProvider(httpClient: http))
         case .gitlabCloud:
-            return (.gitLabCloud, GitLabProvider(httpClient: UncachedHTTPClient(), instances: [.gitLabCloud]))
+            return (.gitLabCloud, GitLabProvider(httpClient: http, instances: [.gitLabCloud]))
         case .gitlabSelfHosted:
             guard let raw = rawServerURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
                   let url = URL(string: raw.hasPrefix("http") ? raw : "https://\(raw)") else { return nil }
             let instance = GitProviderInstance.gitLabSelfHosted(baseURL: url)
-            return (instance, GitLabProvider(httpClient: UncachedHTTPClient(), instances: [instance]))
+            return (instance, GitLabProvider(httpClient: http, instances: [instance]))
         }
     }
 
@@ -799,7 +804,7 @@ public final class AppModel {
     /// persist it, and load repositories. Shared by the token and OAuth connect paths.
     private func establish(
         choice: ProviderChoice, instance: GitProviderInstance, provider: any GitProvider,
-        token: String, serverURL: String?, persist: Bool, loadRepositories: Bool = true
+        token: String, serverURL: String?, persist: Bool, http: ProviderHTTPClient, loadRepositories: Bool = true
     ) async {
         do {
             let account = try await provider.account(instance: instance, credential: GitCredential(accessToken: token))
@@ -809,7 +814,7 @@ public final class AppModel {
                 try legacyKeychain?.delete()
             }
             connection = ProviderConnection(
-                choice: choice, instance: instance, provider: provider, token: token, login: account.login
+                choice: choice, instance: instance, provider: provider, token: token, login: account.login, httpClient: http
             )
             // The login is kept so the next launch can restore the connection without a
             // round-trip (and so with no connection at all).
@@ -838,7 +843,8 @@ public final class AppModel {
         deviceFlowState.apply(.begin)
         errorMessage = nil
         isConnecting = true
-        let provider = GitHubProvider(httpClient: UncachedHTTPClient(), oauth: gitHubOAuthConfig)
+        let http = ProviderHTTPClient(counter: providerCalls)
+        let provider = GitHubProvider(httpClient: http, oauth: gitHubOAuthConfig)
         do {
             let result = try await provider.startOAuth(GitOAuthStartRequest(
                 instance: .github, method: .oauthDevice, appConfig: gitHubOAuthConfig))
@@ -849,7 +855,7 @@ public final class AppModel {
             }
             deviceAuth = session
             deviceFlowState.apply(.challengeReceived)
-            await pollGitHubOAuth(provider: provider, session: session)
+            await pollGitHubOAuth(provider: provider, session: session, http: http)
         } catch {
             deviceFlowState.apply(.fail)
             errorMessage = "Could not start sign-in: \(error.localizedDescription)"
@@ -863,7 +869,7 @@ public final class AppModel {
         isConnecting = false
     }
 
-    private func pollGitHubOAuth(provider: GitHubProvider, session: GitOAuthDeviceSession) async {
+    private func pollGitHubOAuth(provider: GitHubProvider, session: GitOAuthDeviceSession, http: ProviderHTTPClient) async {
         var interval = max(session.interval, 5)
         while Date() < session.expiresAt {
             try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
@@ -875,7 +881,7 @@ public final class AppModel {
                 deviceFlowState.apply(.authorized)
                 deviceAuth = nil
                 await establish(choice: .github, instance: .github, provider: provider,
-                                token: credential.accessToken, serverURL: nil, persist: true)
+                                token: credential.accessToken, serverURL: nil, persist: true, http: http)
                 isConnecting = false
                 return
             } catch GitPontError.authenticationFailed(let message) {
