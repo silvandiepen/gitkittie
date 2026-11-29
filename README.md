@@ -91,6 +91,12 @@ Docs: [macOS features](apps/gitbud-macos/docs/Features.md) ·
 [iOS/iPadOS architecture](apps/gitbud-ios/docs/Architecture.md) ·
 [iOS/iPadOS decisions](apps/gitbud-ios/docs/Decisions.md)
 
+## GitKittie Terminal (proposal)
+
+A macOS session browser for terminals on your Macs and Linux hosts. Pick up an existing session or delegate a project job to another device.
+
+[Product and acceptance criteria](apps/gitkittie-terminal-macos/docs/Features.md) · [Architecture](apps/gitkittie-terminal-macos/docs/Architecture.md) · [Design decisions](apps/gitkittie-terminal-macos/docs/Decisions.md)
+
 ## Development
 
 ```bash
