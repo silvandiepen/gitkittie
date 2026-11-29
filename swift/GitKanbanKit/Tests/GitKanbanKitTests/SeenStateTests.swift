@@ -142,6 +142,28 @@ final class SeenStateTests: XCTestCase {
         XCTAssertEqual(model.sorted(dated).map(\.fields.id), ["PETS-2", "PETS-1", "PETS-3"], "soonest due first, no due date last")
     }
 
+    func testSortingByCustomMetadataAndStableMissingValues() async throws {
+        let model = await opened()
+        let cards = [10.0, 2.0, nil, 2.0].enumerated().map { index, value in
+            var fields = CardFields(id: "PETS-\(index + 1)", title: "Task", project: "Pets", status: "todo")
+            if let value { fields.metadata["estimate"] = .number(value) }
+            return Card(fields: fields, body: "")
+        }
+
+        model.cardSort = .metadata("estimate", direction: .ascending)
+        XCTAssertEqual(model.sorted(cards).map(\.fields.id), ["PETS-2", "PETS-4", "PETS-1", "PETS-3"])
+        model.cardSort = .metadata("estimate", direction: .descending)
+        XCTAssertEqual(model.sorted(cards).map(\.fields.id), ["PETS-1", "PETS-2", "PETS-4", "PETS-3"])
+
+        let persisted = CardSort(rawValue: model.cardSort.rawValue)
+        XCTAssertEqual(persisted, model.cardSort)
+
+        let relaunched = AppModel.testing(suite: suite, keychainService: "gk-seen-tests")
+        await relaunched.openBoard(repo, folder: "Tasks/Pets")
+        relaunched.stopWatching()
+        XCTAssertEqual(relaunched.cardSort, model.cardSort)
+    }
+
     func testBoardSummaryCountsNewAndMovedCardsSinceLastOpened() async throws {
         let model = await opened()
         let summary = try XCTUnwrap(model.boardSummary(repo, "Tasks/Pets"))

@@ -10,21 +10,61 @@ import GitKittieKit
 //   lane than when you last opened the board, from directory listings alone.
 
 /// How cards are ordered inside a lane or stage.
-public enum CardSort: String, CaseIterable, Identifiable, Sendable {
-    // In the order the sort menus list them.
-    case board, created, oldest, updated, due, priority, unseenFirst
+public struct CardSort: Hashable, Identifiable, Sendable {
+    public enum Direction: String, Sendable { case ascending, descending }
+    public enum Mode: String, Sendable { case board, created, oldest, updated, due, priority, unseenFirst, metadata }
 
+    public let mode: Mode
+    public let field: String?
+    public let direction: Direction
+
+    private init(mode: Mode, field: String? = nil, direction: Direction = .ascending) {
+        self.mode = mode
+        self.field = field
+        self.direction = direction
+    }
+
+    public init?(rawValue: String) {
+        if let mode = Mode(rawValue: rawValue), mode != .metadata {
+            self.init(mode: mode, direction: mode == .created || mode == .updated ? .descending : .ascending)
+            return
+        }
+        let parts = rawValue.split(separator: ":", maxSplits: 2).map(String.init)
+        guard parts.count == 3, parts[0] == "metadata", let direction = Direction(rawValue: parts[1]),
+              let data = Data(base64Encoded: parts[2]), let field = String(data: data, encoding: .utf8), !field.isEmpty else { return nil }
+        self.init(mode: .metadata, field: field, direction: direction)
+    }
+
+    public var rawValue: String {
+        guard mode == .metadata, let field else { return mode.rawValue }
+        return "metadata:\(direction.rawValue):\(Data(field.utf8).base64EncodedString())"
+    }
     public var id: String { rawValue }
 
+    public static let board = CardSort(mode: .board)
+    public static let created = CardSort(mode: .created, direction: .descending)
+    public static let oldest = CardSort(mode: .oldest)
+    public static let updated = CardSort(mode: .updated, direction: .descending)
+    public static let due = CardSort(mode: .due)
+    public static let priority = CardSort(mode: .priority)
+    public static let unseenFirst = CardSort(mode: .unseenFirst, direction: .descending)
+    public static func metadata(_ field: String, direction: Direction) -> CardSort {
+        CardSort(mode: .metadata, field: field, direction: direction)
+    }
+    public static let allCases = [board, created, oldest, updated, due, priority, unseenFirst]
+
     public var title: String {
-        switch self {
-        case .board: "Board Order"
-        case .created: "Newest First"
-        case .oldest: "Oldest First"
-        case .updated: "Last Updated"
-        case .due: "Due Date"
-        case .priority: "Priority"
-        case .unseenFirst: "Unseen First"
+        switch mode {
+        case .board: return "Board Order"
+        case .created: return "Newest First"
+        case .oldest: return "Oldest First"
+        case .updated: return "Last Updated"
+        case .due: return "Due Date"
+        case .priority: return "Priority"
+        case .unseenFirst: return "Unseen First"
+        case .metadata:
+            guard let field else { return "Metadata" }
+            return "\(field) (\(direction.rawValue))"
         }
     }
 }
@@ -49,6 +89,10 @@ extension AppModel {
     private var seenBaselinesKey: String { "gitkanban.seenBaselines" }
     private var boardSnapshotsKey: String { "gitkanban.boardSnapshots" }
     private var boardSummariesKey: String { "gitkanban.boardSummaries" }
+
+    static func cardSortDefaultsKey(_ boardKey: String) -> String {
+        "gitkanban.cardSort.board.\(Data(boardKey.utf8).base64EncodedString())"
+    }
 
     private struct CachedBoardSummary: Codable {
         var summary: BoardSummary
@@ -111,6 +155,12 @@ extension AppModel {
 
     public var unseenCount: Int { allCards.filter(isUnseen).count }
 
+    /// Standard sorts plus each available scalar metadata field in both directions.
+    public var cardSortOptions: [CardSort] {
+        let fields = Set(allCards.flatMap { $0.fields.metadata.keys }).sorted()
+        return CardSort.allCases + fields.flatMap { [CardSort.metadata($0, direction: .ascending), CardSort.metadata($0, direction: .descending)] }
+    }
+
     /// Record that the card was looked at now (on this device only).
     public func markSeen(_ card: Card) {
         guard let key = openBoardKey, !card.fields.id.isEmpty else { return }
@@ -130,7 +180,7 @@ extension AppModel {
     /// Cards in the chosen order. `.board` keeps the order they came in.
     public func sorted(_ cards: [Card]) -> [Card] {
         func updated(_ card: Card) -> Date { BoardProgress.date(card.fields.updatedAt) ?? .distantPast }
-        switch cardSort {
+        switch cardSort.mode {
         case .board:
             return cards
         case .updated:
@@ -142,7 +192,7 @@ extension AppModel {
             }
         case .created, .oldest:
             // By `created_at`. Tasks without one go last, in their board order.
-            let newestFirst = cardSort == .created
+            let newestFirst = cardSort.mode == .created
             return Self.stableSorted(cards) { a, b in
                 switch (BoardProgress.date(a.fields.createdAt), BoardProgress.date(b.fields.createdAt)) {
                 case let (x?, y?): return x == y ? nil : (newestFirst ? x > y : x < y)
@@ -171,6 +221,62 @@ extension AppModel {
                 let ra = rank(a.element), rb = rank(b.element)
                 return ra != rb ? ra < rb : a.offset < b.offset
             }.map(\.element)
+        case .metadata:
+            guard let key = cardSort.field else { return cards }
+            let values = cards.map { $0.fields.metadata[key] }
+            let allNumeric = values.compactMap { $0 }.allSatisfy { value in
+                switch value {
+                case .number: true
+                case .string(let text): Double(text) != nil
+                default: false
+                }
+            }
+            func compare(_ lhs: CardMetadataValue, _ rhs: CardMetadataValue) -> ComparisonResult {
+                let result: ComparisonResult
+                if allNumeric,
+                   let a = numericValue(lhs), let b = numericValue(rhs) {
+                    result = a == b ? .orderedSame : (a < b ? .orderedAscending : .orderedDescending)
+                } else if let a = dateValue(lhs), let b = dateValue(rhs) {
+                    result = a == b ? .orderedSame : (a < b ? .orderedAscending : .orderedDescending)
+                } else {
+                    switch (lhs, rhs) {
+                    case let (.boolean(a), .boolean(b)):
+                        result = a == b ? .orderedSame : (a ? .orderedDescending : .orderedAscending)
+                    case let (.string(a), .string(b)):
+                        result = a.localizedStandardCompare(b)
+                    default:
+                        result = String(describing: lhs).localizedStandardCompare(String(describing: rhs))
+                    }
+                }
+                return cardSort.direction == .ascending ? result : (result == .orderedAscending ? .orderedDescending : result == .orderedDescending ? .orderedAscending : .orderedSame)
+            }
+            return cards.enumerated().sorted { a, b in
+                let lhs = a.element.fields.metadata[key], rhs = b.element.fields.metadata[key]
+                switch (lhs, rhs) {
+                case (.some, .none): return true
+                case (.none, .some): return false
+                case let (.some(x), .some(y)):
+                    let result = compare(x, y)
+                    return result == .orderedSame ? a.offset < b.offset : result == .orderedAscending
+                case (.none, .none): return a.offset < b.offset
+                }
+            }.map(\.element)
+        }
+    }
+
+    private func numericValue(_ value: CardMetadataValue) -> Double? {
+        switch value {
+        case .number(let number): return number
+        case .string(let string): return Double(string)
+        default: return nil
+        }
+    }
+
+    private func dateValue(_ value: CardMetadataValue) -> Date? {
+        switch value {
+        case .date(let date): return date
+        case .string(let string): return BoardProgress.date(string)
+        default: return nil
         }
     }
 

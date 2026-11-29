@@ -13,7 +13,9 @@ struct GitKanbanApp: App {
     @State private var network = NetworkWatcher()
     @Environment(\.scenePhase) private var scenePhase
 
-    /// The background refresh that sends whatever is still in the outbox.
+    /// The background refresh that sends whatever is still in the outbox. SwiftUI's
+    /// `.backgroundTask` handles app refresh (not processing), so the share extension
+    /// asks for this same refresh when it closes with a task still unsent.
     private static let syncTask = "app.hakobs.gitkanban.sync"
 
     var body: some Scene {
@@ -115,7 +117,7 @@ struct GitKanbanApp: App {
             token = .invalid
         }
         let request = BGAppRefreshTaskRequest(identifier: Self.syncTask)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 5 * 60)
+        request.earliestBeginDate = Date()
         try? BGTaskScheduler.shared.submit(request)
         Task {
             await model.flushOutbox()
