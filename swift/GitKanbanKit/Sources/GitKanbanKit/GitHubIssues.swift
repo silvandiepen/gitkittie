@@ -1,4 +1,3 @@
-#if GITPONT_ISSUES
 import Foundation
 import GitPontCore
 
@@ -63,4 +62,3 @@ struct IssueListKey: Equatable {
     var login: String
     var credential: String
 }
-#endif

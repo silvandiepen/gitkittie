@@ -12,9 +12,7 @@ struct BoardScreen: View {
     @State private var showNewProject = false
     @State private var betterFolder: String?
     @State private var showLiveUpdates = false
-    #if GITPONT_ISSUES
     @State private var showGitHubIssues = false
-    #endif
     @State private var settingsProject: BoardProject?
     @State private var setupProject: BoardProject?
     @State private var setupConfig: DetectedBoardConfig?
@@ -69,9 +67,7 @@ struct BoardScreen: View {
         .sheet(isPresented: $model.showQuickCreate) { QuickCreateSheet().environment(model) }
         .sheet(isPresented: $showNewProject) { ProjectSheet(editing: nil).environment(model) }
         .sheet(isPresented: $showLiveUpdates) { LiveUpdatesSheet().environment(model) }
-        #if GITPONT_ISSUES
         .sheet(isPresented: $showGitHubIssues) { GitHubIssuesSheet().environment(model) }
-        #endif
         .sheet(item: $settingsProject) { project in ProjectSheet(editing: project).environment(model) }
         .sheet(item: $setupProject) { project in ProjectSheet(editing: project, prefill: setupConfig).environment(model) }
         .task(id: model.selectedProject?.id) { await maybeOfferSetup() }
@@ -249,14 +245,12 @@ struct BoardScreen: View {
             .accessibilityIdentifier("boardViewMode")
         }
         ToolbarItem(placement: .primaryAction) { filterMenu }
-        #if GITPONT_ISSUES
         if model.canListIssues {
             ToolbarItem(placement: .secondaryAction) {
                 Button("GitHub Issues", systemImage: "ladybug") { showGitHubIssues = true }
                     .help("Browse this repository's issues")
             }
         }
-        #endif
     }
 
     private func focusSearchField() {
