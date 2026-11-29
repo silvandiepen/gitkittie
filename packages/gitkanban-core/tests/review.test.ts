@@ -114,6 +114,47 @@ describe('parseReview', () => {
   })
 })
 
+describe('review edits preserve the source text', () => {
+  // The hall/resource review's list shape, with sample content and both indent styles.
+  it.each(['', '  '])('changes only the decision fields with list indent %j', indent => {
+    const source = [
+      '\uFEFF---', 'config: review', 'title: "Hall and resources"  # keep this',
+      'items:', indent + '- id: hall', indent + '  file: hall.usdz',
+      indent + '  note: "A note, with: punctuation"', indent + '  status: pending # reviewer',
+      indent + '  decided_by:', indent + '  decided_at:', indent + '  comments: []',
+      indent + '- id: resource', indent + "  file: 'resource.usdz'", '---', '', '## Notes', '',
+    ].join('\r\n')
+    const at = '2026-11-20T10:58:56Z'
+    const decided = applyReviewDecision(source, { itemId: 'hall', status: 'approved', by: 'sil', at })
+    expect(decided).toBe(source.replace('pending # reviewer', 'approved # reviewer')
+      .replace('decided_by:', 'decided_by: sil').replace('decided_at:', `decided_at: ${at}`))
+    expect(parseReview(decided).items[0]?.decidedAt).toBe(at)
+  })
+
+  it('appends comments while preserving the existing block and flow sequences', () => {
+    const comment = { by: 'sil', at: '2026-11-21T14:00:00Z', text: 'Keep this.\nChange the other part.' }
+    const block = appendReviewComment(REVIEW, 'dog-v2', comment)
+    expect(block.replace(/      - by: sil\n        at: 2026-11-21[^]*?(?=  - id: bark)/, '')).toBe(REVIEW)
+    expect(parseReview(block).items[1]?.comments.at(-1)).toEqual(comment)
+
+    const flow = '---\nitems: [{id: a, file: a.png, comments: [{by: sil, at: now, text: "Old"}]}]\n---\n'
+    const edited = appendReviewComment(flow, 'a', comment)
+    expect(edited).toContain('comments: [{by: sil, at: now, text: "Old"}, ')
+    expect(parseReview(edited).items[0]?.comments.at(-1)).toEqual(comment)
+  })
+
+  it('answers one question and preserves a concurrent item decision and handwritten notes', () => {
+    const source = REVIEW.replace('\n---\n\nMade', "\nquestions:\n  - id: q\n    question: 'Which?'\n    options: [a, b]\n---\n\nMade")
+    const at = '2026-11-21T14:00:00Z'
+    const latest = applyReviewDecision(source, { itemId: 'dog-v1', status: 'approved', by: 'sil', at })
+    const answered = applyReviewAnswer(latest, { questionId: 'q', choices: ['a'], by: 'sil', at })
+    expect(answered.slice(0, answered.indexOf('questions:'))).toBe(latest.slice(0, latest.indexOf('questions:')))
+    expect(answered).toContain("question: 'Which?'\n    options: [a, b]")
+    expect(parseReview(answered).questions[0]?.answer).toEqual(['a'])
+    expect(parseReview(answered).body).toBe(parseReview(source).body)
+  })
+})
+
 describe('reviewer writes', () => {
   it('changes only the reviewer fields of one item', () => {
     const next = applyReviewDecision(REVIEW, { itemId: 'dog-v1', status: 'changes-requested', by: 'sil', at: '2026-11-08T17:00:00Z' })

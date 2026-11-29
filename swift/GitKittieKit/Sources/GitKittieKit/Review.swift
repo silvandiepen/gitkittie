@@ -540,7 +540,13 @@ public enum Review {
         var problem: String?
         var node: Node?
         if let yaml {
-            do { node = try composeLeniently(yaml) } catch { problem = describe(error) }
+            do {
+                node = try composeLeniently(yaml)
+                if node?.mapping == nil { problem = "Expected a YAML mapping." }
+            } catch { problem = describe(error) }
+        } else if text.range(of: #"\A\uFEFF?---[ \t]*\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*(?:config:[ \t]*review\b|id:|requested_by:|items:|questions:|checks:)"#,
+                             options: .regularExpression) != nil {
+            problem = "The opening frontmatter fence needs a matching closing fence."
         }
         let map = node?.mapping
         let rawItems = map?["items"]?.sequence.map(Array.init) ?? []
@@ -564,7 +570,7 @@ public enum Review {
             requestedAt: string(map?["requested_at"]),
             items: items,
             questions: questions,
-            body: yaml == nil ? text : body,
+            body: yaml == nil && problem != nil ? "" : body,
             problem: problem,
             notify: ReviewNotify(parsing: string(map?["notify"])),
             assignedTo: assigned,
@@ -1154,8 +1160,8 @@ public enum Review {
     /// list entry and line that is the same as before keeps its exact text (`ReviewYAMLSplice`),
     /// so a hand-written request reads the same after a decision, apart from that decision.
     static func mutateFrontmatter(_ text: String, _ change: (inout Node.Mapping) throws -> Void) throws -> String {
-        let (yamlText, body) = BoardMarkdown.splitFrontmatter(text)
-        guard let yamlText else { throw ReviewError.malformed }
+        guard let bounds = BoardMarkdown.frontmatterBounds(text) else { throw ReviewError.malformed }
+        let yamlText = text[bounds.yaml].replacingOccurrences(of: "\r\n", with: "\n")
         // A request with the slips agents make by hand is read (and spliced) as mended YAML.
         let source = (try? Yams.compose(yaml: yamlText)) != nil ? yamlText : mendedYAML(yamlText)
         guard let root = try composeLeniently(yamlText), var map = root.mapping else {
@@ -1165,7 +1171,9 @@ public enum Review {
         try change(&map)
         if map == original { return text }
         let yaml = try ReviewYAMLSplice.render(map, original: original, text: source)
-        return "---\n\(yaml)\n---\n\(body)"
+        return String(text[..<bounds.yaml.lowerBound])
+            + yaml.replacingOccurrences(of: "\n", with: bounds.newline)
+            + String(text[bounds.yaml.upperBound...])
     }
 
     static var null: Node { Node("null", Tag(.null)) }

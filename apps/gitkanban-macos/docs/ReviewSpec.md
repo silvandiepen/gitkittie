@@ -642,50 +642,72 @@ Notes for the reviewer.
 
 ### 7.1 Board repo `tasks/README.md`
 
-Under "Board configuration and inheritance", after the **Review path** bullet:
+Add after the **Review path** bullet under “Board configuration and inheritance”.
 
-```diff
- - **Review path.** `review_path` names where a project's asset review requests live (see `Agents/review-workflow.md`). It's a path relative to the project's board folder, and `{folder}` is replaced with that folder's name. It's a single value, so a project's own `review_path` replaces the root one. The root sets `review`, so board `Morrow` → `Morrow/review/`, inside this repo next to the lane folders. Requests moved here from `project-assets` on 2026-11-21; a `review/` folder is not a lane and holds no cards.
-+- **Reviews.** A request is `<review_path>/<CARD-ID>-<slug>/review.md` with the files it asks about. Its full schema (items, questions, browser checks, `for`, `due`, `on_accept` / `on_changes` / `on_reject`) is in the Tasks agent guide (`tasks guide`, `get_agent_guide`) and ships with the app that reads it. Board-level rules:
-+  - `for` and a review action's `assign` name effective `users` ids. `for` routes a request to those people; it is not access control, since everyone with the repo can read it.
-+  - A review action moves a card on the same board only, to a lane of the card's effective config, and is recorded on the card's activity log under the reviewer's id. An agent never moves a card a review action has already moved (`actions_run` in the request).
-+  - Request-level actions also set the card's `reviewer`, `review_outcome` and `review_completed_at`.
-```
+> **Reviews.** Each request lives in `<review_path>/<request-id>/review.md`. Its folder also holds
+> any assets and browser-check screenshots. Link the request to a card with `card` where applicable.
+> The Tasks agent guide (`tasks guide` or `get_agent_guide`) documents the schema and tools.
+>
+> - **Routing.** `for` names effective board user IDs. With no assignment, anyone on the board may
+>   decide. Assigned requests appear for their reviewers and contribute to their badge and
+>   notifications. Everyone can show the request and comment, subject to board write access.
+>   Repository access still governs who can read the files.
+> - **Timing.** `due: YYYY-MM-DD` gives the request a calendar day. Waiting requests with a due date
+>   sort soonest first and show when overdue. `notify: normal` (also the default) sends a standard
+>   alert, `urgent` requests a time-sensitive alert, and `silent` appears in Reviews and the badge
+>   without an alert. Alerts depend on notification setup and device permissions.
+> - **Actions on decision.** `on_accept`, `on_changes` and `on_reject` can move a card on the same
+>   board to an effective lane, set its assignee to an effective user ID, and copy reviewer feedback
+>   to its Activity log. Actions on items or browser checks specify `move`. Request actions default
+>   to its linked card and run once its items and checks are settled. Request-level accept and
+>   changes also set the card's review fields. The app records attempts in `actions_run`, handles
+>   conflicts with a reviewer prompt, and offers Undo for eligible moves. Check `actions_run` before
+>   moving the card yourself.
+> - **Browser checks.** `checks` entries carry a reachable URL, optional viewport presets or custom
+>   dimensions, optional light/dark appearances, and a checklist. Results and screenshots are
+>   recorded per viewport and appearance. An acknowledgement clears an item or check from Waiting
+>   without supplying an outcome or running an action for that decision.
 
 ### 7.2 `project-assets/Agents/review-workflow.md`
 
-Replace the field list with a pointer, and add the new owner rows:
+Keep the workflow and example under “`review.md`”. Introduce the example with a link to the
+schema in `tasks guide` (Reviews), and add these fields to its request:
 
-```diff
- ## `review.md`
- 
-+The full schema lives in the Tasks agent guide (`tasks guide` → Reviews), which ships with the app
-+that reads it; the example below is the common case.
-+
- ```yaml
- ---
- config: review
- id: MORROW-182-pet-models
- project: Morrow
- card: MORROW-182
- title: Pet models, round 1
- question: Pick one dog. Approve or reject the cat.   # what Sil should decide, in one line
- requested_by: claude
- requested_at: 2026-11-08T14:00:00Z
-+for: [sil]                     # who decides; absent = anyone on the board
-+on_accept: { to: testing }     # what happens to the card when it's accepted (also on_changes, on_reject)
- items:
-@@ Who writes which fields
- | `handled_at`, `shipped_to` | the agent |
-+| `for`, `due`, `on_accept` / `on_changes` / `on_reject`, and the definition of `checks` | the agent |
-+| `results` and `status` on checks, files in `results/`, `actions_run` | the app (Sil) |
-+
-+### Browser checks
-+
-+For "look at this page": a `checks:` entry with `url`, `sizes` and a `checklist`, never a folder
-+of screenshots to approve. Give an address the phone can reach (a preview deploy or a tailnet
-+host), not `localhost`. Read `failed` in `list_reviews` and the screenshots with `get_review_file`.
+```yaml
+for: [sil]
+due: 2026-12-04
+notify: normal
+on_accept: { to: testing }
+on_changes: { to: in-progress, comment: true }
 ```
+
+Replace “Who writes which fields” with the following.
+
+| Writer | Fields |
+|---|---|
+| Agent | Request metadata and notes, including `for`, `due`, `notify` and `on_*`. Item, question and check definitions, including `revises` on redos. `handled_at` after handling a decision or answer, and `shipped_to` when applicable. |
+| Reviewer in Tasks | Item and check `status`, `decided_by` and `decided_at`. Question `answer`, `answer_other`, `answered_by` and `answered_at`. Check `results` and screenshots in `results/`. The app also records action attempts and undos in `actions_run`. |
+| Both | Append to `comments`, preserving existing entries. |
+
+Add these instructions before “Agent duties”.
+
+- Assign the request with `for` when a specific board user should decide. Leave it open to the board
+  otherwise. Use `due` for a calendar deadline. Use `normal` for routine requests, `urgent` when
+  work is blocked on the answer, and `silent` when an inbox entry is enough.
+- Add an action when the review should move a card. The reviewer can Undo the move when the
+  action is eligible. If `actions_run` shows the card already moved, handle the feedback from
+  that lane. An item or check action runs on its decision. A request action runs once all items
+  and checks settle, with changes taking precedence over rejection and rejection over approval.
+  Questions and acknowledgements contribute no outcome.
+- Submit a live page as a browser check with a URL the reviewer can reach, such as a preview deploy
+  or tailnet host. Use presets like `phone` (390 × 844) and `desktop` (1440 × 900), or specify
+  `WIDTHxHEIGHT`. The app offers a sized check window on Mac and a scaled preview on iPhone and
+  iPad. Mac can also open a sized Safari or Chrome window when available. Record each checklist
+  line as Pass or Fail for its size and appearance, with notes and a screenshot when useful.
+  Get results via `list_reviews` and screenshots via `get_review_file`.
+- In Tasks, choosing Changes requires a message. For a redo, add the replacement item or check
+  with `revises` and handle the earlier entry. For Acknowledge, record it as handled. The
+  reviewer has seen the entry and requests no further work.
 
 ### 7.3 `AgentGuide.md` § 6
 
@@ -728,6 +750,23 @@ truth), mirrored in Swift field for field.
    `iPad Pro 11-inch (M5)`.
 7. **Guide and contract.** `AgentGuide.md` prose; propose the README and `review-workflow.md`
    changes of § 7 to their owners. Due date and `revises` on checks ride along in 1, 4 and 5.
+
+---
+
+### Implementation status on main
+
+- #93 merged the spec. The card records Sil's four answers (automatic actions with Undo, skip and
+  ask on conflicts, filtered read-only visibility, and core scope). The six remaining choices use
+  the defaults described there pending any further decisions.
+- #97 landed the schema, action runner, assignment, browser-check and CLI tools, and agent guide.
+  #98 added the Mac and mobile review UI, due-date ordering and labels, and redo markers.
+  #94 added push levels, #104 added Acknowledge, #108 added sized Safari and Chrome, and #111 added
+  the in-app offer to enable review pushes.
+- § 7.1 and § 7.2 are ready for the shared board and workflow owners to apply or decline.
+- A redo has a “Round 2” marker and identifies the earlier entry. Showing its predecessor's
+  comments next to the redo, as described in § 5, is still open. The later comparison view
+  (including previous check results and screenshots), templates, bulk folder creation,
+  comment threads, all-assignee approval, and reminders are still follow-up scope.
 
 ---
 

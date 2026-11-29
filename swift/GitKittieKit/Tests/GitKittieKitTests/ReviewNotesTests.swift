@@ -148,6 +148,43 @@ func markdownLeak(_ line: String) -> String? {
         #expect(request.items.count == 1)
     }
 
+    @Test func byteOrderMarkAndWindowsLineEndingsDoNotExposeYAMLAsNotes() throws {
+        let text = "\u{FEFF}" + """
+        ---
+        id: reading
+        items:
+          - id: notes
+            file: reading.md
+            note: |-
+              Introduction
+              ---
+              More detail
+            status: pending
+        ---
+
+        ## Notes
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+        let request = Review.parse(text, folder: "P/review/reading")
+        #expect(request.problem == nil)
+        #expect(request.items.first?.note == "Introduction\n---\nMore detail")
+        #expect(MarkdownBlocks.parse(request.body.trimmingCharacters(in: .whitespacesAndNewlines)) == [.heading(level: 2, text: "Notes")])
+
+        let decided = try Review.applyDecision(text, itemID: "notes", status: .approved, by: "sil")
+        #expect(decided.hasPrefix("\u{FEFF}---\r\nid: reading\r\n"))
+        #expect(decided.hasSuffix("\r\n---\r\n\r\n## Notes"))
+        #expect(!decided.replacingOccurrences(of: "\r\n", with: "").contains("\n"))
+    }
+
+    @Test func aMissingClosingFenceReportsTheProblemWithoutShowingRawFields() {
+        let text = "---\nconfig: review\nid: broken\nitems:\n  - id: a\n"
+        let request = Review.parse(text, folder: "P/review/broken")
+        #expect(request.problem != nil)
+        #expect(request.body.isEmpty)
+
+        let notesOnly = "---\n\n# Review notes"
+        #expect(Review.parse(notesOnly, folder: "P/review/notes").body == notesOnly)
+    }
+
     /// Every real review request on the board: its frontmatter is read (or the problem with
     /// it is named), and its title, question and notes draw without raw Markdown or
     /// frontmatter. The requests are Sil's own and stay out of this public repository: point

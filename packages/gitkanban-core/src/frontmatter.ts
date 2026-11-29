@@ -1,7 +1,15 @@
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import type { ParsedCard } from './types.js'
 
-const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/
+const FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)(?:\r?\n|(?<=\n))---[ \t]*(?:\r?\n|$)/
+
+/** Offsets of the YAML alone, so a writer can leave both fences and the body intact. */
+export function frontmatterRange(text: string): { start: number; end: number; body: number } | null {
+  const match = FRONTMATTER_RE.exec(text)
+  if (!match) return null
+  const start = match[0].indexOf('\n') + 1
+  return { start, end: start + match[1].length, body: match[0].length }
+}
 
 export interface FrontmatterDocument {
   data: Record<string, unknown>
@@ -15,14 +23,14 @@ export interface FrontmatterDocument {
  * text as `body`.
  */
 export function parseFrontmatter(text: string): FrontmatterDocument {
-  const match = FRONTMATTER_RE.exec(text)
-  if (!match) {
+  const range = frontmatterRange(text)
+  if (!range) {
     return { data: {}, body: text, hasFrontmatter: false }
   }
-  const yaml = match[1]
+  const yaml = text.slice(range.start, range.end)
   const parsed = yaml.trim().length === 0 ? {} : parseYaml(yaml)
   const data = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {}
-  const body = text.slice(match[0].length)
+  const body = text.slice(range.body)
   return { data, body, hasFrontmatter: true }
 }
 
