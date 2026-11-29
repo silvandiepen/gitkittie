@@ -17,10 +17,17 @@ public struct MCPDispatcher: Sendable {
     let tools: [MCPTool]
     /// Runs a tool: arguments in (a JSON object as data), result out (JSON text). Throws
     /// with a message the agent can act on.
-    let call: @Sendable (_ name: String, _ arguments: Data) async throws -> String
+    let call: @Sendable (_ name: String, _ arguments: Data, _ client: String) async throws -> String
 
     public init(serverName: String, serverVersion: String, instructions: String, tools: [MCPTool],
                 call: @escaping @Sendable (_ name: String, _ arguments: Data) async throws -> String) {
+        self.init(serverName: serverName, serverVersion: serverVersion, instructions: instructions, tools: tools) {
+            name, arguments, _ in try await call(name, arguments)
+        }
+    }
+
+    init(serverName: String, serverVersion: String, instructions: String, tools: [MCPTool],
+         call: @escaping @Sendable (_ name: String, _ arguments: Data, _ client: String) async throws -> String) {
         self.serverName = serverName
         self.serverVersion = serverVersion
         self.instructions = instructions
@@ -29,7 +36,7 @@ public struct MCPDispatcher: Sendable {
     }
 
     /// The answer to one JSON-RPC message, or `nil` for a notification (nothing to answer).
-    public func respond(to body: Data) async -> Data? {
+    public func respond(to body: Data, client: String = "legacy") async -> Data? {
         guard let message = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             return Self.error(id: NSNull(), code: -32700, message: "Parse error: the body is not a JSON object.")
         }
@@ -61,7 +68,7 @@ public struct MCPDispatcher: Sendable {
             }
             let arguments = (try? JSONSerialization.data(withJSONObject: params["arguments"] as? [String: Any] ?? [:])) ?? Data("{}".utf8)
             do {
-                let text = try await call(name, arguments)
+                let text = try await call(name, arguments, client)
                 return Self.result(id: id, ["content": [["type": "text", "text": text]], "isError": false])
             } catch {
                 // A tool that could not do its job is a result the agent reads, not a protocol error.
@@ -248,7 +255,8 @@ enum MCPHTTPConnection {
             // No server-to-client stream is offered, which the protocol allows.
             return send(status: 405, reason: "Method Not Allowed", body: nil, on: connection, extra: ["Allow": "POST"])
         }
-        if let response = await dispatcher.respond(to: request.body) {
+        let client = request.headers["x-tasks-client"].flatMap { $0.isEmpty || $0.utf8.count > 64 ? nil : $0 } ?? "legacy"
+        if let response = await dispatcher.respond(to: request.body, client: client) {
             send(status: 200, reason: "OK", body: response, on: connection)
         } else {
             send(status: 202, reason: "Accepted", body: nil, on: connection)

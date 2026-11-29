@@ -18,6 +18,7 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
     private let context: GitProviderRequestContext
     private let repository: GitRepositoryReference
     private let ref: String
+    private let httpClient: ProviderHTTPClient?
     /// A subfolder the source is rooted at; all paths are relative to it.
     private let basePath: String
 
@@ -34,9 +35,11 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
         repo: String,
         branch: String,
         token: String,
-        basePath: String = ""
+        basePath: String = "",
+        httpClient: ProviderHTTPClient? = nil
     ) {
         self.provider = provider
+        self.httpClient = httpClient
         self.basePath = basePath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let now = Date()
         let connection = GitConnection(
@@ -67,9 +70,19 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
         )
     }
 
+    private func resource(_ path: String, _ kind: ProviderResource.Kind) -> ProviderResource {
+        ProviderResource(repository: repository, branch: ref, path: full(path), kind: kind)
+    }
+
+    private func didWrite(_ paths: [String]) async {
+        await httpClient?.invalidate(paths.map { resource($0, .text) })
+    }
+
     func list(_ directory: String) async throws -> [BoardFileEntry] {
         let reference = GitFileReference(repository: repository, path: full(directory), ref: ref)
-        let result = try await described(directory, "list") { try await provider.listDirectory(reference, context: context) }
+        let result = try await ProviderAccess.$resource.withValue(resource(directory, .listing)) {
+            try await described(directory, "list") { try await provider.listDirectory(reference, context: context) }
+        }
         return result.items.map { entry in
             // Keep returned paths source-relative (relative to basePath) so callers can
             // feed them straight back to list/readText.
@@ -83,7 +96,9 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
     }
 
     func readText(_ path: String) async throws -> String {
-        let data = try await readData(path)
+        let data = try await ProviderAccess.$resource.withValue(resource(path, .text)) {
+            try await readData(path)
+        }
         guard let text = String(data: data, encoding: .utf8) else {
             throw BoardSourceError(message: "\(path) is not a text file.")
         }
@@ -102,7 +117,16 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
     func readTexts(in directory: String) async -> [String: String]? {
         guard provider.capabilities.contains(.directoryTextRead) else { return nil }
         let reference = GitFileReference(repository: repository, path: full(directory), ref: ref)
-        return try? await provider.readTextFiles(inDirectory: reference, context: context)
+        let resource = resource(directory, .laneTexts)
+        do {
+            return try await ProviderAccess.$resource.withValue(resource) {
+                try await provider.readTextFiles(inDirectory: reference, context: context)
+            }
+        } catch {
+            // A decoded provider error can arrive in a successful HTTP response.
+            await httpClient?.discard(resource)
+            return nil
+        }
     }
 
     // MARK: Writes
@@ -122,6 +146,7 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
                                        expectedVersion: nil, allowBlindOverwrite: true)
             _ = try await provider.commitFile(change, context: context)
         }
+        await didWrite([path])
     }
 
     /// Delete a file in one commit, whatever version of it is there now.
@@ -130,6 +155,7 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
             reference: GitFileReference(repository: repository, path: full(path), ref: ref),
             message: message, targetBranch: ref, expectedVersion: nil, allowBlindOverwrite: true)
         _ = try await described(path, "delete") { try await provider.deleteFile(request, context: context) }
+        await didWrite([path])
     }
 
 }
@@ -158,6 +184,7 @@ extension GitPontFileSource: VersionedBoardSource {
                                    expectedVersion: expected, allowBlindOverwrite: false)
         do {
             _ = try await provider.commitFile(change, context: context)
+            await didWrite([path])
         } catch GitPontError.conflict {
             throw SourceConflictError(path: path)
         } catch {
@@ -176,7 +203,10 @@ extension GitPontFileSource: TreeListingSource {
     func listFiles(under directory: String) async -> [BoardFileEntry]? {
         guard provider.capabilities.contains(.treeList) else { return nil }
         let reference = GitFileReference(repository: repository, path: full(directory), ref: ref)
-        guard let tree = try? await provider.listTree(reference, context: context), !tree.truncated else { return nil }
+        let result = await ProviderAccess.$resource.withValue(resource(directory, .tree)) {
+            try? await provider.listTree(reference, context: context)
+        }
+        guard let tree = result, !tree.truncated else { return nil }
         let prefix = basePath.isEmpty ? "" : basePath + "/"
         return tree.items.filter { $0.type == .file }.map { entry in
             // Paths come back as repository paths; callers work relative to this source.
@@ -199,6 +229,7 @@ extension GitPontFileSource: BatchWritable {
             repository: repository, branch: ref, message: message,
             operations: files.sorted { $0.key < $1.key }.map { .write(full($0.key), $0.value) })
         _ = try await described("\(files.count) files", "save") { try await provider.commitFiles(commit, context: context) }
+        await didWrite(Array(files.keys))
         return true
     }
 
@@ -208,6 +239,7 @@ extension GitPontFileSource: BatchWritable {
             repository: repository, branch: ref, message: message,
             operations: paths.sorted().map { .delete(full($0)) })
         _ = try await described("\(paths.count) files", "delete") { try await provider.commitFiles(commit, context: context) }
+        await didWrite(paths)
         return true
     }
 }

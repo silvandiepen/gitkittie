@@ -39,6 +39,14 @@ extension AppModel {
     /// Returns how many writes went out.
     @discardableResult
     public func flushOutbox() async -> Int {
+        await ProviderAccess.$feature.withValue(.outbox) {
+            await ProviderAccess.$agent.withValue(nil) {
+                await ProviderAccess.$fresh.withValue(true) { await flushOutboxRemotely() }
+            }
+        }
+    }
+
+    private func flushOutboxRemotely() async -> Int {
         guard !isDemo else { return 0 }
         if rateLimitResetAt.map({ $0 > Date() }) == true {
             ensureRateLimitResumeScheduled()

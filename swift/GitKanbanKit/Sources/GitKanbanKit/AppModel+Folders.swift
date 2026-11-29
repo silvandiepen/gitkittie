@@ -124,6 +124,10 @@ extension AppModel {
     /// Load the open board's review requests: from its `review_path`, or its own
     /// `review/` folder when that is unset or cannot be reached in this source.
     public func loadReviews() async {
+        await ProviderAccess.$feature.withValue(.reviewInbox) { await loadReviewsFromSources() }
+    }
+
+    private func loadReviewsFromSources() async {
         guard let source, let project = selectedProject, let board else {
             reviews = []
             reviewFolder = nil
@@ -223,7 +227,7 @@ extension AppModel {
         guard let connection, connection.instance == .github else { return nil }
         return GitPontFileSource(provider: connection.provider, instance: connection.instance,
                                  owner: "silvandiepen", repo: "project-assets", branch: Self.legacyReviewBranch,
-                                 token: connection.token)
+                                 token: connection.token, httpClient: connection.httpClient)
     }
 
     /// A request in its current state, wherever it was loaded (the open board or the inbox).

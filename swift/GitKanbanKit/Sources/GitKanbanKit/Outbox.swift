@@ -606,6 +606,8 @@ struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkin
 
     func webURL(forPath path: String) -> URL? { (base as? any WebLinkingSource)?.webURL(forPath: path) }
 
+    var prefersTreeForBoard: Bool { false }
+
     func listFiles(under directory: String) async -> [BoardFileEntry]? {
         guard await waiting().isEmpty else { return nil }
         return await (base as? any TreeListingSource)?.listFiles(under: directory)

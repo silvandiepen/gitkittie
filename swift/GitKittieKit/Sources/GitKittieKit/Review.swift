@@ -1234,24 +1234,26 @@ public extension RemoteBoardStore {
     /// Load every review request under a review folder (`<folder>/<request>/review.md`).
     /// A missing folder yields `[]`: a project without reviews looks exactly as before.
     static func loadReviews(source: BoardFileSource, folder: String) async -> [ReviewRequest] {
-        guard let entries = try? await source.list(folder) else { return [] }
-        let dirs = entries.filter { $0.kind == .directory && !$0.name.hasPrefix(".") }
-        let loaded = await withTaskGroup(of: ReviewRequest?.self) { group -> [ReviewRequest] in
-            for dir in dirs {
-                group.addTask {
-                    guard let text = try? await source.readText(Review.join(dir.path, Review.fileName)) else { return nil }
-                    return Review.parse(text, folder: dir.path)
+        await BoardReadPass.$startedAt.withValue(ProcessInfo.processInfo.systemUptime) {
+            guard let entries = try? await source.list(folder) else { return [] }
+            let dirs = entries.filter { $0.kind == .directory && !$0.name.hasPrefix(".") }
+            let loaded = await withTaskGroup(of: ReviewRequest?.self) { group -> [ReviewRequest] in
+                for dir in dirs {
+                    group.addTask {
+                        guard let text = try? await source.readText(Review.join(dir.path, Review.fileName)) else { return nil }
+                        return Review.parse(text, folder: dir.path)
+                    }
                 }
+                var result: [ReviewRequest] = []
+                for await request in group { if let request { result.append(request) } }
+                return result
             }
-            var result: [ReviewRequest] = []
-            for await request in group { if let request { result.append(request) } }
-            return result
-        }
-        // Open requests first, then newest first.
-        return loaded.sorted { a, b in
-            let ap = a.summary.pending > 0, bp = b.summary.pending > 0
-            if ap != bp { return ap }
-            return (a.requestedAt ?? "") > (b.requestedAt ?? "")
+            // Open requests first, then newest first.
+            return loaded.sorted { a, b in
+                let ap = a.summary.pending > 0, bp = b.summary.pending > 0
+                if ap != bp { return ap }
+                return (a.requestedAt ?? "") > (b.requestedAt ?? "")
+            }
         }
     }
 }

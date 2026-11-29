@@ -72,6 +72,10 @@ extension AppModel {
     /// Load every added board's review requests. Boards are read side by side; one that
     /// cannot be read is left out rather than failing the rest.
     public func loadReviewInbox() async {
+        await ProviderAccess.$feature.withValue(.reviewInbox) { await loadReviewInboxFromSources() }
+    }
+
+    private func loadReviewInboxFromSources() async {
         guard !isLoadingReviewInbox else { return }
         isLoadingReviewInbox = true
         defer { isLoadingReviewInbox = false; hasLoadedReviewInbox = true }

@@ -206,6 +206,7 @@ public actor TasksClient {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
+        request.setValue("tasks-cli-\(getppid())", forHTTPHeaderField: "X-Tasks-Client")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(connection.token)", forHTTPHeaderField: "Authorization")
