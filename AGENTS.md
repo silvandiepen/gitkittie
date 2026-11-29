@@ -65,11 +65,9 @@ works on that host without a change here.
 - **A capability a host cannot offer** is a GitPont capability flag
   (`provider.capabilities.contains(.batchCommit)`); the product asks the flag and falls back, it
   does not ask which host it is on.
-- **Known debt** (direct host calls that predate this rule and still have to move), all in
-  `swift/GitKittieKit`: `GitHubOAuthService.swift` and `GitHubReposService.swift` (GitFolder Mac and
-  Bud; GitPont already has sign-in and repository lists), `GitHubPullRequestService.swift` (Bud;
-  GitPont has no pull request reviews yet) and `GitHubSyncClient.swift` (used by nothing but its
-  own tests). Do not add to this list.
+- **Known Swift debt:** `swift/GitKittieKit`'s `GitHubPullRequestService.swift` serves Bud.
+  GitPont has no pull request review API yet. CI runs `node scripts/check-host-calls.mjs`
+  to prevent new direct provider API calls in production Swift sources.
 
 ## Where the plans and tasks live
 

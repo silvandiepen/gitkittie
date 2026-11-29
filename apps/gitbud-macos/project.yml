@@ -18,7 +18,7 @@ packages:
     path: ../../swift/GitKittieKit
   git-pont:
     url: https://github.com/silvandiepen/git-pont.git
-    branch: codex/initial-git-pont-monorepo
+    branch: master
 
 targets:
   GitBudCore:

@@ -1,4 +1,6 @@
 import Foundation
+import GitPontCore
+import GitPontGitHub
 
 public struct GitHubDeviceAuthorization: Equatable, Sendable {
     public var deviceCode: String
@@ -16,122 +18,76 @@ public struct GitHubDeviceAuthorization: Equatable, Sendable {
     }
 }
 
-/// GitHub OAuth via the device flow. Foundation/URLSession only — no AppKit or
-/// AuthenticationServices — so it works unchanged on macOS and iOS. Generalised
-/// from GitFolder's service; `userAgent` is configurable per app.
+/// Device-flow orchestration for the macOS callers. GitPont owns the provider requests.
 public struct GitHubOAuthService: Sendable {
-    private let clientID: String
-    private let scope: String
-    private let userAgent: String
-    private let session: URLSession
+    private let config: OAuthAppConfig
+    private let provider: GitHubProvider
 
-    public init(
-        clientID: String,
-        scope: String = "repo",
-        userAgent: String = "GitKittie",
-        session: URLSession = .shared
-    ) {
-        self.clientID = clientID
-        self.scope = scope
-        self.userAgent = userAgent
-        self.session = session
+    public init(clientID: String, scope: String = "repo", userAgent: String = "GitKittie") {
+        self.init(clientID: clientID, scope: scope, httpClient: gitHubHTTPClient(userAgent: userAgent))
+    }
+
+    init(clientID: String, scope: String, httpClient: any HTTPClient) {
+        config = OAuthAppConfig(clientID: clientID, scopes: scope.split(separator: " ").map(String.init))
+        provider = GitHubProvider(httpClient: httpClient)
     }
 
     public func requestDeviceAuthorization() async throws -> GitHubDeviceAuthorization {
-        var request = URLRequest(url: URL(string: "https://github.com/login/device/code")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = formBody(["client_id": clientID, "scope": scope])
-
-        let response: DeviceCodeResponse = try await decodedResponse(for: request)
-        guard let verificationURI = URL(string: response.verificationUri) else {
-            throw GitHubOAuthError.invalidResponse
-        }
+        let result = try await provider.startOAuth(GitOAuthStartRequest(
+            instance: .github, method: .oauthDevice, appConfig: config
+        ))
+        guard case let .device(session) = result else { throw GitHubOAuthError.invalidResponse }
         return GitHubDeviceAuthorization(
-            deviceCode: response.deviceCode,
-            userCode: response.userCode,
-            verificationURI: verificationURI,
-            expiresIn: response.expiresIn,
-            interval: response.interval ?? 5
+            deviceCode: session.deviceCode,
+            userCode: session.userCode,
+            verificationURI: session.verificationURI,
+            expiresIn: Int(session.expiresAt.timeIntervalSinceNow.rounded()),
+            interval: Int(session.interval)
         )
     }
 
     public func waitForAccessToken(authorization: GitHubDeviceAuthorization) async throws -> String {
-        let startedAt = Date()
-        var pollInterval = max(authorization.interval, 5)
+        let deadline = Date().addingTimeInterval(TimeInterval(authorization.expiresIn))
+        var interval = max(authorization.interval, 5)
+        while Date() < deadline {
+            try await Task.sleep(for: .seconds(min(TimeInterval(interval), deadline.timeIntervalSinceNow)))
+            guard Date() < deadline else { break }
 
-        while Date().timeIntervalSince(startedAt) < TimeInterval(authorization.expiresIn) {
-            try await Task.sleep(for: .seconds(pollInterval))
-
-            var request = URLRequest(url: URL(string: "https://github.com/login/oauth/access_token")!)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-            request.httpBody = formBody([
-                "client_id": clientID,
-                "device_code": authorization.deviceCode,
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
-            ])
-
-            let response: AccessTokenResponse = try await decodedResponse(for: request)
-            if let accessToken = response.accessToken, !accessToken.isEmpty {
-                return accessToken
-            }
-
-            switch response.error {
-            case nil, "authorization_pending":
-                continue
-            case "slow_down":
-                pollInterval += 5
-            case "expired_token":
-                throw GitHubOAuthError.expired
-            case "access_denied":
-                throw GitHubOAuthError.denied
-            default:
-                throw GitHubOAuthError.failed(response.errorDescription ?? response.error ?? "GitHub authorization failed.")
+            do {
+                let credential = try await provider.completeOAuth(GitOAuthCompletionRequest(
+                    instance: .github, method: .oauthDevice, appConfig: config,
+                    deviceCode: authorization.deviceCode
+                ))
+                guard !credential.accessToken.isEmpty else { throw GitHubOAuthError.invalidResponse }
+                return credential.accessToken
+            } catch GitPontError.authenticationFailed(let message) {
+                let description = message.lowercased()
+                if description.contains("pending") { continue }
+                if description.contains("slow") || description.contains("too quickly") {
+                    interval += 5
+                    continue
+                }
+                if description.contains("expired") { throw GitHubOAuthError.expired }
+                if description.contains("denied") || description.contains("declined") {
+                    throw GitHubOAuthError.denied
+                }
+                throw GitHubOAuthError.failed(message)
             }
         }
-
         throw GitHubOAuthError.expired
     }
 
     public func loadViewerLogin(token: String) async throws -> String {
-        var request = URLRequest(url: URL(string: "https://api.github.com/user")!)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-
-        let response: GitHubViewerResponse = try await decodedResponse(for: request)
-        return response.login
+        try await provider.account(instance: .github, credential: GitCredential(accessToken: token)).login
     }
+}
 
-    private func decodedResponse<T: Decodable>(for request: URLRequest) async throws -> T {
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, 200..<300 ~= httpResponse.statusCode else {
-            if let errorResponse = try? JSONDecoder.githubOAuth.decode(OAuthErrorResponse.self, from: data) {
-                throw GitHubOAuthError.failed(errorResponse.errorDescription ?? errorResponse.error)
-            }
-            throw GitHubOAuthError.failed("GitHub returned an unexpected response.")
-        }
-        do {
-            return try JSONDecoder.githubOAuth.decode(T.self, from: data)
-        } catch {
-            throw GitHubOAuthError.invalidResponse
-        }
-    }
-
-    private func formBody(_ values: [String: String]) -> Data {
-        values
-            .map { key, value in "\(percentEncode(key))=\(percentEncode(value))" }
-            .joined(separator: "&")
-            .data(using: .utf8) ?? Data()
-    }
-
-    private func percentEncode(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? value
-    }
+func gitHubHTTPClient(userAgent: String) -> URLSessionHTTPClient {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+    configuration.urlCache = nil
+    configuration.httpAdditionalHeaders = ["User-Agent": userAgent]
+    return URLSessionHTTPClient(configuration: configuration)
 }
 
 public enum GitHubOAuthError: LocalizedError, Equatable, Sendable {
@@ -151,38 +107,5 @@ public enum GitHubOAuthError: LocalizedError, Equatable, Sendable {
         case .invalidResponse:
             return "GitHub returned an invalid authorization response."
         }
-    }
-}
-
-private struct DeviceCodeResponse: Decodable {
-    var deviceCode: String
-    var userCode: String
-    var verificationUri: String
-    var expiresIn: Int
-    var interval: Int?
-}
-
-private struct AccessTokenResponse: Decodable {
-    var accessToken: String?
-    var tokenType: String?
-    var scope: String?
-    var error: String?
-    var errorDescription: String?
-}
-
-private struct OAuthErrorResponse: Decodable {
-    var error: String
-    var errorDescription: String?
-}
-
-private struct GitHubViewerResponse: Decodable {
-    var login: String
-}
-
-private extension JSONDecoder {
-    static var githubOAuth: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return decoder
     }
 }

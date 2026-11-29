@@ -20,5 +20,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - run: node scripts/check-host-calls.mjs
       - run: npm ci
       - run: npm run check

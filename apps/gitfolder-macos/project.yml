@@ -16,7 +16,7 @@ settings:
 packages:
   git-pont:
     url: https://github.com/silvandiepen/git-pont.git
-    branch: codex/initial-git-pont-monorepo
+    branch: master
   GitKittieKit:
     path: ../../swift/GitKittieKit
 

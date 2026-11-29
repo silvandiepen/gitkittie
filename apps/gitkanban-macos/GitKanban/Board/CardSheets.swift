@@ -239,7 +239,7 @@ struct CardDetailInspector: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(trimmedTitle.isEmpty || isSaving)
             }
-            if let url = model.githubURL(for: card) {
+            if let url = model.cardWebURL(for: card) {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(url.absoluteString, forType: .string)

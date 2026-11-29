@@ -28,6 +28,23 @@ final class AppModelWriteTests: XCTestCase {
         XCTAssertEqual(cards(model, "to-do").count, 4)
     }
 
+    func testCardBrowserLinkUsesTheActiveSelfHostedProvider() async throws {
+        let model = await loaded()
+        let card = try XCTUnwrap(cards(model, "to-do").first)
+        let server = "https://git.example.test"
+        let (instance, provider) = try XCTUnwrap(AppModel.provider(for: .gitlabSelfHosted, serverURL: server))
+        let repo = AddedRepo(namespace: "group/subgroup", name: "tasks", branch: "boards", isPrivate: true)
+        model.connection = ProviderConnection(choice: .gitlabSelfHosted, instance: instance, provider: provider,
+                                              token: "test-token", login: "sil")
+        model.activeRepo = repo
+        model.source = try XCTUnwrap(model.source(for: repo))
+
+        let url = try XCTUnwrap(model.cardWebURL(for: card))
+        let cardPath = try XCTUnwrap(model.location(of: card)?.path)
+        XCTAssertEqual(url.host, "git.example.test")
+        XCTAssertEqual(url.path, "/group/subgroup/tasks/-/blob/boards/\(cardPath)")
+    }
+
     /// Backlog lanes load lazily (skipped on first board load).
     func testBacklogLazyLoad() async {
         let model = await loaded()

@@ -53,7 +53,8 @@ check row and Check in Browser window are `GitKanban/Review/ReviewCheckViews.swi
   updating `status`.
 - **Git and board parsing come from `swift/GitKittieKit`,** not inline copies — `GitEngine`/
   `ShellGitEngine`, `BoardStore`/`BoardMarkdown`/`BoardModel`/`BoardInheritance`, `RemoteBoardStore`,
-  `KeychainService`, `GitHubOAuthService`, `GitHubReposService`, `CardText`. Apps depend on
+  `KeychainService`, `CardText`. Tasks uses GitPont for provider sign-in and repository lists.
+  Apps depend on
   packages, never on each other or on GitFolder.
 - **Preserve unknown frontmatter keys.** Writes must round-trip untouched keys (a read-then-write
   of an unchanged card should be a zero diff). External writers (sills, CI, agents) add fields the
