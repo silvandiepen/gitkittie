@@ -523,7 +523,7 @@ struct CardDetailSheet: View {
         ToolbarItemGroup(placement: .topBarTrailing) {
             Button("Edit", systemImage: "pencil") { editing = true }
                 .accessibilityIdentifier("taskToolbarEdit")
-            if let url = model.githubURL(for: card) {
+            if let url = model.cardWebURL(for: card) {
                 ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
             }
         }

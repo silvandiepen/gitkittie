@@ -767,9 +767,9 @@ func cardMenu(_ card: Card, model: AppModel) -> some View {
 
     Divider()
     Button("Duplicate", systemImage: "plus.square.on.square") { Task { await model.duplicateCard(card) } }
-    if let url = model.githubURL(for: card) {
+    if let url = model.cardWebURL(for: card) {
         Button("Copy Link", systemImage: "link") { UIPasteboard.general.url = url }
-        Button("Open on GitHub", systemImage: "safari") { UIApplication.shared.open(url) }
+        Button("Open in Browser", systemImage: "safari") { UIApplication.shared.open(url) }
     }
     Button("Copy ID", systemImage: "number") { UIPasteboard.general.string = card.fields.id }
 

@@ -1596,11 +1596,10 @@ public final class AppModel {
         return try? await source.readData(path)
     }
 
-    /// The github.com blob URL for a card's file (Copy Link / Open on GitHub).
-    public func githubURL(for card: Card) -> URL? {
-        guard connection?.choice == .github, let repo = activeRepo, repo.kind == .provider, let location = location(of: card) else { return nil }
-        let encoded = location.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? location.path
-        return URL(string: "https://github.com/\(repo.namespace)/\(repo.name)/blob/\(repo.branch)/\(encoded)")
+    /// The provider's browser link for the card in the active repository.
+    public func cardWebURL(for card: Card) -> URL? {
+        guard activeRepo?.kind == .provider, let location = location(of: card) else { return nil }
+        return (source as? any WebLinkingSource)?.webURL(forPath: location.path)
     }
 
     /// Persist a new within-lane order by rewriting each card's `order` frontmatter.

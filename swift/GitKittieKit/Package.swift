@@ -18,11 +18,18 @@ let package = Package(
         .library(name: "AppStoreUpdates", targets: ["AppStoreUpdates"])
     ],
     dependencies: [
-        .package(url: "https://github.com/jpsim/Yams.git", from: "5.1.0")
+        .package(url: "https://github.com/jpsim/Yams.git", from: "5.1.0"),
+        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "master")
     ],
     targets: [
-        .target(name: "GitKittieKit", dependencies: ["Yams"]),
-        .testTarget(name: "GitKittieKitTests", dependencies: ["GitKittieKit", "Yams"]),
+        .target(name: "GitKittieKit", dependencies: [
+            "Yams",
+            .product(name: "GitPontCore", package: "git-pont"),
+            .product(name: "GitPontGitHub", package: "git-pont")
+        ]),
+        .testTarget(name: "GitKittieKitTests", dependencies: [
+            "GitKittieKit", "Yams", .product(name: "GitPontCore", package: "git-pont")
+        ]),
         .target(name: "AppStoreUpdates",
                 swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]),
         .testTarget(name: "AppStoreUpdatesTests", dependencies: ["AppStoreUpdates"],

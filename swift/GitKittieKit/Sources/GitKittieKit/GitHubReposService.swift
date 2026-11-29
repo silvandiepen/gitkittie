@@ -1,4 +1,6 @@
 import Foundation
+import GitPontCore
+import GitPontGitHub
 
 /// A GitHub repository as returned by `GET /user/repos`, reduced to the fields the
 /// "pick a repository" step needs. Snake-case JSON keys are mapped via `CodingKeys`
@@ -53,82 +55,37 @@ public struct GitHubRepo: Decodable, Sendable, Identifiable, Hashable {
     }
 }
 
-/// Lists the signed-in user's repositories. Foundation/URLSession only, mirroring
-/// `GitHubOAuthService`'s shape so it works unchanged on macOS and iOS.
+/// Maps GitPont repositories to the existing macOS repository picker model.
 public struct GitHubReposService: Sendable {
-    private let session: URLSession
-    private let apiBaseURL: URL
-    private let userAgent: String
+    private let provider: GitHubProvider
 
-    public init(
-        session: URLSession = .shared,
-        apiBaseURL: URL = URL(string: "https://api.github.com")!,
-        userAgent: String = "GitKanban"
-    ) {
-        self.session = session
-        self.apiBaseURL = apiBaseURL
-        self.userAgent = userAgent
+    public init(userAgent: String = "GitKanban") {
+        self.init(httpClient: gitHubHTTPClient(userAgent: userAgent))
     }
 
-    /// List the authenticated user's repositories (owner + collaborator + org member).
+    init(httpClient: any HTTPClient) {
+        provider = GitHubProvider(httpClient: httpClient)
+    }
+
     public func listRepositories(token: String) async throws -> [GitHubRepo] {
-        var components = URLComponents(
-            url: apiBaseURL.appendingPathComponent("user/repos"),
-            resolvingAgainstBaseURL: false
+        let now = Date()
+        let connection = GitConnection(
+            id: "repository-picker", instance: .github, accountID: "", accountLogin: "",
+            authMethod: .personalAccessToken, createdAt: now, updatedAt: now
         )
-        components?.queryItems = [
-            URLQueryItem(name: "per_page", value: "100"),
-            URLQueryItem(name: "sort", value: "updated"),
-            URLQueryItem(name: "affiliation", value: "owner,collaborator,organization_member"),
-        ]
-        guard let url = components?.url else {
-            throw GitHubReposError.invalidResponse
-        }
-
-        var repositories: [GitHubRepo] = []
-        var nextURL: URL? = url
-        while let pageURL = nextURL {
-            let (pageRepositories, pageNextURL) = try await repositoryPage(url: pageURL, token: token)
-            repositories.append(contentsOf: pageRepositories)
-            nextURL = pageNextURL
-        }
-        return repositories
-    }
-
-    private func repositoryPage(url: URL, token: String) async throws -> ([GitHubRepo], URL?) {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw GitHubReposError.invalidResponse
-        }
-        guard 200..<300 ~= httpResponse.statusCode else {
-            throw GitHubReposError.requestFailed(status: httpResponse.statusCode)
-        }
-        do {
-            return (
-                try JSONDecoder().decode([GitHubRepo].self, from: data),
-                nextPageURL(from: httpResponse.value(forHTTPHeaderField: "Link"))
+        let context = GitProviderRequestContext(connection: connection, credential: GitCredential(accessToken: token))
+        let repositories = try await provider.repositories(context: context)
+        return try repositories.items.map { repository in
+            let reference = repository.reference
+            guard let cloneURL = reference.cloneHTTPSURL, let defaultBranch = reference.defaultBranch else {
+                throw GitHubReposError.invalidResponse
+            }
+            return GitHubRepo(
+                name: reference.name, fullName: "\(reference.namespace)/\(reference.name)",
+                ownerLogin: reference.namespace, cloneURL: cloneURL, defaultBranch: defaultBranch,
+                isPrivate: repository.isPrivate
             )
-        } catch {
-            throw GitHubReposError.invalidResponse
         }
-    }
-
-    private func nextPageURL(from linkHeader: String?) -> URL? {
-        guard let linkHeader else { return nil }
-        for part in linkHeader.split(separator: ",") {
-            let pieces = part.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            guard pieces.contains("rel=\"next\""), let link = pieces.first else { continue }
-            let trimmed = link.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
-            return URL(string: trimmed)
-        }
-        return nil
     }
 }
 

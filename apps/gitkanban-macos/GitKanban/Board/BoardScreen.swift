@@ -945,9 +945,9 @@ func cardMenu(_ card: Card, model: AppModel) -> some View {
 
     Divider()
     Button("Duplicate", systemImage: "plus.square.on.square") { Task { await model.duplicateCard(card) } }
-    if let url = model.githubURL(for: card) {
+    if let url = model.cardWebURL(for: card) {
         Button("Copy Link", systemImage: "link") { Platform.copy(url.absoluteString) }
-        Button("Open on GitHub", systemImage: "safari") { Platform.open(url) }
+        Button("Open in Browser", systemImage: "safari") { Platform.open(url) }
     }
     // The .md itself, in whatever app opens Markdown. A repository's file is a downloaded copy.
     Button(model.cardFilesAreLocal ? "Open File" : "Open a Copy of the File", systemImage: "doc.text") {
