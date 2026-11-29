@@ -18,3 +18,7 @@ The app requests the first page at most once per minute after a successful load.
 ## Status
 
 The app stays on GitPont master. The Issues integration is a separate commit behind `GITPONT_ISSUES`. Merge [GitPont #13](https://github.com/silvandiepen/git-pont/pull/13), which replaces #12, and advance `swift/GitKanbanKit/Package.resolved` on master. Then remove the matching guards in GitKanbanKit and the macOS app to enable the list, and validate the native flow.
+
+## Rollout
+
+2026-11-29: GitPont #13 merged (697617a, with a fix for pull-request markers whose `merged_at` is null). `Package.resolved` advanced and the `GITPONT_ISSUES` guards removed: the read-only Issues list is on.

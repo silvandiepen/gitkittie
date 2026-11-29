@@ -1,4 +1,3 @@
-#if GITPONT_ISSUES
 import SwiftUI
 import GitKanbanKit
 import GitPontCore
@@ -68,4 +67,3 @@ struct GitHubIssuesSheet: View {
         .task(id: model.activeRepo?.id) { await model.loadGitHubIssues() }
     }
 }
-#endif
