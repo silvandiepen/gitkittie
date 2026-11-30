@@ -1,0 +1,10 @@
+*.xcodeproj/
+__pycache__/
+.venv/
+devices.json
+projects.json
+job-profiles.json
+*.jobs/
+*.restarts.sqlite3*
+pairings.sqlite3*
+HostRuntime/

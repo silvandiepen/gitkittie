@@ -1,0 +1,116 @@
+name: GitKittieTerminal
+options:
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    exactVersion: 1.20.0
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: GitKittie Terminal
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "18"
+settingGroups:
+  TerminalIcons:
+    configs:
+      Debug:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIconDev
+      Release:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+targets:
+  TerminalMac:
+    type: application
+    platform: macOS
+    sources:
+      - Sources
+      - ../../swift/GitKittieUI/Theme.swift
+      - Assets.xcassets
+      - path: HostRuntime
+        type: folder
+        buildPhase: resources
+        optional: true
+    info: &terminalInfo
+      path: TerminalInfo.plist
+      properties:
+        CFBundleDisplayName: GitKittie Terminal
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSLocalNetworkUsageDescription: Find GitKittie Terminal hosts on your local network.
+        NSBonjourServices:
+          - _gkt-terminal._tcp
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: app.hakobs.gitkittie.terminal.sidebar-session
+            UTTypeConformsTo: [public.data]
+          - UTTypeIdentifier: app.hakobs.gitkittie.terminal.sidebar-device
+            UTTypeConformsTo: [public.data]
+    dependencies:
+      - package: SwiftTerm
+    settings:
+      groups: [TerminalIcons]
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.terminal
+        PRODUCT_NAME: GitKittieTerminal
+  TerminalMobile:
+    type: application
+    platform: iOS
+    sources: [Sources, Assets.xcassets]
+    info: *terminalInfo
+    entitlements:
+      path: TerminalMobile.entitlements
+      properties:
+        com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal]
+    dependencies:
+      - package: SwiftTerm
+      - target: TerminalShare
+    settings:
+      groups: [TerminalIcons]
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.terminal
+        PRODUCT_NAME: GitKittieTerminal
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: Scan a one-time Terminal pairing code shown on your Mac.
+  TerminalShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+        excludes: [Info.plist, TerminalShare.entitlements]
+      - Sources/TerminalScreenshotInbox.swift
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Terminal
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+    entitlements:
+      path: ShareExtension/TerminalShare.entitlements
+      properties:
+        com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.terminal.share
+        PRODUCT_NAME: TerminalShare
+        INFOPLIST_KEY_CFBundleDisplayName: Terminal
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+schemes:
+  TerminalMac:
+    build:
+      targets:
+        TerminalMac: all
+  TerminalMobile:
+    build:
+      targets:
+        TerminalMobile: all
