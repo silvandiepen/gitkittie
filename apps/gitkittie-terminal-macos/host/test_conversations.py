@@ -284,6 +284,27 @@ class PagingTests(unittest.TestCase):
         self.assertEqual(first["messages"][0]["id"], "m6:0")
 
 
+    def test_codex_page_recovers_messages_behind_large_tool_results(self):
+        prompt = codex_line({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Earlier question"}]})
+        chat = codex_line({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Latest answer"}]})
+        tool = codex_line({"type": "function_call_output", "output": "x" * (conversations.MAX_SCAN + 1)})
+        write_lines(self.path, [prompt, tool, tool, chat])
+        page = conversations.read_page(self.path, "codex", limit=100)
+        self.assertEqual([m["text"] for m in page["messages"] if m["kind"] == "text"], ["Earlier question", "Latest answer"])
+        self.assertFalse(page["more"])
+
+    def test_forward_scan_marks_more_data_even_when_no_messages_fit_in_the_scan(self):
+        context = json.dumps({"type": "session_meta", "payload": {"context": "x" * (conversations.MAX_SCAN + 1)}})
+        wrote = [context, claude_line("assistant", [{"type": "text", "text": "hello"}], "done")]
+        write_lines(self.path, wrote)
+        first = conversations.read_page(self.path, "claude", after=0)
+        self.assertEqual(first["messages"], [])
+        self.assertTrue(first["more_after"])
+        second = conversations.read_page(self.path, "claude", after=first["end"])
+        self.assertEqual([m["text"] for m in second["messages"]], ["hello"])
+        self.assertFalse(second["more_after"])
+
+
 class LocatingTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

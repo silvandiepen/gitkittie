@@ -143,6 +143,8 @@ def launch_command(choice, search_path, home):
         selection = ["-u", agent.account_variable] if account == agent.account_folder \
             else [f"{agent.account_variable}={home / account}"]
         words = ["env", *selection, agent.command]
+    if tool == "codex":
+        words.append("--no-alt-screen")
     if model is not None:
         words += ["--model", model]
     words += agent.permissions.get(permissions, ())

@@ -56,7 +56,7 @@ def login_command(tool):
 
 
 CODEX_RESUME_SCRIPT = """
-PATH="$1" CODEX_HOME="$2" "$3" resume "$4"
+PATH="$1" CODEX_HOME="$2" "$3" resume "$4" --no-alt-screen
 exec "$5" -l
 """
 

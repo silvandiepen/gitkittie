@@ -104,6 +104,12 @@ A requesting device generates its Terminal credential locally and sends its hash
 
 Use the same authenticated Terminal protocol on LAN TLS and private Tailnet HTTPS. The Tailnet route supports connections away from the local network when both devices are connected to that private network. Keep SSH for setup, administration and scoped acceptance probes. For a user who cannot enroll a phone or host on the Tailnet, a simpler app-managed route remains a separate feasibility question.
 
+## Mac notifications
+
+While the Mac app is running with a window open, each inventory refresh of a paired host compares every session's agent state with the last successful refresh of that host. The Mac posts a system notification when a session's agent moves into waiting for input or needs attention, or goes from working to done. It stays quiet for a session seen for the first time, for a session without a reported agent state, for cached or offline data, when the state is unchanged, and when the app is frontmost with that session open. The title is the session name, the subtitle the host name, and the body names the agent ("is waiting for your answer", "needs attention" or "finished"). No conversation text is included. A newer notification replaces the older one for the same session, and it is removed when the session is opened or the agent starts working again. Two Settings toggles, both on by default, turn needs-you and finished notifications off. The system permission is requested when the first notification would be posted, and a refusal is final. Clicking a notification opens that session. With the last window closed only the local helper keeps being monitored (for Keep Mac Awake), so no notifications arrive until a window is open again. iPhone push needs a server and is a separate task.
+
 ## Development icon
 
 Terminal uses the GitKittie family’s white glyph and offset shadow on a deeper purple tile. The macOS and iOS Debug configurations use a DEV ribbon styled after Tasks. Both Release configurations use the plain icon.
+
+Terminal starts and resumes managed Codex sessions in inline mode so tmux can keep normal scrollback. Codex chat pages use a larger scan budget for tool-heavy journals. Opening a Codex conversation can load up to two earlier pages when the newest page contains little conversational text. The host signals when a forward scan stopped early so the client can continue across ranges with no displayable records.

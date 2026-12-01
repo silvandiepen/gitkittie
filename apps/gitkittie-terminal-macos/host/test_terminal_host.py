@@ -1681,10 +1681,11 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         fixture.write_text(
             '#include <stdio.h>\n#include <stdlib.h>\n'
             'int main(int argc, char **argv) {\n'
-            '  if (argc != 3 || !getenv("CODEX_HOME")) return 1;\n'
+            '  if ((argc != 3 && argc != 4) || !getenv("CODEX_HOME")) return 1;\n'
             '  FILE *marker = fopen("codex-arguments", "w");\n'
             '  if (!marker) return 1;\n'
             '  fprintf(marker, "%s\\n%s\\n%s\\n", argv[1], argv[2], getenv("CODEX_HOME"));\n'
+            '  if (argc == 4) fprintf(marker, "%s\\n", argv[3]);\n'
             '  fclose(marker);\n'
             '  return getchar() == EOF;\n'
             '}\n')
@@ -1725,7 +1726,7 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 200, await response.text())
                 self.assertEqual((await response.json())["state"], "created")
         await self.wait_for(marker)
-        self.assertEqual(marker.read_text().splitlines(), ["resume", thread, str(codex_home.resolve())])
+        self.assertEqual(marker.read_text().splitlines(), ["resume", thread, str(codex_home.resolve()), "--no-alt-screen"])
 
     async def test_home_shell_grant_works_without_a_project_file(self):
         await self.client.close()

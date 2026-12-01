@@ -113,7 +113,7 @@ struct TerminalChatView: View {
                 Button("Retry") { Task { await chat.load() } }
             }
         case .ready:
-            if chat.rows.isEmpty && chat.pending.isEmpty {
+            if chat.rows.isEmpty && chat.pending.isEmpty && !chat.hasOlder {
                 ContentUnavailableView("No Messages Yet", systemImage: "bubble.left")
             } else {
                 transcript

@@ -59,6 +59,8 @@ private struct TerminalStartupSettings: View {
     @AppStorage(Self.reopenKey) private var reopen = false
     @AppStorage(TerminalCommandFolds.preferenceKey) private var collapseCommands = true
     @AppStorage(MacServerMode.reopenAfterCrashKey) private var reopenAfterCrash = false
+    @AppStorage(TerminalNotifications.needsYouKey) private var notifyNeedsYou = true
+    @AppStorage(TerminalNotifications.finishedKey) private var notifyFinished = true
     @Environment(MacServerMode.self) private var serverMode
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var issue: String?
@@ -82,6 +84,13 @@ private struct TerminalStartupSettings: View {
 
             Section("Live Terminal") {
                 Toggle("Collapse Command Output", isOn: $collapseCommands)
+            }
+
+            Section("Notifications") {
+                Toggle("Notify When an Agent Needs You", isOn: $notifyNeedsYou)
+                Toggle("Notify When an Agent Finishes", isOn: $notifyFinished)
+                Text("Notifications name the session, host and agent. They never include conversation text.")
+                    .foregroundStyle(.secondary)
             }
 
             Section("Power") {
@@ -929,6 +938,9 @@ struct TerminalBrowser: View {
             sessionLinkRequest = url
             sessionLinkWork = Task { await openSessionLink(url) }
         }
+        #if os(macOS)
+        .onChange(of: TerminalNotifications.shared.pendingOpen, initial: true) { _, _ in openNotificationTarget() }
+        #endif
         .task(id: stored) {
             restoreInventory()
             while !Task.isCancelled {
@@ -978,6 +990,26 @@ struct TerminalBrowser: View {
         #endif
         return nil
     }
+
+    #if os(macOS)
+    /// Opens the session of a clicked notification once the host's live inventory is known.
+    private func openNotificationTarget() {
+        guard let request = TerminalNotifications.shared.pendingOpen else { return }
+        guard let host = hosts.first(where: { $0.id == request.hostID }) else {
+            TerminalNotifications.shared.pendingOpen = nil
+            return
+        }
+        guard let state = states[host.id], state.problem == nil else { return }
+        TerminalNotifications.shared.pendingOpen = nil
+        guard let session = state.sessions.first(where: { $0.stableIdentity == request.identity }),
+              state.canAttach(to: session) else {
+            problem = "This Terminal session is no longer available on \(host.name)."
+            return
+        }
+        showingFavorites = false
+        select(session, on: host)
+    }
+    #endif
 
     private func openSessionLink(_ url: URL) async {
         defer {
@@ -1516,11 +1548,24 @@ struct TerminalBrowser: View {
                 }
             }
         }
+        #if os(macOS)
+        openNotificationTarget()
+        #endif
         saveInventory()
     }
 
     private func applyInventory(_ inventory: TerminalInventory, hostID id: UUID) {
         let previous = states[id]
+        #if os(macOS)
+        if let host = hosts.first(where: { $0.id == id }) {
+            // Only a previous successful refresh counts: cached or offline sessions carry no live status.
+            let live = previous.flatMap { $0.problem == nil ? $0 : nil }
+            TerminalNotifications.shared.inventoryChanged(
+                on: host,
+                previous: (live?.sessions ?? []).filter { live?.socketErrors[$0.socket] == nil },
+                current: inventory.sessions, selected: selection)
+        }
+        #endif
         let retained = (previous?.sessions ?? []).filter { inventory.errors[$0.socket] != nil }
         let timestamp = Date.now
         deviceStats[id] = inventory.device_stats

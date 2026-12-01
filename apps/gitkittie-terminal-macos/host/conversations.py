@@ -19,6 +19,7 @@ from report_codex_activity import agent_on_terminal, process_details
 DEFAULT_LIMIT = 40
 MAX_LIMIT = 100
 MAX_SCAN = 512 * 1024
+CODEX_MAX_SCAN = 8 * 1024 * 1024
 MAX_LINE = 2 * 1024 * 1024
 CHUNK = 64 * 1024
 MAX_TEXT = 48 * 1024
@@ -431,7 +432,7 @@ def read_page(path, agent, *, before=None, after=None, limit=DEFAULT_LIMIT, stat
             if anchor > size or (anchor > 0 and reader.byte_at(anchor - 1) != b"\n"):
                 raise BadOffset("The conversation changed. Reload it.")
         if after is not None:
-            return _forward(reader, agent, after, limit, stats)
+            return _forward(reader, agent, after, size, limit, stats)
         top = size if before is None else before
         if before is None:
             top = reader.last_newline_end(size)
@@ -440,12 +441,13 @@ def read_page(path, agent, *, before=None, after=None, limit=DEFAULT_LIMIT, stat
 
 def _backward(reader, agent, top, limit, stats):
     pages, count, start = [], 0, top
+    budget = CODEX_MAX_SCAN if agent == "codex" else MAX_SCAN
     for line_start, body, _ in lines_backward(reader, top):
         found = normalise(agent, body, line_start)
         pages.append(found)
         count += len(found)
         start = line_start
-        if count >= limit or top - line_start >= MAX_SCAN:
+        if count >= limit or top - line_start >= budget:
             break
     if stats is not None:
         stats["bytes_read"] = reader.bytes_read
@@ -453,17 +455,18 @@ def _backward(reader, agent, top, limit, stats):
     return {"agent": agent, "messages": messages, "start": start, "end": top, "more": start > 0}
 
 
-def _forward(reader, agent, after, limit, stats):
+def _forward(reader, agent, after, size, limit, stats):
     messages, end = [], after
+    budget = CODEX_MAX_SCAN if agent == "codex" else MAX_SCAN
     for _, body, line_end in lines_forward(reader, after):
         found = normalise(agent, body, end)
         messages.extend(found)
         end = line_end
-        if len(messages) >= limit or end - after >= MAX_SCAN:
+        if len(messages) >= limit or end - after >= budget:
             break
     if stats is not None:
         stats["bytes_read"] = reader.bytes_read
-    return {"agent": agent, "messages": messages, "start": after, "end": end, "more": after > 0}
+    return {"agent": agent, "messages": messages, "start": after, "end": end, "more": after > 0, "more_after": after < end < size}
 
 
 class _Counting:

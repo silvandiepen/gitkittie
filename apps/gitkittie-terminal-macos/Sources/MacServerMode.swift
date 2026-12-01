@@ -9,6 +9,7 @@ final class TerminalMacAppDelegate: NSObject, NSApplicationDelegate {
     let serverMode = MacServerMode()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        TerminalNotifications.shared.activate()
         serverMode.watchForCrash(UserDefaults.standard.bool(forKey: MacServerMode.reopenAfterCrashKey))
         Task { await serverMode.restoreAtLaunch() }
     }

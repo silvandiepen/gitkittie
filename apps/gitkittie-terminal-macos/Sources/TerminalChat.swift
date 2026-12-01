@@ -53,6 +53,8 @@ struct ChatPage: Decodable {
     let end: Int
     /// Older messages exist before `start`.
     let more: Bool
+    /// A scan stopped before the end of the host file. Older hosts omit this field.
+    let more_after: Bool?
 }
 
 /// A message row: a tool call carries the result that answered it.
@@ -243,12 +245,36 @@ struct ChatWindow {
                 phase = .notFound
                 return
             }
-            window.reset(with: page)
+            var initial = ChatWindow()
+            initial.reset(with: page)
+            olderProblem = nil
+            if page.agent == "codex" {
+                do { try await backfillCodexMessages(in: &initial) }
+                catch {
+                    guard !Task.isCancelled else { return }
+                    olderProblem = error.localizedDescription
+                }
+            }
+            guard !Task.isCancelled else { return }
+            window = initial
             agent = page.agent
             phase = .ready
             publish()
         } catch {
             if !Task.isCancelled { phase = .failed(error.localizedDescription) }
+        }
+    }
+
+    private func backfillCodexMessages(in window: inout ChatWindow) async throws {
+        // Codex can write dozens of tool records between two messages. Start with a few
+        // earlier pages so the first view includes context even during a long tool run.
+        for _ in 0..<2 {
+            let messages = window.messages
+            guard messages.lazy.filter({ $0.kind == "text" }).prefix(8).count < 8,
+                  window.hasOlder, let start = window.start,
+                  let page = try await Self.fetch(host: host, session: session, direction: .before(start)),
+                  page.start < start, messages.count + page.messages.count <= ChatWindow.capacity else { return }
+            window.addOlder(page)
         }
     }
 
@@ -314,7 +340,7 @@ struct ChatWindow {
         for _ in 0..<20 {
             do {
                 guard let page = try await Self.fetch(host: host, session: session, direction: .after(from)) else { return }
-                let caughtUp = page.messages.count < Self.pageLimit
+                let caughtUp = page.more_after.map { !$0 } ?? (page.messages.count < Self.pageLimit)
                 let newest = window.messages.last?.id
                 window.addNewer(page, caughtUp: caughtUp)
                 if window.messages.last?.id != newest { arrivals += 1 }
@@ -363,10 +389,15 @@ struct ChatWindow {
         guard var parts = URLComponents(url: host.endpoint("session-conversation"), resolvingAgainstBaseURL: false) else {
             throw TerminalHostError.invalidAddress
         }
+        let limit: Int
+        switch direction {
+        case .after: limit = pageLimit
+        case .newest, .before: limit = session.agentActivity?.name == .codex ? 100 : pageLimit
+        }
         var items = [URLQueryItem(name: "socket", value: session.socket),
                      URLQueryItem(name: "id", value: session.id),
                      URLQueryItem(name: "generation", value: session.generation),
-                     URLQueryItem(name: "limit", value: String(pageLimit))]
+                     URLQueryItem(name: "limit", value: String(limit))]
         switch direction {
         case .newest: break
         case .before(let offset): items.append(URLQueryItem(name: "before", value: String(offset)))
