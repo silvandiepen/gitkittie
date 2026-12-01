@@ -329,13 +329,7 @@ A question with pictures (the option pictures are local files here, sent for you
 `image_path`; the tool itself takes `image_file_name` + `image_base64`):
 
 ```sh
-tasks review create --card FONT-3 --title "Senglea Sans: the l" '{"questions": [{
-  "id": "l", "question": "Which l?", "image_path": "specimen.png",
-  "image_alt": "The word hello set in both forms",
-  "options": [
-    {"id": "tailed", "label": "Tailed l (recommended)", "image_path": "l-tailed.png", "image_alt": "A tailed l"},
-    {"id": "plain", "label": "Plain l", "image_path": "l-plain.png", "image_alt": "A plain l"}
-  ]}]}'
+tasks review create --card FONT-3 --title "Senglea Sans: the l" '{"questions": [{"id": "l", "question": "Which l?", "image_path": "specimen.png", "image_alt": "The word hello set in both forms", "options": [{"id": "tailed", "label": "Tailed l (recommended)", "image_path": "l-tailed.png", "image_alt": "A tailed l"}, {"id": "plain", "label": "Plain l", "image_path": "l-plain.png", "image_alt": "A plain l"}]}]}'
 ```
 
 Files are sent base64-encoded in `items` (`"content_base64": "<base64 of the file>"`, e.g. from

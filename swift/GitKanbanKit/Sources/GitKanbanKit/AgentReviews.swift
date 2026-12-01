@@ -205,8 +205,6 @@ extension AgentBoard {
         out["detail"] = question.detail
         out["image"] = question.image
         out["image_alt"] = question.imageAlt
-        out["image"] = question.image
-        out["image_alt"] = question.imageAlt
         if question.isAnswered {
             out["answer"] = question.answer
             out["answer_labels"] = question.chosen.map(\.label)
@@ -286,13 +284,6 @@ extension AgentBoard {
         public init(file: String, data: Data) { self.file = file; self.data = data }
     }
 
-    /// A picture written into the request's folder for a question or an option to show.
-    public struct ReviewImageFile {
-        public var file: String
-        public var data: Data
-        public init(file: String, data: Data) { self.file = file; self.data = data }
-    }
-
     static func safeFileName(_ raw: String) throws -> String {
         guard raw == raw.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.contains("/"), !raw.contains("\\"), !raw.contains(":"), raw != ".", raw != "..",
@@ -337,7 +328,6 @@ extension AgentBoard {
     /// is submitted. A request holds files to judge, questions to answer, or both.
     public func createReview(request existing: String?, card: String?, title: String?, question: String?, notes: String?,
                              uploads: [ReviewUpload], questions: [Review.NewQuestion] = [], checks: [Review.NewCheck] = [],
-                             images: [ReviewImageFile] = [],
                              images: [ReviewImageFile] = [],
                              notify: ReviewNotify? = nil, options: Review.RequestOptions? = nil,
                              agent: String) async throws -> [String: Any] {
@@ -442,26 +432,6 @@ extension AgentBoard {
             }
         }
         files += imageFiles
-        // Pictures of questions and options: new ones are written next to the files; a name
-        // that was not handed over must already be a file of this request's folder (or one
-        // of its items' files in this call).
-        var imageFiles: [(String, Data)] = []
-        for image in images {
-            guard !image.data.isEmpty else { throw AgentBoardError("The picture \"\(image.file)\" is empty.") }
-            imageFiles.append((try Self.safeFileName(image.file), image.data))
-        }
-        var known = Set((files + imageFiles).map(\.0))
-        var questions = questions
-        for q in questions.indices {
-            if let name = questions[q].image {
-                questions[q].image = try await Self.referencedImage(name, known: &known, folder: current == nil ? nil : requestFolder, source: source, what: "question \"\(questions[q].id)\"")
-            }
-            for o in questions[q].options.indices {
-                guard let name = questions[q].options[o].image else { continue }
-                questions[q].options[o].image = try await Self.referencedImage(name, known: &known, folder: current == nil ? nil : requestFolder, source: source, what: "option \"\(questions[q].options[o].id)\" of question \"\(questions[q].id)\"")
-            }
-        }
-        files += imageFiles
         var text: String
         if let current {
             text = try Review.appendItems(try await source.readText(current.path), items, questions: questions, checks: checks)
@@ -499,20 +469,7 @@ extension AgentBoard {
 
     /// The name of a picture a question or option shows: a plain file name that is handed over
     /// in this call or already in the request's folder.
-    private static func referencedImage(_ raw: String, known: inout Set<String>, folder: String?, source: any BoardSource,
-                                        what: String) async throws -> String {
-        let name = try safeFileName(raw)
-        if known.contains(name) { return name }
-        if let folder, (try? await source.readData(folder + "/" + name)) != nil {
-            known.insert(name)
-            return name
-        }
-        throw AgentBoardError("The picture \"\(name)\" of \(what) is not in the request. Give it as \"image_file_name\" with \"image_base64\", or name a file already in the request's folder.")
-    }
-
-    /// The name of a picture a question or option shows: a plain file name that is handed over
-    /// in this call or already in the request's folder.
-    private static func referencedImage(_ raw: String, known: inout Set<String>, folder: String?, source: any BoardFileSource,
+    private static func referencedImage(_ raw: String, known: inout Set<String>, folder: String?, source: any BoardWritable,
                                         what: String) async throws -> String {
         let name = try safeFileName(raw)
         if known.contains(name) { return name }

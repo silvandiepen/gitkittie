@@ -356,8 +356,13 @@ final class AgentReviewTests: XCTestCase {
             XCTFail("a missing picture is refused")
         } catch is AgentBoardError {}
         XCTAssertFalse(exists("Pets/review/missing"))
-        // Names with folders are refused, and base64 needs a name.
-        XCTAssertThrowsError(try AppModel.agentQuestionWithImages(["id": "q", "question": "Q?", "image_file_name": "../x.png", "image_base64": png.base64EncodedString(), "options": [["id": "a", "label": "A"]]]).question) { _ in }
+        // Names with folders are refused when written, and base64 needs a name.
+        let outside = try AppModel.agentQuestionWithImages(["id": "q", "question": "Q?", "image_file_name": "../x.png", "image_base64": png.base64EncodedString(), "options": [["id": "a", "label": "A"]]])
+        do {
+            _ = try await board.createReview(request: nil, card: nil, title: "Outside", question: nil, notes: nil, uploads: [],
+                                             questions: [outside.question], images: outside.images, agent: "claude")
+            XCTFail("a picture name with folders is refused")
+        } catch is AgentBoardError {}
         XCTAssertThrowsError(try AppModel.agentQuestionWithImages(["id": "q", "question": "Q?", "image_base64": png.base64EncodedString(), "options": [["id": "a", "label": "A"]]]))
         XCTAssertThrowsError(try AppModel.uniqueImages([AgentBoard.ReviewImageFile(file: "a.png", data: png), AgentBoard.ReviewImageFile(file: "a.png", data: Data("other".utf8))]))
     }
