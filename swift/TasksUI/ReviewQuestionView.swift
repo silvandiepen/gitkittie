@@ -113,47 +113,49 @@ struct ReviewQuestionView: View {
     /// ones have a tinted fill.
     private func row(label: String, detail: String?, image: String? = nil, imageAlt: String? = nil, selected: Bool,
                      identifier: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 12) {
-                mark(selected)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(label).font(.body).foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let detail {
-                        Text(MarkdownPage.inline(detail))
-                            .font(.callout).foregroundStyle(.secondary)
+        HStack(alignment: .top, spacing: 0) {
+            Button(action: action) {
+                HStack(alignment: .top, spacing: 12) {
+                    mark(selected)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(label).font(.body).foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
+                        if let detail {
+                            Text(MarkdownPage.inline(detail))
+                                .font(.callout).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
-                if let image {
-                    // A button of its own, over the row's: choosing and enlarging stay apart.
+                .padding(.leading, 14).padding(.trailing, image == nil ? 14 : 8).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .allowsHitTesting(isOpen && !isSaving)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityHint(isOpen ? (single ? "Chooses this answer" : "Adds or removes this answer") : "")
+            .accessibilityIdentifier(identifier)
+            if let image {
+                // A button of its own beside the choice: enlarging never chooses.
+                Button { enlarged = EnlargedImage(file: image, label: imageAlt ?? label) } label: {
                     ReviewImage(request: request, file: image, maxPixel: 480)
                         .frame(width: 96, height: 96)
                         .background(Theme.window, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.stroke))
-                        .contentShape(Rectangle())
-                        .onTapGesture { enlarged = EnlargedImage(file: image, label: imageAlt ?? label) }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(imageAlt ?? label)
-                        .accessibilityAddTraits([.isImage, .isButton])
-                        .accessibilityAction(named: "Enlarge") { enlarged = EnlargedImage(file: image, label: imageAlt ?? label) }
-                        .accessibilityIdentifier("\(identifier)-image")
                 }
+                .buttonStyle(.plain)
+                .padding(.trailing, 14).padding(.vertical, 12)
+                .accessibilityLabel(imageAlt ?? label)
+                .accessibilityHint("Enlarges the picture")
+                .accessibilityIdentifier("\(identifier)-image")
             }
-            .padding(.horizontal, 14).padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         // An explicit rectangle: a plain colour fills the button's own rounded shape on iOS 26.
         .background(Rectangle().fill(selected ? Theme.accent.opacity(0.16) : Color.clear))
-        .allowsHitTesting(isOpen && !isSaving)
         .opacity(!isOpen && !selected ? 0.6 : 1)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(isOpen ? (single ? "Chooses this answer" : "Adds or removes this answer") : "")
-        .accessibilityIdentifier(identifier)
     }
 
     private func mark(_ selected: Bool) -> some View {

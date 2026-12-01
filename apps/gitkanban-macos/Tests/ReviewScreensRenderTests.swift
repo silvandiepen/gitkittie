@@ -146,7 +146,32 @@ final class ReviewScreensRenderTests: XCTestCase {
           - { id: red, file: red.png, status: pending }
         ---
         """)
-        for (path, color) in [("Tasks/Pets/review/PETS-1-site/hero.png", NSColor.orange), ("Tasks/Pets/review/PETS-1-site/badge.png", .systemBlue),
+        try write("Tasks/Pets/review/PETS-5-letters/review.md", """
+        ---
+        config: review
+        id: PETS-5-letters
+        title: Which l?
+        requested_by: claude
+        requested_at: 2026-11-27T13:00:00Z
+        questions:
+          - id: l
+            question: Which l fits Senglea Sans?
+            detail: |
+              Compare both against the specimen.
+
+              ![The specimen in the detail](specimen.png)
+            image: specimen.png
+            image_alt: Specimen of the word hello
+            select: one
+            options:
+              - { id: tailed, label: Tailed l (recommended), detail: Distinguishes l from I., image: l-tailed.png, image_alt: A tailed l }
+              - { id: plain, label: Plain l, detail: Calmer texture., image: l-plain.png, image_alt: A plain l }
+            answer: []
+        ---
+        """)
+        for (path, color) in [("Tasks/Pets/review/PETS-5-letters/specimen.png", NSColor.systemIndigo), ("Tasks/Pets/review/PETS-5-letters/l-tailed.png", .systemOrange),
+                              ("Tasks/Pets/review/PETS-5-letters/l-plain.png", .systemGreen),
+                              ("Tasks/Pets/review/PETS-1-site/hero.png", NSColor.orange), ("Tasks/Pets/review/PETS-1-site/badge.png", .systemBlue),
                               ("Tasks/Pets/review/PETS-4-copy/copy.png", .brown), ("Tasks/Farm/review/FARM-2-barn/red.png", .red)] {
             try Self.png(color).write(to: root.appendingPathComponent(path))
         }
@@ -216,6 +241,43 @@ final class ReviewScreensRenderTests: XCTestCase {
         let window = host(model)
         settle(window)
         save(window, "mac-4-everyone-read-only")
+    }
+
+    /// A question with a picture and pictures on its options: the pictures load from the
+    /// request's folder, the same ones the Markdown in its detail points at.
+    func testAQuestionWithPictures() async throws {
+        let model = try await openModel()
+        let letters = try XCTUnwrap(model.reviewInbox.flatMap(\.requests).first { $0.id == "PETS-5-letters" })
+        let question = try XCTUnwrap(letters.questions.first)
+        XCTAssertEqual(question.image, "specimen.png")
+        XCTAssertEqual(question.options.map(\.image), ["l-tailed.png", "l-plain.png"])
+        XCTAssertEqual(question.options[0].imageAlt, "A tailed l")
+        let data = await model.assetData(letters, file: "l-tailed.png")
+        XCTAssertNotNil(data, "the request's folder serves the picture")
+        // A window that is never shown does not run SwiftUI's `.task`, so the pictures are
+        // loaded the way the views load them, into the cache they draw from.
+        for (file, pixels) in [("specimen.png", 1400), ("specimen.png", 1200), ("l-tailed.png", 480), ("l-plain.png", 480)] {
+            let loaded = await ReviewImageCache.load(model, letters, file: file, maxPixel: pixels)
+            XCTAssertNotNil(loaded, "\(file) loads from the request's folder")
+        }
+        // The question as the form draws it, in a window of its own (the list around it is drawn
+        // as white boxes offscreen).
+        let view = NSHostingView(rootView: ScrollView {
+            ReviewQuestionView(request: letters, question: question) { _, _, _ in true }
+                .padding(24)
+        }
+        .environment(model)
+        .frame(width: 760, height: 900)
+        .tint(Theme.accent)
+        .background(Theme.window)
+        .preferredColorScheme(.dark))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 900),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        windows.append(window)
+        settle(window, seconds: 3)
+        save(window, "mac-7-question-pictures")
     }
 
     /// A browser check in the request: the sizes × appearance grid, progress, what failed.
