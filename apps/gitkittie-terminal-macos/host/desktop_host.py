@@ -4,11 +4,15 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
+import signal
 import socket
 import sqlite3
 import stat
 import subprocess
 import sys
+import threading
+import time
 
 import psutil
 
@@ -19,6 +23,7 @@ from terminal_pairing import PairingStore, SessionAccess, certificate_pin
 LOCAL_PORT = 47842
 LAN_PORT = 47843
 RELAY_PORT = 47845
+NOTE_EXIT_STATUS = 0x04000000  # Darwin sys/event.h NOTE_EXITSTATUS
 LOCAL_NAME = "This Mac"
 PREVIOUS_TMUX_CONFIG = (
     'set -g status off\n'
@@ -118,7 +123,53 @@ class DesktopState:
                      "--port", str(LAN_PORT), "--tls-certificate", str(self.certificate), "--tls-key", str(self.key)]
         else:
             args += ["--port", str(LOCAL_PORT)]
-        run_host(args)
+        boot_id = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                                          text=True, timeout=5).strip() if sys.platform == "darwin" else None
+        run_host(args, boot_id=boot_id)
+
+
+def wait_for_exit(pid, *, status=False):
+    queue = select.kqueue()
+    try:
+        flags = select.KQ_NOTE_EXIT | (NOTE_EXIT_STATUS if status else 0)
+        event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=flags)
+        queue.control([event], 0, 0)
+        ended, = queue.control(None, 1)
+        return ended.data if ended.fflags & NOTE_EXIT_STATUS else None
+    finally:
+        queue.close()
+
+
+def stop_when_app_exits(pid):
+    try:
+        wait_for_exit(pid)
+    except ProcessLookupError:
+        pass
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def reopen_after_crash(state, pid):
+    executable = Path(psutil.Process(pid).exe())
+    bundle = executable.parents[2]
+    if bundle.suffix != ".app" or executable.parent != bundle / "Contents/MacOS":
+        raise ValueError("Crash recovery needs to run from the Terminal app.")
+    status = wait_for_exit(pid, status=True)
+    failures = {signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGSEGV, signal.SIGTRAP}
+    if status is None or not os.WIFSIGNALED(status) or os.WTERMSIG(status) not in failures:
+        return
+    last_reopen = state.root / "last-crash-reopen"
+    now = time.time()
+    if last_reopen.exists() and 0 <= now - float(last_reopen.read_text()) < 90:
+        return
+    last_reopen.write_text(str(now))
+    # Let the old helper release its local listener before the app starts.
+    for _ in range(20):
+        try:
+            with socket.create_connection(("127.0.0.1", LOCAL_PORT), timeout=0.15):
+                time.sleep(0.15)
+        except OSError:
+            break
+    subprocess.run(["/usr/bin/open", "-a", str(bundle)], check=True, timeout=10)
 
 
 def main():
@@ -131,18 +182,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--network", action="store_true")
+    parser.add_argument("--app-pid", type=int)
     parser.add_argument("--device", default="Paired device")
     parser.add_argument("--device-id")
     parser.add_argument("--access", choices=("input", "close", "restart"))
     parser.add_argument("--invite-url", help="HTTPS URL of a private reverse proxy")
-    parser.add_argument("operation", choices=("prepare", "serve", "invite", "devices", "revoke", "session-access"))
+    parser.add_argument("operation", choices=("prepare", "serve", "invite", "devices", "revoke", "session-access", "watch-app"))
     args = parser.parse_args()
     try:
         state = DesktopState(args.state)
         if args.operation == "prepare":
             print(json.dumps(state.ready(args.network)))
             return
+        if args.app_pid is not None and (sys.platform != "darwin" or args.app_pid != os.getppid()):
+            raise ValueError("The desktop helper must be started by its Terminal app.")
+        if args.operation == "watch-app":
+            if args.app_pid is None:
+                raise ValueError("Crash recovery needs its Terminal process ID.")
+            reopen_after_crash(state, args.app_pid)
+            return
         if args.operation == "serve":
+            if args.app_pid is not None:
+                threading.Thread(target=stop_when_app_exits, args=(args.app_pid,), daemon=True).start()
             state.serve(state.ready(args.network))
             return
         store = PairingStore(state.pairings)
@@ -167,7 +228,7 @@ def main():
                 print_devices(store)
         finally:
             store.close()
-    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError, psutil.NoSuchProcess) as error:
         parser.error(str(error))
 
 

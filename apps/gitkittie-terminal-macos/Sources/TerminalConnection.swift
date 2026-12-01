@@ -36,6 +36,8 @@ struct TerminalAttachmentRecovery {
     @ObservationIgnored private var writer: Task<Bool, Never>?
     @ObservationIgnored private var livenessProbe: UUID?
     @ObservationIgnored private var revision = -1
+    /// Asks the rendering terminal whether its program accepts a bracketed paste; set by the renderer.
+    @ObservationIgnored var acceptsBracketedPaste: (() -> Bool)?
     @ObservationIgnored private var columns = 80
     @ObservationIgnored private var rows = 24
 

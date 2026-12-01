@@ -30,6 +30,8 @@ On Mac, drag over text and choose **Copy** or press Command–C to copy it to th
 
 When the agent reports subagents, the sidebar and session show the count. Expand the sidebar row to see each reported subagent and its state, or open the list from the count in the session. Subagents run inside the parent agent and appear as separate terminal tabs only if they have their own terminal sessions.
 
+Sessions running Claude Code or Codex get a **Terminal / Chat** switch. Chat shows the conversation as scrollable messages, loads older messages on demand as you scroll up, and lets you select and copy text. The terminal stays connected underneath, so switching back to Terminal shows the live session, and prompts and menus stay there.
+
 ### Sessions already running at first connection
 
 | What the host exposes | Expected experience |

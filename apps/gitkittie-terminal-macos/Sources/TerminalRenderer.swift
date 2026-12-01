@@ -37,20 +37,51 @@ struct ITermScreenCapture: View {
 final class TerminalRendererDelegate: NSObject, @preconcurrency TerminalViewDelegate {
     let connection: TerminalConnection
     var hadControl = false
+    var hiddenByChat = false
+    var commandFolds: TerminalCommandFolds?
+    var collapseCommands = false
+    private weak var terminalView: RemoteTerminalView?
+    private var foldUpdate: Task<Void, Never>?
     #if os(iOS)
     var onPinch: ((CGFloat) -> Void)?
+    var onHistoryDrag: ((TerminalHistoryDrag) -> Void)?
+    private var didStartHistoryDrag = false
+    var mobileInput: MobileTerminalInput?
+    static let wheelGesture = "terminal-wheel"
+    private var wheelLastY: CGFloat = 0
+    private var wheelRemainder: CGFloat = 0
+    private var wheelPoint = CGPoint.zero
+    private var wheelVelocity: CGFloat = 0
+    private var wheelMomentum: CADisplayLink?
     #endif
     private var signInLinkUpdate: Task<Void, Never>?
 
     init(connection: TerminalConnection) { self.connection = connection }
 
-    func bind(to terminal: TerminalView, signIn: Bool = false) {
+    func bind(to terminal: RemoteTerminalView, signIn: Bool = false) {
+        terminalView = terminal
         terminal.getTerminal().setCursorStyle(.steadyBlock)
         terminal.terminalDelegate = self
+        connection.acceptsBracketedPaste = { [weak terminal] in terminal?.getTerminal().bracketedPasteMode == true }
         connection.render { [weak terminal, weak self] data in
             guard let terminal else { return }
             terminal.feed(byteArray: Array(data)[...])
             if signIn { self?.refreshSignInLink(terminal) }
+            self?.scheduleCommandFolds()
+            #if os(iOS)
+            self?.mobileInput?.refreshChoices()
+            #endif
+        }
+    }
+
+    func scheduleCommandFolds() {
+        guard foldUpdate == nil, let commandFolds, collapseCommands || commandFolds.layout != nil else { return }
+        foldUpdate = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(16))
+            guard let self else { return }
+            foldUpdate = nil
+            guard let terminalView else { return }
+            commandFolds.update(from: terminalView, enabled: collapseCommands)
         }
     }
 
@@ -82,12 +113,21 @@ final class TerminalRendererDelegate: NSObject, @preconcurrency TerminalViewDele
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) { connection.type(Data(data)) }
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        scheduleCommandFolds()
         Task { connection.resize(columns: newCols, rows: newRows) }
+        #if os(iOS)
+        mobileInput?.refreshChoices()
+        #endif
     }
     func setTerminalTitle(source: TerminalView, title: String) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-    func scrolled(source: TerminalView, position: Double) {}
-    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func scrolled(source: TerminalView, position: Double) {
+        scheduleCommandFolds()
+        #if os(iOS)
+        mobileInput?.refreshChoices()
+        #endif
+    }
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) { scheduleCommandFolds() }
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
         guard let url = RemoteTerminalView.webURL(link) else { return }
         #if os(macOS)
@@ -187,6 +227,28 @@ final class RemoteTerminalView: TerminalView {
     #else
     override var canBecomeFirstResponder: Bool { pasteAllowed && super.canBecomeFirstResponder }
 
+    /// The terminal program follows the mouse and this device may type, so a wheel step reaches the program.
+    var reportsWheel: Bool { allowMouseReporting && getTerminal().mouseMode != .off }
+
+    /// Sends a vertical finger movement to the terminal program as wheel steps, one per text row,
+    /// the way the Mac sends a trackpad scroll. Returns false when the program is not following the mouse.
+    func sendWheel(points: CGFloat, at point: CGPoint, remainder: inout CGFloat) -> Bool {
+        let terminal = getTerminal()
+        guard reportsWheel, let size = cellSizeInPixels(source: terminal), size.width > 0, size.height > 0 else { return false }
+        let scale = window?.contentScaleFactor ?? 1
+        let rowHeight = CGFloat(size.height) / scale
+        remainder += points
+        let rows = Int(remainder / rowHeight)
+        remainder -= CGFloat(rows) * rowHeight
+        guard rows != 0 else { return true }
+        let column = max(0, min(terminal.cols - 1, Int(point.x * scale / CGFloat(size.width))))
+        let row = max(0, min(terminal.rows - 1, Int((point.y - contentOffset.y) * scale / CGFloat(size.height))))
+        // Moving the finger down reveals older output, which is the wheel turning up.
+        let flags = terminal.encodeButton(button: rows > 0 ? 4 : 5, release: false, shift: false, meta: false, control: false)
+        for _ in 0..<min(abs(rows), 40) { terminal.sendEvent(buttonFlags: flags, x: column, y: row) }
+        return true
+    }
+
     func sendPaste(_ text: String) {
         let mode = getTerminal().bracketedPasteMode
         let payload = mode ? "\u{1b}[200~\(text)\u{1b}[201~" : text
@@ -225,8 +287,84 @@ final class RemoteTerminalView: TerminalView {
 extension TerminalRendererDelegate: UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer is UIPinchGestureRecognizer { return onPinch != nil }
+        if let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            guard let view = pan.view as? RemoteTerminalView else { return false }
+            let motion = pan.translation(in: view.window)
+            if pan.name == Self.wheelGesture { return view.reportsWheel && abs(motion.y) > abs(motion.x) }
+            // A program that follows the mouse scrolls its own view. Host history is for the others.
+            guard onHistoryDrag != nil, !view.reportsWheel else { return false }
+            let needsHostHistory = !view.canScroll || view.scrollPosition <= 0
+            return needsHostHistory && motion.y > abs(motion.x)
+        }
         guard let view = gestureRecognizer.view as? RemoteTerminalView else { return false }
         return view.webLink(at: gestureRecognizer.location(in: view)) != nil
+    }
+
+    func gestureRecognizer(_ gesture: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        // The wheel and history drags never begin for the same touch, so neither waits for the other.
+        gesture is UIPanGestureRecognizer && other is UIPanGestureRecognizer && gesture.view === other.view
+            && (other.delegate as AnyObject?) !== self
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        stopWheelMomentum()
+        return true
+    }
+
+    @objc func scrollProgram(_ gesture: UIPanGestureRecognizer) {
+        guard let view = gesture.view as? RemoteTerminalView else { return }
+        switch gesture.state {
+        case .began:
+            stopWheelMomentum()
+            wheelLastY = 0
+            wheelRemainder = 0
+        case .changed:
+            let y = gesture.translation(in: view).y
+            wheelPoint = gesture.location(in: view)
+            _ = view.sendWheel(points: y - wheelLastY, at: wheelPoint, remainder: &wheelRemainder)
+            wheelLastY = y
+        case .ended:
+            wheelVelocity = gesture.velocity(in: view).y
+            guard abs(wheelVelocity) > 150 else { return }
+            let momentum = CADisplayLink(target: self, selector: #selector(coastWheel(_:)))
+            momentum.add(to: .main, forMode: .common)
+            wheelMomentum = momentum
+        default:
+            break
+        }
+    }
+
+    @objc private func coastWheel(_ link: CADisplayLink) {
+        let interval = link.targetTimestamp - link.timestamp
+        guard let terminalView, abs(wheelVelocity) > 40,
+              terminalView.sendWheel(points: wheelVelocity * interval, at: wheelPoint, remainder: &wheelRemainder) else {
+            stopWheelMomentum()
+            return
+        }
+        // The deceleration of a system scroll view.
+        wheelVelocity *= pow(0.998, interval * 1000)
+    }
+
+    private func stopWheelMomentum() {
+        wheelMomentum?.invalidate()
+        wheelMomentum = nil
+    }
+
+    @objc func dragIntoHistory(_ gesture: UIPanGestureRecognizer) {
+        let distance = max(0, gesture.translation(in: gesture.view?.window).y)
+        switch gesture.state {
+        case .changed:
+            guard didStartHistoryDrag || distance >= 12 else { return }
+            didStartHistoryDrag = true
+            onHistoryDrag?(TerminalHistoryDrag(distance: distance, isDragging: true))
+        case .ended, .cancelled:
+            guard didStartHistoryDrag else { return }
+            didStartHistoryDrag = false
+            onHistoryDrag?(TerminalHistoryDrag(distance: distance, isDragging: false))
+        default:
+            break
+        }
     }
 
     @objc func zoom(_ gesture: UIPinchGestureRecognizer) {
@@ -271,6 +409,10 @@ struct TerminalRenderer: NSViewRepresentable {
     let nativePaste: ((String) -> Void)?
     var signIn = false
     var fontSize = TerminalTextSize.standard
+    let commandFolds: TerminalCommandFolds
+    let collapseCommands: Bool
+    /// The chat covers the terminal, so keyboard focus belongs to the chat composer.
+    var chatShown = false
     func makeCoordinator() -> TerminalRendererDelegate { TerminalRendererDelegate(connection: connection) }
     func makeNSView(context: Context) -> RemoteTerminalView {
         let terminal = RemoteTerminalView(frame: .zero)
@@ -292,10 +434,18 @@ struct TerminalRenderer: NSViewRepresentable {
         view.nativePaste = nativePaste
         view.pasteAllowed = hasControl
         view.allowMouseReporting = nativePaste == nil && hasControl
-        if hasControl && !context.coordinator.hadControl {
+        // While the chat is shown the composer owns the keyboard; coming back gives it to the terminal.
+        let wasHiddenByChat = context.coordinator.hiddenByChat
+        context.coordinator.hiddenByChat = chatShown
+        if chatShown {
+            if view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
+        } else if hasControl && (!context.coordinator.hadControl || wasHiddenByChat) {
             view.window?.makeFirstResponder(view)
         }
         context.coordinator.hadControl = hasControl
+        context.coordinator.commandFolds = commandFolds
+        context.coordinator.collapseCommands = collapseCommands
+        context.coordinator.scheduleCommandFolds()
     }
 }
 #else
@@ -304,8 +454,12 @@ struct TerminalRenderer: UIViewRepresentable {
     let nativePaste: ((String) -> Void)?
     var signIn = false
     var fontSize = TerminalTextSize.standard
+    let commandFolds: TerminalCommandFolds
+    let collapseCommands: Bool
     let mobileInput: MobileTerminalInput
+    let isShowingHistory: Bool
     let onPinch: ((CGFloat) -> Void)?
+    let onHistoryDrag: ((TerminalHistoryDrag) -> Void)?
     func makeCoordinator() -> TerminalRendererDelegate { TerminalRendererDelegate(connection: connection) }
     func makeUIView(context: Context) -> RemoteTerminalView {
         let terminal = RemoteTerminalView(frame: .zero)
@@ -316,6 +470,7 @@ struct TerminalRenderer: UIViewRepresentable {
         terminal.nativePaste = nativePaste
         terminal.allowMouseReporting = nativePaste == nil && connection.youControl
         mobileInput.bind(terminal)
+        context.coordinator.mobileInput = mobileInput
         context.coordinator.bind(to: terminal, signIn: signIn)
         terminal.installLinkTap(delegate: context.coordinator)
         terminal.accessibilityIdentifier = "terminal-surface"
@@ -323,26 +478,46 @@ struct TerminalRenderer: UIViewRepresentable {
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(TerminalRendererDelegate.zoom(_:)))
         pinch.delegate = context.coordinator
         terminal.addGestureRecognizer(pinch)
+        let history = UIPanGestureRecognizer(target: context.coordinator,
+                                             action: #selector(TerminalRendererDelegate.dragIntoHistory(_:)))
+        history.delegate = context.coordinator
+        history.maximumNumberOfTouches = 1
+        history.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        terminal.addGestureRecognizer(history)
+        terminal.panGestureRecognizer.require(toFail: history)
+        let wheel = UIPanGestureRecognizer(target: context.coordinator,
+                                           action: #selector(TerminalRendererDelegate.scrollProgram(_:)))
+        wheel.name = TerminalRendererDelegate.wheelGesture
+        wheel.delegate = context.coordinator
+        wheel.maximumNumberOfTouches = 1
+        // A trackpad or mouse wheel connected to an iPad scrolls the same way.
+        wheel.allowedScrollTypesMask = .all
+        terminal.addGestureRecognizer(wheel)
+        terminal.panGestureRecognizer.require(toFail: wheel)
         return terminal
     }
     func updateUIView(_ view: RemoteTerminalView, context: Context) {
         context.coordinator.onPinch = onPinch
+        context.coordinator.onHistoryDrag = onHistoryDrag
         let size = CGFloat(TerminalTextSize.clamped(fontSize))
         if view.font.pointSize != size {
             view.font = .monospacedSystemFont(ofSize: size, weight: .regular)
         }
-        let hasControl = connection.youControl
+        let acceptsInput = connection.youControl && !isShowingHistory
         view.nativePaste = nativePaste
-        view.pasteAllowed = hasControl
-        view.allowMouseReporting = nativePaste == nil && hasControl
-        if hasControl != context.coordinator.hadControl {
+        view.pasteAllowed = acceptsInput
+        view.allowMouseReporting = nativePaste == nil && acceptsInput
+        if acceptsInput != context.coordinator.hadControl {
             Task { @MainActor [weak view] in
-                guard let view, connection.youControl == hasControl else { return }
-                if hasControl { view.becomeFirstResponder() }
-                else if view.isFirstResponder { view.resignFirstResponder() }
+                guard let view, view.pasteAllowed == acceptsInput else { return }
+                if acceptsInput { _ = view.becomeFirstResponder() }
+                else if view.isFirstResponder { _ = view.resignFirstResponder() }
             }
         }
-        context.coordinator.hadControl = hasControl
+        context.coordinator.hadControl = acceptsInput
+        context.coordinator.commandFolds = commandFolds
+        context.coordinator.collapseCommands = collapseCommands
+        context.coordinator.scheduleCommandFolds()
     }
 }
 #endif

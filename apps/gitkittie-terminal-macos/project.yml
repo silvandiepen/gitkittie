@@ -13,7 +13,7 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_CFBundleDisplayName: GitKittie Terminal
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "18"
+    CURRENT_PROJECT_VERSION: "21"
 settingGroups:
   TerminalIcons:
     configs:
@@ -39,6 +39,9 @@ targets:
         CFBundleDisplayName: GitKittie Terminal
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleURLTypes:
+          - CFBundleURLName: app.hakobs.gitkittie.terminal.session
+            CFBundleURLSchemes: [gitkittie-terminal]
         NSLocalNetworkUsageDescription: Find GitKittie Terminal hosts on your local network.
         NSBonjourServices:
           - _gkt-terminal._tcp

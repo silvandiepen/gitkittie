@@ -173,7 +173,7 @@ terminal_host="$HOME/Applications/GitKittie Terminal.app/Contents/Resources/Host
 "$terminal_host" agent-activity --launch-codex
 ```
 
-For Claude Code in tmux, generate entries with `python3 host/report_codex_activity.py --agent claude --print-hooks` and merge them into Claude Code’s hook settings. Claude reports working, idle, done, needs attention, and subagent activity. The Working badge expires after two minutes without another event because an interruption can skip Claude’s Stop hook. [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+For Claude Code in tmux, the **Agent Setup** sheet in the app can turn on the Claude activity hooks for each account. To merge them by hand instead, generate entries with `python3 host/report_codex_activity.py --agent claude --print-hooks` and merge them into Claude Code’s hook settings. The Claude set now also includes `PreToolUse` and `PostToolUse` hooks with the matcher `Agent`, which report the subagent task and model. Claude reports working, idle, done, needs attention, and subagent activity. The Working badge expires after two minutes without another event because an interruption can skip Claude’s Stop hook. [Claude Code hooks](https://code.claude.com/docs/en/hooks)
 
 ## Delegated command jobs
 

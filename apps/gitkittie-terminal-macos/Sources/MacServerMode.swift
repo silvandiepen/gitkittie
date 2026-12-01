@@ -9,7 +9,8 @@ final class TerminalMacAppDelegate: NSObject, NSApplicationDelegate {
     let serverMode = MacServerMode()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Task { await serverMode.restore() }
+        serverMode.watchForCrash(UserDefaults.standard.bool(forKey: MacServerMode.reopenAfterCrashKey))
+        Task { await serverMode.restoreAtLaunch() }
     }
 
     func applicationWillTerminate(_ notification: Notification) { serverMode.stopOnQuit() }
@@ -64,13 +65,28 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
     private(set) var incomingRequest: MacPairingRequest?
     private var advertisement: NetService?
     private var process: Process?
+    private var serviceReadyAt: ContinuousClock.Instant?
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryAttempts = 0
+    private var quitting = false
+    private var crashWatcher: Process?
+    private(set) var crashWatchProblem: String?
     private var pairingMonitor: Task<Void, Never>?
 
+    let agentSleepPrevention = MacAgentSleepPrevention()
+    private(set) var keepAwakeForAgents = UserDefaults.standard.bool(forKey: keepAwakeKey)
+
+    private static let keepAwakeKey = "terminal.keepAwakeForAgents"
     private static let enabledKey = "terminal.serverModeEnabled"
+    static let reopenAfterCrashKey = "terminal.reopenAfterCrash"
     private static let storage = URL.applicationSupportDirectory
         .appending(path: "GitKittieTerminal/Server", directoryHint: .isDirectory)
 
     var available: Bool { Self.executable != nil }
+
+    static func manages(_ host: TerminalHost) -> Bool {
+        host.url.absoluteString == "http://127.0.0.1:47842"
+    }
 
     private static var executable: URL? {
         guard let url = Bundle.main.url(forResource: "terminal-host", withExtension: nil, subdirectory: "HostRuntime"),
@@ -78,13 +94,34 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
         return url
     }
 
+    func restoreAtLaunch() async {
+        await restore()
+        await retryMissingService()
+    }
+
+    private func retryMissingService() async {
+        for delay in [2, 5] {
+            guard available, !quitting, profile == nil else { return }
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            guard !quitting, profile == nil else { return }
+            if !busy { await restore() }
+        }
+    }
+
     func restore() async {
-        guard available else { return }
-        await change(enabled: UserDefaults.standard.bool(forKey: Self.enabledKey))
+        guard available, !busy, !quitting else { return }
+        let wantsNetwork = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        await change(enabled: wantsNetwork)
+        if wantsNetwork, profile == nil, let networkProblem = problem {
+            await change(enabled: false)
+            UserDefaults.standard.set(true, forKey: Self.enabledKey)
+            if profile != nil { discoveryProblem = networkProblem }
+        }
     }
 
     func change(enabled requested: Bool) async {
-        guard !busy else { return }
+        guard !busy, !quitting else { return }
         busy = true
         problem = nil
         defer { busy = false }
@@ -92,7 +129,10 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
         do {
             let data = try await Self.run("prepare", network: requested)
             let updated = try JSONDecoder().decode(MacServerProfile.self, from: data)
+            guard !quitting else { return }
             try await stop()
+            profile = nil
+            guard !quitting else { return }
             let service = try Self.command("serve", network: requested)
             let log = Self.storage.appending(path: "host.log")
             _ = FileManager.default.createFile(atPath: log.path, contents: nil,
@@ -106,15 +146,22 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             service.terminationHandler = { [weak self] stopped in
                 Task { @MainActor [weak self] in
                     guard let self, self.process === stopped else { return }
+                    let readyAt = self.serviceReadyAt
                     self.stopAdvertising()
                     self.stopPairingMonitor()
+                    self.agentSleepPrevention.stop()
                     self.process = nil
+                    self.profile = nil
+                    self.serviceReadyAt = nil
                     self.enabled = false
                     self.problem = self.startFailure()
+                    if let readyAt { self.recoverAfterUnexpectedExit(readyAt: readyAt) }
                 }
             }
             try await waitForLocalHost(updated, service: service)
+            serviceReadyAt = .now
             profile = updated
+            monitorAgentSleep()
             enabled = requested
             UserDefaults.standard.set(requested, forKey: Self.enabledKey)
             if let name = updated.lan_name, let url = updated.lan_url, let port = url.port {
@@ -124,6 +171,18 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             await refreshRemoteAddress()
         } catch {
             problem = error.localizedDescription
+        }
+    }
+
+    private func recoverAfterUnexpectedExit(readyAt: ContinuousClock.Instant) {
+        guard !quitting, recoveryTask == nil else { return }
+        if readyAt.duration(to: .now) >= .seconds(60) { recoveryAttempts = 0 }
+        guard recoveryAttempts < 2 else { return }
+        recoveryAttempts += 1
+        recoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { recoveryTask = nil }
+            await retryMissingService()
         }
     }
 
@@ -249,17 +308,71 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
         }
     }
 
+    func watchForCrash(_ enabled: Bool) {
+        guard enabled else {
+            let previous = crashWatcher
+            crashWatcher = nil
+            if let previous, previous.isRunning { previous.terminate() }
+            crashWatchProblem = nil
+            return
+        }
+        guard crashWatcher == nil else { return }
+        do {
+            let watcher = try Self.command("watch-app", network: false)
+            watcher.terminationHandler = { [weak self] stopped in
+                Task { @MainActor [weak self] in
+                    guard let self, self.crashWatcher === stopped else { return }
+                    self.crashWatcher = nil
+                    self.crashWatchProblem = "Terminal couldn’t monitor this app for crashes."
+                }
+            }
+            try watcher.run()
+            crashWatcher = watcher
+            crashWatchProblem = nil
+        } catch {
+            crashWatchProblem = error.localizedDescription
+        }
+    }
+
+    func setKeepAwakeForAgents(_ enabled: Bool) {
+        keepAwakeForAgents = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.keepAwakeKey)
+        monitorAgentSleep()
+    }
+
+    private func monitorAgentSleep() {
+        guard keepAwakeForAgents, let profile,
+              let host = try? TerminalHost(name: profile.name, address: profile.address) else {
+            agentSleepPrevention.stop()
+            return
+        }
+        var request = authorizedRequest(host.endpoint("sessions"), profile: profile)
+        request.timeoutInterval = 3
+        agentSleepPrevention.start {
+            guard let inventory: TerminalInventory = try? await TerminalHTTP.fetch(request, on: host) else { return false }
+            return inventory.sessions.contains {
+                $0.agent_state == TerminalAgentState.running.rawValue || ($0.subagents_working ?? 0) > 0
+            }
+        }
+    }
+
     func stopOnQuit() {
+        quitting = true
+        recoveryTask?.cancel()
+        agentSleepPrevention.stop()
+        watchForCrash(false)
         stopAdvertising()
         stopPairingMonitor()
         if let process, process.isRunning { process.terminate() }
     }
 
     private func stop() async throws {
+        agentSleepPrevention.stop()
         stopAdvertising()
         stopPairingMonitor()
         guard let previous = process else { return }
         process = nil
+        serviceReadyAt = nil
         enabled = false
         if previous.isRunning { previous.terminate() }
         for _ in 0..<60 {
@@ -334,8 +447,12 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
         guard let executable else { throw TerminalHostError.detail("This build is missing the Mac Terminal host helper.") }
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["--state", storage.path] + (network ? ["--network"] : []) +
-            arguments + [operation]
+        var options = ["--state", storage.path]
+        if network { options.append("--network") }
+        if operation == "serve" || operation == "watch-app" {
+            options += ["--app-pid", String(ProcessInfo.processInfo.processIdentifier)]
+        }
+        process.arguments = options + arguments + [operation]
         return process
     }
 

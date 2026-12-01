@@ -2,6 +2,7 @@ import SwiftUI
 import Security
 #if os(macOS)
 import AppKit
+import ServiceManagement
 #else
 import UIKit
 import AVFoundation
@@ -32,21 +33,98 @@ struct GitKittieTerminalApp: App {
     #endif
 
     var body: some Scene {
-        WindowGroup {
-            #if os(macOS)
-            TerminalBrowser().environment(appDelegate.serverMode)
-            #else
-            TerminalBrowser()
-            #endif
-        }
         #if os(macOS)
+        WindowGroup {
+            if #available(macOS 15, *) {
+                TerminalBrowser().environment(appDelegate.serverMode)
+                    .containerBackground(TerminalChrome.chrome, for: .window)
+                    .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            } else {
+                TerminalBrowser().environment(appDelegate.serverMode)
+                    .toolbarBackground(TerminalChrome.chrome, for: .windowToolbar)
+            }
+        }
         .defaultSize(width: 1150, height: 720)
         .commands { TerminalSessionCommands() }
+        Settings { TerminalStartupSettings().environment(appDelegate.serverMode) }
+        #else
+        WindowGroup { TerminalBrowser() }
         #endif
     }
 }
 
 #if os(macOS)
+private struct TerminalStartupSettings: View {
+    static let reopenKey = "terminal.reopenLastSession"
+    @AppStorage(Self.reopenKey) private var reopen = false
+    @AppStorage(TerminalCommandFolds.preferenceKey) private var collapseCommands = true
+    @AppStorage(MacServerMode.reopenAfterCrashKey) private var reopenAfterCrash = false
+    @Environment(MacServerMode.self) private var serverMode
+    @State private var loginStatus = SMAppService.mainApp.status
+    @State private var issue: String?
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        Form {
+            Toggle("Open Terminal at Login", isOn: Binding(
+                get: { loginStatus == .enabled || loginStatus == .requiresApproval },
+                set: setLogin
+            ))
+            if loginStatus == .requiresApproval {
+                Button("Approve in Login Items") { SMAppService.openSystemSettingsLoginItems() }
+            }
+            Toggle("Reopen Terminal After a Crash", isOn: $reopenAfterCrash)
+            if let issue = serverMode.crashWatchProblem { Text(issue).foregroundStyle(.orange) }
+            Toggle("Reopen Last Session", isOn: $reopen)
+            Text("Reconnects to your last session. After this Mac restarts, it can reopen a managed session as a fresh shell.")
+                .foregroundStyle(.secondary)
+            if let issue { Text(issue).foregroundStyle(.orange) }
+
+            Section("Live Terminal") {
+                Toggle("Collapse Command Output", isOn: $collapseCommands)
+            }
+
+            Section("Power") {
+                Toggle("Keep Mac Awake While Agents Work", isOn: Binding(
+                    get: { serverMode.keepAwakeForAgents },
+                    set: serverMode.setKeepAwakeForAgents
+                ))
+                Text("The display can turn off. This setting applies to agents running on this Mac.")
+                    .foregroundStyle(.secondary)
+                if serverMode.agentSleepPrevention.isHolding {
+                    Label("Idle sleep paused", systemImage: "bolt.circle")
+                        .foregroundStyle(.secondary)
+                }
+                if let issue = serverMode.agentSleepPrevention.issue {
+                    Text(issue).foregroundStyle(.orange)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 430)
+        .onChange(of: reopenAfterCrash) { _, enabled in serverMode.watchForCrash(enabled) }
+        .onChange(of: phase) { _, newPhase in
+            if newPhase == .active { loginStatus = SMAppService.mainApp.status }
+        }
+    }
+
+    private func setLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            issue = nil
+        } catch {
+            issue = error.localizedDescription
+        }
+        loginStatus = SMAppService.mainApp.status
+    }
+}
+
+private struct LastOpenedTerminalSession: Codable {
+    let selection: SessionSelection
+    let managedID: String?
+}
+
 private struct TerminalSessionNavigationKey: FocusedValueKey {
     typealias Value = (Int) -> Void
 }
@@ -163,6 +241,10 @@ private struct HostViewState: Codable {
     var reportedName: String?
     var loginTools: [String]?
     var folderBrowser: Bool?
+    var recentFolders: [RecentSessionFolder]?
+    var agents: [TerminalAgentOption]?
+    var agentInstructions: TerminalAgentInstructions?
+    var maySetupAgents: Bool?
     var imageUploads: Bool?
     var sessionRename: Bool?
     var sessionClose: Bool?
@@ -221,9 +303,19 @@ struct TerminalBrowser: View {
     @State private var closeTarget: SessionTarget?
     @State private var showingStats: TerminalHost?
     @State private var editingAppearance: TerminalHost?
+    @State private var settingUpAgents: TerminalHost?
+    @State private var editingWakeRelay: TerminalHost?
+    private enum WakePhase: String {
+        case requesting = "Contacting wake relay…"
+        case connecting = "Wake sent. Waiting for host…"
+    }
+    @State private var wakingHosts: [UUID: WakePhase] = [:]
+    @State private var wakeProblems: [UUID: String] = [:]
     @State private var appearanceAfterStats: TerminalHost?
     @State private var preferredCompactColumn = NavigationSplitViewColumn.sidebar
     @State private var inventoryRevision: [UUID: Int] = [:]
+    @State private var sessionLinkRequest: URL?
+    @State private var sessionLinkWork: Task<Void, Never>?
     @State private var problem: String?
     #if os(iOS)
     @Environment(\.scenePhase) private var browserScenePhase
@@ -238,6 +330,8 @@ struct TerminalBrowser: View {
     @State private var draggedSession: TerminalSidebarSessionDrag?
     @State private var selectedInitialSession = false
     @AppStorage("terminal.favoriteSessions") private var storedFavorites = Data()
+    @AppStorage(TerminalStartupSettings.reopenKey) private var reopenLastSession = false
+    @AppStorage("terminal.lastOpenedSession") private var lastOpenedSession = Data()
     #endif
 
     private var savedHosts: [TerminalHost] { (try? JSONDecoder().decode([TerminalHost].self, from: stored)) ?? [] }
@@ -264,7 +358,25 @@ struct TerminalBrowser: View {
                   let projects = state.projects, !projects.isEmpty else { return nil }
             return SessionDestination(host: host, projects: projects,
                                       loginTools: (state.loginTools ?? []).compactMap(TerminalLoginTool.init(rawValue:)),
-                                      folderBrowser: state.folderBrowser == true)
+                                      folderBrowser: state.folderBrowser == true, recentFolders: state.recentFolders ?? [],
+                                      agents: state.agents ?? [],
+                                      agentSetup: agentSetupContext(for: host))
+        }
+    }
+
+    private func agentSetupContext(for host: TerminalHost) -> AgentSetupContext {
+        let state = states[host.id]
+        let revision = state?.agentInstructions?.revision
+        let differing = hosts.filter { other in
+            guard other.id != host.id, let theirs = states[other.id], theirs.problem == nil,
+                  let theirRevision = theirs.agentInstructions?.revision, let revision else { return false }
+            return theirRevision != revision
+        }.map(\.name)
+        return AgentSetupContext(instructions: state?.agentInstructions, maySetup: state?.maySetupAgents == true,
+                                 differingHosts: differing) { agents in
+            inventoryRevision[host.id, default: 0] += 1
+            states[host.id]?.agents = agents
+            saveInventory()
         }
     }
 
@@ -408,23 +520,53 @@ struct TerminalBrowser: View {
     }
 
     @ViewBuilder private func hostActions(for host: TerminalHost) -> some View {
+        if destinations.contains(where: { $0.id == host.id }) {
+            Button("New Session", systemImage: "terminal") {
+                starting = NewSessionDestinations(choices: destinations, preferredHost: host.id)
+            }
+        }
         Button("Device Stats", systemImage: "gauge.with.dots.needle.33percent") { showingStats = host }
         if canEditAppearance(host) {
             Button("Edit Host Appearance", systemImage: "paintpalette") { editingAppearance = host }
         }
+        if let state = states[host.id], state.problem == nil, !(state.agents ?? []).isEmpty {
+            Button("Agent Setup…", systemImage: "person.badge.key") { settingUpAgents = host }
+        }
         if let state = states[host.id], state.problem == nil, let recovered = state.recoverable,
-           !recovered.isEmpty, let projects = state.projects {
-            Menu("Closed Managed Sessions", systemImage: "clock.arrow.circlepath") {
-                ForEach(recovered) { source in
-                    Button(source.name, systemImage: "arrow.clockwise") {
+           let projects = state.projects {
+            recoveryMenu("Closed Managed Sessions", sessions: recovered.filter { $0.interrupted_by_reboot != true },
+                         host: host, projects: projects)
+        }
+        if !host.isLocal {
+            if host.wakeRelayURL != nil, states[host.id]?.problem != nil {
+                Button("Wake Host", systemImage: "bolt") { Task { await wake(host) } }
+                    .disabled(wakingHosts[host.id] != nil)
+            }
+            Button("Wake Relay Settings", systemImage: "bolt.horizontal.circle") { editingWakeRelay = host }
+        }
+        Button("Remove Host", systemImage: "trash", role: .destructive) { remove(host) }
+    }
+
+    @ViewBuilder private func recoveryMenu(_ title: String, sessions: [RecoverableTerminalSession],
+                                           host: TerminalHost, projects: [TerminalProject]) -> some View {
+        if !sessions.isEmpty {
+            Menu(title, systemImage: "clock.arrow.circlepath") {
+                ForEach(sessions) { source in
+                    Button {
                         starting = NewSessionDestinations(choices: [
                             SessionDestination(host: host, projects: projects)
                         ], recovery: source)
+                    } label: {
+                        if let usedAt = source.last_used_at {
+                            let relative = Date(timeIntervalSince1970: usedAt).formatted(.relative(presentation: .named))
+                            Label("\(source.name) · Last used \(relative)", systemImage: "arrow.clockwise")
+                        } else {
+                            Label(source.name, systemImage: "arrow.clockwise")
+                        }
                     }
                 }
             }
         }
-        Button("Remove Host", systemImage: "trash", role: .destructive) { remove(host) }
     }
 
     @ViewBuilder private var workspaceDetail: some View {
@@ -436,7 +578,7 @@ struct TerminalBrowser: View {
                         imageUploads: state.imageUploads == true,
                         lastConfirmedAt: state.sourceLastSeen?[target.socket],
                         requestInitialInput: selection == requestedInput,
-                        resolveParent: parentLink, detach: detachSelection,
+                        resolveParent: parentLink, taskLink: taskLink(for: target, on: host), detach: detachSelection,
                         renameSession: canRename(target, in: state) ? {
                             renameTarget = SessionTarget(host: host, session: target)
                         } : nil,
@@ -450,9 +592,6 @@ struct TerminalBrowser: View {
                 #endif
         } else {
             VStack(spacing: 0) {
-                #if os(macOS)
-                TerminalChrome.chrome.frame(height: TerminalChrome.headerHeight)
-                #endif
                 ContentUnavailableView("Choose a Session", systemImage: "terminal",
                                        description: Text("Open a running terminal from the sidebar."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -599,17 +738,32 @@ struct TerminalBrowser: View {
             .background(Theme.sidebar.ignoresSafeArea())
             .navigationSplitViewColumnWidth(min: 200, ideal: 240)
             .safeAreaInset(edge: .bottom, spacing: 0) { macSidebarFooter }
+            .toolbar(removing: .sidebarToggle)
             .toolbar {
-                if sidebarVisibility != .detailOnly {
-                    ToolbarItem(placement: .automatic) {
-                        Label("Terminal", systemImage: "terminal").font(.headline)
-                    }
+                ToolbarItem(placement: .automatic) {
+                    Image(systemName: "terminal").accessibilityHidden(true)
                 }
+                .terminalToolbarAppearance()
             }
         } detail: {
             workspaceDetail
                 .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
                 .background(TerminalChrome.background)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            withAnimation {
+                                sidebarVisibility = sidebarVisibility == .detailOnly ? .all : .detailOnly
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.left")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(sidebarVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
+                        .help(sidebarVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
+                    }
+                    .terminalToolbarAppearance()
+                }
         }
         .navigationSplitViewStyle(.balanced)
         .tint(Theme.accent)
@@ -693,8 +847,11 @@ struct TerminalBrowser: View {
         .onChange(of: serverMode.profile, initial: true) { _, profile in
             if let profile { registerLocalServer(profile) }
         }
+        .onChange(of: serverMode.problem) { _, _ in
+            Task { await refresh(hosts.filter(MacServerMode.manages)) }
+        }
         .onChange(of: serverMode.incomingRequest) { _, request in
-            if request != nil, !adding, starting == nil, restartTarget == nil, showingStats == nil, editingAppearance == nil {
+            if request != nil, !adding, starting == nil, restartTarget == nil, showingStats == nil, editingAppearance == nil, editingWakeRelay == nil {
                 showingServerMode = true
             }
         }
@@ -707,6 +864,15 @@ struct TerminalBrowser: View {
             DeviceStatsView(host: host, stats: deviceStats[host.id], lastSeen: states[host.id]?.lastSeen,
                             edit: canEditAppearance(host) ? { showHostAppearanceAfterStats(host) } : nil)
         }
+        .sheet(item: $editingWakeRelay) { host in
+            TerminalWakeRelaySettings(host: host) { endpoint in
+                var edited = savedHosts
+                guard let index = edited.firstIndex(where: { $0.id == host.id }) else { return }
+                edited[index].wakeRelayURL = endpoint
+                stored = try JSONEncoder().encode(edited)
+                wakeProblems[host.id] = nil
+            }
+        }
         .sheet(item: $editingAppearance) { host in
             TerminalHostAppearanceView(host: host) { appearance in
                 let updated = try await TerminalHTTP.saveHostAppearance(appearance, on: host)
@@ -715,8 +881,13 @@ struct TerminalBrowser: View {
                 saveInventory()
             }
         }
+        .sheet(item: $settingUpAgents) { host in
+            AgentSetupView(host: host, agents: states[host.id]?.agents ?? [], context: agentSetupContext(for: host))
+        }
         .sheet(item: $starting) { menu in
-            NewTerminalSession(destinations: menu.choices, recovery: menu.recovery, signIn: menu.signIn) { host, session in
+            NewTerminalSession(destinations: menu.choices, preferredHost: menu.preferredHost,
+                               recovery: menu.recovery, signIn: menu.signIn,
+                               openExisting: openExistingSession) { host, session in
                 if let source = menu.recovery {
                     states[host.id]?.recoverable?.removeAll { $0.id == source.id }
                 }
@@ -753,6 +924,11 @@ struct TerminalBrowser: View {
         .alert("Terminal Hosts", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
             Button("OK") { problem = nil }
         } message: { Text(problem ?? "") }
+        .onOpenURL { url in
+            sessionLinkWork?.cancel()
+            sessionLinkRequest = url
+            sessionLinkWork = Task { await openSessionLink(url) }
+        }
         .task(id: stored) {
             restoreInventory()
             while !Task.isCancelled {
@@ -780,6 +956,73 @@ struct TerminalBrowser: View {
         return nil
     }
 
+    private func taskLink(for session: TerminalSession, on host: TerminalHost) -> URL? {
+        var address: URL?
+        #if os(macOS)
+        if MacServerMode.manages(host) {
+            address = serverMode.remoteAddress ?? serverMode.profile?.lan_url
+        }
+        #endif
+        return host.reference(to: session, at: address).flatMap(TerminalSessionReference.link(to:))
+    }
+
+    private func host(for reference: TerminalSessionReference) -> TerminalHost? {
+        if let paired = hosts.first(where: { $0.endpoint("attach") == reference.endpoint }) { return paired }
+        #if os(macOS)
+        let localAddresses = [serverMode.remoteAddress, serverMode.profile?.lan_url].compactMap { $0 }
+        if localAddresses.contains(where: {
+            $0.appendingPathComponent("v1").appendingPathComponent("attach") == reference.endpoint
+        }) {
+            return hosts.first(where: MacServerMode.manages)
+        }
+        #endif
+        return nil
+    }
+
+    private func openSessionLink(_ url: URL) async {
+        defer {
+            if !Task.isCancelled, sessionLinkRequest == url {
+                sessionLinkRequest = nil
+                sessionLinkWork = nil
+            }
+        }
+        guard let reference = TerminalSessionReference(link: url) else {
+            problem = "This Terminal session link is invalid."
+            return
+        }
+        #if os(macOS)
+        if host(for: reference) == nil { await serverMode.refreshRemoteAddress() }
+        #endif
+        guard !Task.isCancelled, sessionLinkRequest == url else { return }
+        guard let host = host(for: reference) else {
+            problem = "Pair this device with the host address used by the Terminal session link."
+            return
+        }
+        do {
+            #if os(macOS)
+            if MacServerMode.manages(host), let profile = serverMode.profile {
+                HostCredential.registerManaged(profile.token, for: host.id)
+            }
+            #endif
+            let inventory = try await TerminalHTTP.inventory(on: host)
+            guard !Task.isCancelled, sessionLinkRequest == url, hosts.contains(where: { $0.id == host.id }) else { return }
+            guard let session = inventory.sessions.first(where: { $0.stableIdentity == reference.identity }),
+                  inventory.errors[session.socket] == nil else {
+                problem = "This Terminal session is no longer available on \(host.name)."
+                return
+            }
+            inventoryRevision[host.id, default: 0] += 1
+            applyInventory(inventory, hostID: host.id)
+            #if os(macOS)
+            showingFavorites = false
+            #endif
+            select(session, on: host)
+            saveInventory()
+        } catch {
+            if !Task.isCancelled, sessionLinkRequest == url { problem = error.localizedDescription }
+        }
+    }
+
     @ViewBuilder private func rows(for host: TerminalHost) -> some View {
         #if os(macOS)
         if showingFavorites {
@@ -801,8 +1044,26 @@ struct TerminalBrowser: View {
             sessionRows(on: host, state: state)
             if let issue = state.problem {
                 availabilityRow(issue, lastSeen: state.lastSeen)
+                if host.wakeRelayURL != nil {
+                    if let phase = wakingHosts[host.id] {
+                        ProgressView(phase.rawValue).controlSize(.small)
+                    } else {
+                        Button("Wake Host", systemImage: "bolt") {
+                            Task { await wake(host) }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    if let wakeIssue = wakeProblems[host.id] {
+                        Text(wakeIssue).font(.caption).foregroundStyle(.orange)
+                    }
+                }
                 #if os(macOS)
-                if state.needsKeychainAccess == true {
+                if MacServerMode.manages(host), serverMode.problem != nil {
+                    Button("Retry Local Service", systemImage: "arrow.clockwise") {
+                        Task { await serverMode.restore() }
+                    }
+                    .buttonStyle(.borderless)
+                } else if state.needsKeychainAccess == true {
                     Button("Allow Keychain Access", systemImage: "key") {
                         Task { await recoverKeychainAccess(on: host) }
                     }
@@ -815,8 +1076,20 @@ struct TerminalBrowser: View {
                         availabilityRow(issue, lastSeen: state.sourceLastSeen?[source])
                     }
                 }
-            } else if state.sessions.isEmpty {
-                Text("No active sessions").foregroundStyle(.secondary)
+            } else {
+                let recoverable = state.recoverable ?? []
+                let interrupted = recoverable.filter { $0.interrupted_by_reboot == true }
+                if let projects = state.projects, !interrupted.isEmpty {
+                    recoveryMenu("Restore Previous Sessions", sessions: interrupted, host: host, projects: projects)
+                        .buttonStyle(.borderless)
+                } else if state.sessions.isEmpty {
+                    if let projects = state.projects, !recoverable.isEmpty {
+                        recoveryMenu("Reopen a Recent Session", sessions: recoverable, host: host, projects: projects)
+                            .buttonStyle(.borderless)
+                    } else {
+                        Text("No active sessions").foregroundStyle(.secondary)
+                    }
+                }
             }
         } else {
             ProgressView().controlSize(.small)
@@ -901,22 +1174,23 @@ struct TerminalBrowser: View {
                 }
             }
             if expanded, let activity {
-                ForEach(activity.roster) { agent in
+                ForEach(TerminalSubagentOrder.rows(activity.roster)) { row in
                     Label {
                         HStack(spacing: 6) {
-                            Text(agent.name).lineLimit(1)
+                            TerminalSubagentText(agent: row.agent)
                             Spacer(minLength: 4)
-                            Text(agent.statusLabel).lineLimit(1)
+                            Text(row.agent.statusLabel).lineLimit(1)
                         }
                     } icon: {
-                        Image(systemName: agent.statusIcon)
+                        Image(systemName: row.agent.statusIcon)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 27)
+                    .padding(.leading, 27 + CGFloat(row.depth) * 14)
                     .padding(.trailing, 5)
                     .padding(.vertical, 2)
-                    .accessibilityElement(children: .combine)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(row.agent.accessibilitySummary)
                 }
             }
         }
@@ -1007,7 +1281,7 @@ struct TerminalBrowser: View {
 
     private func navigateSessions(_ offset: Int) {
         guard !adding, !showingServerMode, starting == nil, restartTarget == nil,
-              renameTarget == nil, closeTarget == nil, showingStats == nil, editingAppearance == nil else { return }
+              renameTarget == nil, closeTarget == nil, showingStats == nil, editingAppearance == nil, editingWakeRelay == nil else { return }
         let favorites = favoriteSessions
         let targets = visibleHosts.flatMap { host -> [(TerminalHost, TerminalSession)] in
             guard !collapsed.contains(host.id), let state = states[host.id] else { return [] }
@@ -1179,11 +1453,44 @@ struct TerminalBrowser: View {
     }
     #endif
 
+    private func wake(_ host: TerminalHost) async {
+        guard let endpoint = host.wakeRelayURL, wakingHosts[host.id] == nil else { return }
+        wakingHosts[host.id] = .requesting
+        wakeProblems[host.id] = nil
+        defer { wakingHosts[host.id] = nil }
+        do {
+            try await TerminalWakeRelay.send(to: endpoint)
+            wakingHosts[host.id] = .connecting
+            let deadline = ContinuousClock.now + .seconds(45)
+            while ContinuousClock.now < deadline, savedHosts.contains(where: { $0.id == host.id }) {
+                await refresh([host])
+                if states[host.id]?.problem == nil { return }
+                try await Task.sleep(for: .seconds(3))
+            }
+            if savedHosts.contains(where: { $0.id == host.id }) {
+                wakeProblems[host.id] = "Wake requested. The host hasn’t reconnected."
+            }
+        } catch {
+            if !Task.isCancelled { wakeProblems[host.id] = "Wake request failed. \(error.localizedDescription)" }
+        }
+    }
+
     private func refresh(_ hosts: [TerminalHost]) async {
         await withTaskGroup(of: (UUID, Int, TerminalInventory?, String?, Bool).self) { tasks in
             for host in hosts {
                 inventoryRevision[host.id, default: 0] += 1
                 let revision = inventoryRevision[host.id, default: 0]
+                #if os(macOS)
+                if MacServerMode.manages(host) {
+                    guard let profile = serverMode.profile, serverMode.problem == nil else {
+                        states[host.id, default: HostViewState()].problem =
+                            serverMode.problem ?? (serverMode.available ? "Starting local Terminal service…" : "The local Terminal service is missing.")
+                        states[host.id]?.needsKeychainAccess = false
+                        continue
+                    }
+                    HostCredential.registerManaged(profile.token, for: host.id)
+                }
+                #endif
                 tasks.addTask {
                     do { return (host.id, revision, try await TerminalHTTP.inventory(on: host), nil, false) }
                     catch TerminalHostError.credentials(let status) {
@@ -1197,29 +1504,10 @@ struct TerminalBrowser: View {
                 guard !Task.isCancelled else { return }
                 guard inventoryRevision[id, default: 0] == revision else { continue }
                 if let inventory {
-                    let previous = states[id]
-                    let retained = (previous?.sessions ?? []).filter { inventory.errors[$0.socket] != nil }
-                    let timestamp = Date.now
-                    deviceStats[id] = inventory.device_stats
-                    let responding = Set(inventory.online_sources ?? inventory.sessions.map(\.socket))
-                    let known = responding.union(inventory.errors.keys)
-                    var sourceLastSeen = (previous?.sourceLastSeen ?? [:]).filter { known.contains($0.key) }
-                    for source in responding { sourceLastSeen[source] = timestamp }
-                    states[id] = HostViewState(sessions: inventory.sessions + retained,
-                                               socketErrors: inventory.errors,
-                                               lastSeen: timestamp, projects: inventory.projects,
-                                               recoverable: inventory.recoverable, sourceLastSeen: sourceLastSeen,
-                                               reportedName: inventory.host_name ?? previous?.reportedName,
-                                               loginTools: inventory.login_tools, folderBrowser: inventory.folder_browser,
-                                               imageUploads: inventory.image_uploads, sessionRename: inventory.session_rename,
-                                               sessionClose: inventory.session_close, sharedAppearance: inventory.appearance,
-                                               mayEditAppearance: inventory.may_edit_appearance)
+                    applyInventory(inventory, hostID: id)
                     #if os(macOS)
-                    if !selectedInitialSession, selection == nil,
-                       let host = hosts.first(where: { $0.id == id }),
-                       host.url.absoluteString == serverMode.profile?.address,
-                       let first = inventory.sessions.first {
-                        select(first, on: host)
+                    if sessionLinkRequest == nil, let host = hosts.first(where: { $0.id == id }) {
+                        openInitialSession(on: host, inventory: inventory)
                     }
                     #endif
                 } else {
@@ -1231,6 +1519,28 @@ struct TerminalBrowser: View {
         saveInventory()
     }
 
+    private func applyInventory(_ inventory: TerminalInventory, hostID id: UUID) {
+        let previous = states[id]
+        let retained = (previous?.sessions ?? []).filter { inventory.errors[$0.socket] != nil }
+        let timestamp = Date.now
+        deviceStats[id] = inventory.device_stats
+        let responding = Set(inventory.online_sources ?? inventory.sessions.map(\.socket))
+        let known = responding.union(inventory.errors.keys)
+        var sourceLastSeen = (previous?.sourceLastSeen ?? [:]).filter { known.contains($0.key) }
+        for source in responding { sourceLastSeen[source] = timestamp }
+        states[id] = HostViewState(sessions: inventory.sessions + retained,
+                                   socketErrors: inventory.errors,
+                                   lastSeen: timestamp, projects: inventory.projects,
+                                   recoverable: inventory.recoverable, sourceLastSeen: sourceLastSeen,
+                                   reportedName: inventory.host_name ?? previous?.reportedName,
+                                   loginTools: inventory.login_tools, folderBrowser: inventory.folder_browser,
+                                   recentFolders: inventory.recent_folders, agents: inventory.agents,
+                                   agentInstructions: inventory.agent_instructions, maySetupAgents: inventory.may_setup_agents,
+                                   imageUploads: inventory.image_uploads, sessionRename: inventory.session_rename,
+                                   sessionClose: inventory.session_close, sharedAppearance: inventory.appearance,
+                                   mayEditAppearance: inventory.may_edit_appearance)
+    }
+
     private func canEditAppearance(_ host: TerminalHost) -> Bool {
         states[host.id]?.problem == nil && states[host.id]?.mayEditAppearance == true
     }
@@ -1238,6 +1548,14 @@ struct TerminalBrowser: View {
     private func showHostAppearanceAfterStats(_ host: TerminalHost) {
         appearanceAfterStats = host
         showingStats = nil
+    }
+
+    private func openExistingSession(_ host: TerminalHost, _ session: TerminalSession) {
+        if var state = states[host.id], !state.sessions.contains(where: { $0.stableIdentity == session.stableIdentity }) {
+            state.sessions.append(session)
+            states[host.id] = state
+        }
+        select(session, on: host)
     }
 
     private func didCreate(_ host: TerminalHost, _ session: TerminalSession) {
@@ -1256,6 +1574,54 @@ struct TerminalBrowser: View {
         saveInventory()
     }
 
+    #if os(macOS)
+    private func openInitialSession(on host: TerminalHost, inventory: TerminalInventory) {
+        guard !selectedInitialSession, selection == nil else { return }
+        if reopenLastSession,
+           let previous = try? JSONDecoder().decode(LastOpenedTerminalSession.self, from: lastOpenedSession),
+           hosts.contains(where: { $0.id == previous.selection.hostID }) {
+            guard host.id == previous.selection.hostID else { return }
+            if let live = inventory.sessions.first(where: { SessionSelection(hostID: host.id, session: $0) == previous.selection }) {
+                select(live, on: host)
+                return
+            }
+            if inventory.errors[previous.selection.socket] != nil { return }
+            if MacServerMode.manages(host), let managedID = previous.managedID,
+               let source = inventory.recoverable?.first(where: { $0.id == managedID && $0.interrupted_by_reboot == true }) {
+                selectedInitialSession = true
+                Task { await restoreLastSession(source, on: host) }
+                return
+            }
+            lastOpenedSession = Data()
+        }
+        if let local = hosts.first(where: MacServerMode.manages), let state = states[local.id],
+           let first = state.sessions.first(where: state.canAttach) {
+            select(first, on: local)
+        }
+    }
+
+    private func restoreLastSession(_ source: RecoverableTerminalSession, on host: TerminalHost) async {
+        do {
+            var request = try TerminalHTTP.request(host.endpoint("sessions"), hostID: host.id)
+            request.httpMethod = "POST"
+            request.httpBody = try JSONEncoder().encode(NewSessionRequest(
+                project: source.project, title: source.name, replaces: source.id
+            ))
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let result: NewSessionResult = try await TerminalHTTP.fetch(request, on: host)
+            guard let restored = result.session else {
+                throw TerminalHostError.detail(result.message ?? "Could not restore the last session.")
+            }
+            if selection == nil {
+                states[host.id]?.recoverable?.removeAll { $0.id == source.id }
+                didCreate(host, restored)
+            }
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+    #endif
+
     private func select(_ session: TerminalSession, on host: TerminalHost, requestInput: Bool = false) {
         #if os(macOS)
         selectedInitialSession = true
@@ -1265,12 +1631,28 @@ struct TerminalBrowser: View {
             collapsedProjects.remove(ProjectGroup(hostID: host.id, projectID: projectID))
         }
         let target = SessionSelection(hostID: host.id, session: session)
+        #if os(macOS)
+        if !session.isLogin, session.job_id == nil {
+            let managedID = session.backend_name.flatMap { name in
+                name.hasPrefix("gitkittie-") ? String(name.dropFirst("gitkittie-".count)) : nil
+            }
+            if let data = try? JSONEncoder().encode(LastOpenedTerminalSession(selection: target, managedID: managedID)) {
+                lastOpenedSession = data
+            }
+        }
+        #endif
         requestedInput = requestInput ? target : nil
         selection = target
         preferredCompactColumn = .detail
     }
 
     private func detachSelection() {
+        #if os(macOS)
+        if let previous = try? JSONDecoder().decode(LastOpenedTerminalSession.self, from: lastOpenedSession),
+           previous.selection == selection {
+            lastOpenedSession = Data()
+        }
+        #endif
         selection = nil
         preferredCompactColumn = .sidebar
     }
@@ -1795,13 +2177,16 @@ private struct TerminalSubagentsPanel: View {
                 } else {
                     List {
                         Section(sessionName) {
-                            ForEach(roster) { agent in
+                            ForEach(TerminalSubagentOrder.rows(roster)) { row in
                                 LabeledContent {
-                                    Label(agent.statusLabel, systemImage: agent.statusIcon)
+                                    Label(row.agent.statusLabel, systemImage: row.agent.statusIcon)
                                         .foregroundStyle(.secondary)
                                 } label: {
-                                    Text(agent.name)
+                                    TerminalSubagentText(agent: row.agent)
                                 }
+                                .padding(.leading, CGFloat(row.depth) * 18)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(row.agent.accessibilitySummary)
                             }
                         }
                     }
@@ -1845,44 +2230,61 @@ private struct TerminalSidebarAgentStatus: View {
     var selected = false
 
     private var tint: Color {
-        if selected { return .white }
         switch activity.state {
-        case .running: return .cyan
+        case .running: return selected ? .yellow : .orange
         case .waitingForInput, .needsAttention: return .orange
         case .done: return .green
-        case .idle, nil: return .secondary
+        case .idle, nil: return selected ? .white.opacity(0.75) : .secondary
         }
     }
 
     private var text: String {
-        [activity.name?.label, activity.state?.label ?? "Status unavailable"]
+        [activity.name?.label, activity.state?.label ?? "Status not reported"]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
     var body: some View {
         #if os(macOS)
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 4) {
+        Group {
+            if let state = activity.state {
+                ViewThatFits(in: .horizontal) {
+                    statusBadge(state).fixedSize(horizontal: true, vertical: false)
+                    statusMark
+                }
+            } else {
                 statusMark
-                Text(text).font(.caption2).lineLimit(1)
             }
-            .fixedSize(horizontal: true, vertical: false)
-            statusMark
         }
-        .foregroundStyle(tint)
         .help(text)
         .accessibilityHidden(true)
         #else
-        Label(text, systemImage: activity.state?.icon ?? "circle")
-            .font(.caption)
-            .lineLimit(1)
-            .foregroundStyle(tint)
+        HStack(spacing: 6) {
+            if let name = activity.name {
+                Text(name.label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if let state = activity.state { statusBadge(state) }
+        }
+        .accessibilityLabel(text)
         #endif
     }
 
+    private func statusBadge(_ state: TerminalAgentState) -> some View {
+        HStack(spacing: 4) {
+            statusMark
+            Text(state.label).lineLimit(1)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+        }
+        .font(.caption2.weight(.medium))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(tint.opacity(selected ? 0.20 : 0.13), in: Capsule())
+    }
+
     private var statusMark: some View {
-        Image(systemName: activity.state == nil ? "circle" : "circle.fill")
-            .font(.system(size: 6, weight: .semibold))
+        Image(systemName: activity.state?.icon ?? "circle")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(tint)
+            .accessibilityHidden(true)
     }
 }
 
@@ -1894,12 +2296,7 @@ private struct TerminalAgentBadge: View {
     private var tone: Color {
         if selected { return .white }
         switch activity.state {
-        case .running:
-            #if os(macOS)
-            return TerminalChrome.accent
-            #else
-            return MobileTerminalTheme.accent
-            #endif
+        case .running: return .orange
         case .waitingForInput, .needsAttention: return .orange
         case .done: return .green
         case .idle, nil: return .secondary
@@ -1926,19 +2323,11 @@ private extension EnvironmentValues {
 }
 #endif
 
-#if os(iOS)
-private struct SessionInputStatusStyle: LabelStyle {
-    let active: Bool
-    let connected: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 5) {
-            configuration.icon
-                .font(.system(size: 6))
-                .foregroundStyle(active ? Color.green : connected ? Color.secondary : Color.orange)
-                .accessibilityHidden(true)
-            configuration.title
-        }
+#if os(macOS)
+private extension ToolbarContent {
+    @ToolbarContentBuilder func terminalToolbarAppearance() -> some ToolbarContent {
+        if #available(macOS 26, *) { sharedBackgroundVisibility(.hidden) }
+        else { self }
     }
 }
 #endif
@@ -1953,10 +2342,13 @@ private struct SessionPane: View {
     let lastConfirmedAt: Date?
     let requestInitialInput: Bool
     let resolveParent: (String) -> (name: String, open: () -> Void)?
+    let taskLink: URL?
     let detach: () -> Void
     let renameSession: (() -> Void)?
     let showRestart: () -> Void
     @AppStorage(TerminalTextSize.preferenceKey) private var fontSize = TerminalTextSize.standard
+    @AppStorage(TerminalCommandFolds.preferenceKey) private var collapseCommands = true
+    @State private var commandFolds = TerminalCommandFolds()
     #if os(macOS)
     @AppStorage(TerminalSessionCommands.autoInputKey) private var autoInput = true
     #endif
@@ -1980,6 +2372,7 @@ private struct SessionPane: View {
     @State private var sendingSharedScreenshot = false
     @State private var screenshotIssue: String?
     @State private var screenshotRetry = 0
+    @State private var historyDrag: TerminalHistoryDrag?
     #endif
     @State private var showingTextSize = false
 
@@ -1996,49 +2389,76 @@ private struct SessionPane: View {
         return terminal.job_id == nil ? "Direct tmux clients can also type" : nil
     }
 
+    private var canFoldCommands: Bool { !terminal.isNativeITerm && !terminal.isLogin }
+
+    private var showsChat: Bool { terminal.conversation == true && TerminalChatChoices.shared.showsChat(terminal) }
+
+    @ViewBuilder private var chatSwitch: some View {
+        if terminal.conversation == true {
+            // The system's own segmented control, so it sits level with the other toolbar buttons.
+            Picker("Session view", selection: Binding(get: { showsChat },
+                                                      set: { TerminalChatChoices.shared.set($0, for: terminal) })) {
+                Image(systemName: "terminal").accessibilityLabel("Terminal").tag(false)
+                Image(systemName: "bubble.left.and.bubble.right").accessibilityLabel("Chat").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            #if os(macOS)
+            .help("Switch between the terminal and the chat view")
+            #endif
+            .accessibilityIdentifier("terminal-chat-switch")
+        }
+    }
+
+    private var chatAccess: ChatAccess {
+        if connection.youControl { return .input }
+        return connection.connected && connection.mayControl ? .takeable : .viewOnly
+    }
+
+    /// The agent asks something only the terminal can answer.
+    private var chatWaitingForTerminal: Bool {
+        #if os(iOS)
+        if connection.youControl, mobileInput.choicePrompt != nil { return true }
+        #endif
+        guard reachable, !terminal.isLogin, let state = terminal.agentActivity?.state else { return false }
+        return state == .waitingForInput || state == .needsAttention
+    }
+
+    /// The session reports the agent as running, or subagents as working.
+    private var chatAgentWorking: Bool {
+        guard reachable, !terminal.isLogin, let activity = terminal.agentActivity else { return false }
+        return activity.state == .running || (activity.subagentsWorking ?? 0) > 0
+    }
+
+    /// Types a chat message into the session and submits it, taking input first when this device
+    /// does not have it. The same delivery as the iOS Compose sheet's "send and submit".
+    private func sendChatMessage(_ text: String) async throws {
+        let attachment = connection
+        if !attachment.youControl {
+            guard attachment.connected, attachment.mayControl else {
+                throw TerminalHostError.detail("This device can’t type into the session.")
+            }
+            attachment.takeControl()
+            let deadline = Date().addingTimeInterval(5)
+            while !attachment.youControl, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard attachment.youControl, connection === attachment else {
+                throw TerminalHostError.detail("Couldn’t take input. Use Take Control, then send again.")
+            }
+        }
+        #if os(iOS)
+        try await sendMobileDraft(text, submit: true)
+        #else
+        let payload = try TerminalDraftPayload.make(
+            text, submit: true, bracketed: !terminal.isNativeITerm && attachment.acceptsBracketedPaste?() == true)
+        guard await attachment.sendDraft(payload) else { throw TerminalDraftError.delivery }
+        #endif
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            #if os(macOS)
-            HStack {
-                Label(terminal.name, systemImage: "terminal")
-                    .font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1)
-                Spacer()
-                inputAction.buttonStyle(.bordered)
-                if terminal.job_id != nil && connection.connected {
-                    Button("Job Details", systemImage: "list.bullet.rectangle") { showingJob = true }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("terminal-job-details")
-                }
-                sessionMenu.menuIndicator(.hidden)
-            }
-            .padding(.horizontal, 14)
-            .frame(height: TerminalChrome.headerHeight)
-            .background(TerminalChrome.chrome)
-            #else
-            HStack(spacing: 10) {
-                Label(projectName.map { "\(host.name) · \($0)" } ?? host.name, systemImage: host.displayIcon)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Label(inputStatus, systemImage: "circle.fill")
-                    .labelStyle(SessionInputStatusStyle(active: connection.youControl, connected: connection.connected))
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if connection.connected && connection.mayControl && !connection.youControl {
-                    Button("Take Control") { connection.takeControl() }
-                        .buttonStyle(.borderless)
-                        .accessibilityIdentifier("terminal-input-control")
-                }
-                if reachable, let activity = terminal.agentActivity {
-                    sessionSubagentCount(activity)
-                }
-            }
-            .font(.caption)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(MobileTerminalTheme.background)
-            #endif
             if uploadingImage {
                 ProgressView("Adding image…").controlSize(.small).padding(8)
             }
@@ -2087,16 +2507,63 @@ private struct SessionPane: View {
             ZStack(alignment: .topLeading) {
                 renderer
                     .id(attempt)
-                    .accessibilityHidden(terminal.isNativeITerm)
-                    .allowsHitTesting(!terminal.isNativeITerm || connection.youControl)
+                    #if os(iOS)
+                    .accessibilityHidden(terminal.isNativeITerm || historyDrag != nil || showsChat)
+                    .allowsHitTesting((historyDrag == nil || historyDrag?.isDragging == true) && !showsChat)
+                    #else
+                    .accessibilityHidden(terminal.isNativeITerm || showsChat)
+                    .allowsHitTesting((!terminal.isNativeITerm || connection.youControl) && !showsChat)
+                    #endif
+                if canFoldCommands && collapseCommands {
+                    TerminalCommandFoldOverlay(folds: commandFolds, fontSize: fontSize)
+                    #if os(iOS)
+                        .opacity(historyDrag == nil ? 1 : 0)
+                        .allowsHitTesting(historyDrag == nil)
+                    #endif
+                }
                 if terminal.isNativeITerm {
                     ITermScreenCapture(data: connection.screenCapture)
+                        #if os(iOS)
+                        .accessibilityHidden(historyDrag != nil)
+                        #endif
                         .allowsHitTesting(false)
                 }
+                #if os(iOS)
+                if let historyDrag {
+                    InlineTerminalHistory(host: host, session: terminal, fontSize: fontSize, distance: historyDrag.distance) {
+                        self.historyDrag = nil
+                    }
+                    .allowsHitTesting(!historyDrag.isDragging)
+                }
+                #endif
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if showsChat {
+                    TerminalChatView(chat: TerminalChatStore.shared.chat(host: host, session: terminal),
+                                     access: chatAccess, waitingForTerminal: chatWaitingForTerminal,
+                                     agentWorking: chatAgentWorking,
+                                     send: sendChatMessage) {
+                        TerminalChatChoices.shared.set(false, for: terminal)
+                    }
+                }
+            }
+            #if os(iOS)
+            .overlay(alignment: .bottom) {
+                if !showsChat, historyDrag == nil, !showingComposer, connection.youControl,
+                   let prompt = mobileInput.choicePrompt {
+                    ViewThatFits(in: .vertical) {
+                        mobileChoices(prompt).fixedSize(horizontal: false, vertical: true)
+                        ScrollView { mobileChoices(prompt) }
+                    }
+                    .frame(maxWidth: 600, maxHeight: 220)
+                    .background(MobileTerminalTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(8)
+                }
+            }
+            #endif
             .dropDestination(for: TerminalImage.self) { images, _ in
                 guard acceptsImage, let image = images.first else { return false }
                 addImage(image)
@@ -2105,8 +2572,19 @@ private struct SessionPane: View {
             #if os(macOS)
             terminalStatus
             #else
-            MobileTerminalControls(input: mobileInput, canType: connection.youControl, hasDraft: !draft.wrappedValue.isEmpty) {
-                showingComposer = true
+            if showsChat {
+                EmptyView()
+            } else if historyDrag == nil {
+                MobileTerminalControls(input: mobileInput, canType: connection.youControl,
+                                       hasDraft: !draft.wrappedValue.isEmpty) {
+                    showingComposer = true
+                }
+            } else {
+                Button("Back to Live", systemImage: "arrow.down.to.line") { historyDrag = nil }
+                    .accessibilityIdentifier("terminal-return-to-live")
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
+                    .background(MobileTerminalTheme.surface)
             }
             #endif
         }
@@ -2114,6 +2592,7 @@ private struct SessionPane: View {
         .background(MobileTerminalTheme.background)
         #endif
         .navigationTitle(terminal.name)
+        .toolbar { sessionToolbar }
         .alert("Send pasted text?", isPresented: Binding(
             get: { pendingPaste != nil },
             set: { if !$0 { pendingPaste = nil } }
@@ -2142,8 +2621,14 @@ private struct SessionPane: View {
         }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .primaryAction) { sessionMenu } }
-        .sheet(isPresented: $showingComposer) { composer }
+        .onChange(of: choicePromptAgent, initial: true) { _, agent in
+            mobileInput.enableChoices(for: agent)
+        }
+        .sheet(isPresented: $showingComposer) {
+            composer
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .task(id: scenePhase) {
             if scenePhase == .active { await connection.verifyConnection() }
         }
@@ -2168,6 +2653,36 @@ private struct SessionPane: View {
         }
     }
 
+    @ToolbarContentBuilder private var sessionToolbar: some ToolbarContent {
+        #if os(iOS)
+        ToolbarItem(placement: .principal) {
+            VStack(spacing: 1) {
+                Text(terminal.name).font(.headline).lineLimit(1)
+                Text("\(host.name) · \(inputStatus)")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("terminal-session-heading")
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            chatSwitch
+            if !connection.youControl { inputAction }
+            sessionMenu
+        }
+        #else
+        ToolbarItemGroup(placement: .primaryAction) {
+            chatSwitch
+            inputAction
+            if terminal.job_id != nil && connection.connected {
+                Button("Job Details", systemImage: "list.bullet.rectangle") { showingJob = true }
+                    .accessibilityIdentifier("terminal-job-details")
+            }
+            sessionMenu.menuIndicator(.hidden)
+        }
+        .terminalToolbarAppearance()
+        #endif
+    }
+
     @ViewBuilder private var inputAction: some View {
         if connection.connected && connection.mayControl {
             Button(connection.youControl ? "Release" : "Take Control",
@@ -2187,7 +2702,8 @@ private struct SessionPane: View {
     private var sessionMenu: some View {
         Menu {
             #if os(iOS)
-            inputAction
+            Text(inputStatus)
+            if connection.youControl { inputAction }
             if let inputCapability { Text(inputCapability) }
             if reachable, !terminal.isLogin, let activity = terminal.agentActivity {
                 Text(activity.state == nil ? activity.label + " · Status not reported" : activity.label)
@@ -2197,12 +2713,18 @@ private struct SessionPane: View {
             if let renameSession {
                 Button("Rename Session", systemImage: "pencil", action: renameSession)
             }
-            if !terminal.isNativeITerm {
+            if !showsChat, !terminal.isNativeITerm {
                 Button("Text Size", systemImage: "textformat.size") { showingTextSize = true }
             }
+            if !showsChat, canFoldCommands {
+                Toggle("Collapse Command Output", isOn: $collapseCommands)
+                    .accessibilityIdentifier("terminal-collapse-command-output")
+            }
             if connection.connected {
-                Button("Scrollback…", systemImage: "text.magnifyingglass") { showingHistory = true }
-                if acceptsImage {
+                if !showsChat {
+                    Button("Scrollback…", systemImage: "text.magnifyingglass") { showingHistory = true }
+                }
+                if !showsChat, acceptsImage {
                     Button("Add Image…", systemImage: "photo", action: { showingImages = true })
                 }
                 if hasSubagents {
@@ -2212,7 +2734,9 @@ private struct SessionPane: View {
                     if terminal.agentActivity?.name == .codex && !terminal.isNativeITerm {
                         Button("Copy Codex Resume Command", systemImage: "doc.on.doc", action: copyCodexResume)
                     }
-                    Button("Send Ctrl-C", systemImage: "stop.circle") { connection.type(Data([0x03])) }
+                    if !showsChat {
+                        Button("Send Ctrl-C", systemImage: "stop.circle") { connection.type(Data([0x03])) }
+                    }
                 }
                 if let reference = host.reference(to: terminal) {
                     Button("Copy Session Reference", systemImage: "link") {
@@ -2221,6 +2745,17 @@ private struct SessionPane: View {
                         NSPasteboard.general.setString(reference, forType: .string)
                         #else
                         UIPasteboard.general.string = reference
+                        #endif
+                    }
+                }
+                if let taskLink {
+                    Button("Copy Link for Tasks", systemImage: "link") {
+                        let markdown = "[Open Terminal session](<\(taskLink.absoluteString)>)"
+                        #if os(macOS)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(markdown, forType: .string)
+                        #else
+                        UIPasteboard.general.string = markdown
                         #endif
                     }
                 }
@@ -2380,11 +2915,17 @@ private struct SessionPane: View {
     private var renderer: TerminalRenderer {
         #if os(macOS)
         TerminalRenderer(connection: connection, nativePaste: terminal.isNativeITerm ? pasteIntoNative : nil,
-                         signIn: terminal.isLogin, fontSize: fontSize)
+                         signIn: terminal.isLogin, fontSize: fontSize,
+                         commandFolds: commandFolds, collapseCommands: canFoldCommands && collapseCommands,
+                         chatShown: showsChat)
         #else
         TerminalRenderer(connection: connection, nativePaste: terminal.isNativeITerm ? pasteIntoNative : nil,
-                         signIn: terminal.isLogin, fontSize: fontSize, mobileInput: mobileInput,
-                         onPinch: terminal.isNativeITerm ? nil : zoomText)
+                         signIn: terminal.isLogin, fontSize: fontSize,
+                         commandFolds: commandFolds, collapseCommands: canFoldCommands && collapseCommands,
+                         mobileInput: mobileInput,
+                         isShowingHistory: historyDrag?.isDragging == false,
+                         onPinch: terminal.isNativeITerm ? nil : zoomText,
+                         onHistoryDrag: connection.connected ? updateHistoryDrag : nil)
         #endif
     }
 
@@ -2432,6 +2973,25 @@ private struct SessionPane: View {
     }
 
     #if os(iOS)
+    private func updateHistoryDrag(_ drag: TerminalHistoryDrag) {
+        historyDrag = !drag.isDragging && drag.distance == 0 ? nil : drag
+    }
+
+    private var choicePromptAgent: TerminalAgentName? {
+        guard connection.youControl, !terminal.isNativeITerm,
+              let agent = terminal.agentActivity?.name, agent == .codex || agent == .claude else { return nil }
+        return agent
+    }
+
+    private func mobileChoices(_ prompt: TerminalChoicePrompt) -> some View {
+        MobileTerminalChoices(prompt: prompt) { option in
+            mobileInput.choose(option, in: prompt)
+        } confirm: {
+            mobileInput.confirm(prompt)
+        }
+        .padding(10)
+    }
+
     private var composer: MobileTerminalComposer {
         let takeControl: (() -> Void)?
         if connection.connected && connection.mayControl && !connection.youControl {
@@ -2441,7 +3001,7 @@ private struct SessionPane: View {
         }
         return MobileTerminalComposer(sessionName: terminal.name, signIn: terminal.isLogin,
                                       inputStatus: inputStatus, canType: connection.youControl,
-                                      takeControl: takeControl, draft: draft, send: sendMobileDraft)
+                                      input: mobileInput, takeControl: takeControl, draft: draft, send: sendMobileDraft)
     }
 
     private func zoomText(scale: CGFloat) {

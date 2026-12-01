@@ -1,6 +1,6 @@
 import SwiftUI
 #if os(macOS)
-import UniformTypeIdentifiers
+import AppKit
 #endif
 
 struct TerminalProject: Codable, Identifiable, Hashable {
@@ -17,8 +17,49 @@ struct SessionDestination: Identifiable {
     let projects: [TerminalProject]
     var loginTools: [TerminalLoginTool] = []
     var folderBrowser = false
+    var recentFolders: [RecentSessionFolder] = []
+    var agents: [TerminalAgentOption] = []
+    var agentSetup: AgentSetupContext?
 
     var id: UUID { host.id }
+}
+
+struct TerminalAgentAccount: Codable, Hashable, Identifiable {
+    let id: String
+    let name: String
+    /// Whether this account reports activity to Terminal, and whether it links the host's global
+    /// instructions. nil: not checked, or an older host.
+    var hooks: Bool?
+    var instructions: Bool?
+}
+
+struct TerminalAgentOption: Codable, Hashable, Identifiable {
+    let id: String
+    let models: [String]
+    let permissions: [String]
+    let accounts: [TerminalAgentAccount]
+
+    var name: String { TerminalLoginTool(rawValue: id)?.name ?? id }
+}
+
+struct AgentLaunch: Codable, Equatable {
+    var tool: String
+    var model: String?
+    var permissions: String?
+    var account: String?
+}
+
+private func agentPermissionName(_ id: String) -> String {
+    switch id {
+    case "plan": "Plan Only"
+    case "manual": "Ask Every Time"
+    case "accept-edits": "Accept Edits"
+    case "auto": "Auto"
+    case "read-only": "Read Only"
+    case "ask": "Ask When Needed"
+    case "bypass": "Skip All Permissions"
+    default: id
+    }
 }
 
 struct RecoverableTerminalSession: Codable, Identifiable, Hashable {
@@ -26,10 +67,14 @@ struct RecoverableTerminalSession: Codable, Identifiable, Hashable {
     let project: String
     let name: String
     let directory: String?
+    let interrupted_by_reboot: Bool?
+    let last_used_at: TimeInterval?
+    let resumes_codex: Bool?
 }
 
 struct NewSessionDestinations: Identifiable {
     let choices: [SessionDestination]
+    var preferredHost: UUID?
     var recovery: RecoverableTerminalSession?
     var signIn = false
     let id = UUID()
@@ -48,18 +93,30 @@ enum TerminalLoginTool: String, CaseIterable, Identifiable {
     }
 }
 
-private struct NewSessionRequest: Encodable, Equatable {
+struct NewSessionRequest: Encodable, Equatable {
     var request_id = UUID()
     let project: String
     let title: String
     var replaces: String?
     var login: String?
     var directory: String?
+    var agent: AgentLaunch?
 }
 
-private struct NewSessionResult: Decodable {
+struct NewSessionResult: Decodable {
     let session: TerminalSession?
     let message: String?
+}
+
+private struct FolderSessionMatch: Decodable {
+    let session: TerminalSession
+    let created_at: TimeInterval
+}
+
+private struct FolderSessionSearch: Equatable {
+    let host: TerminalHost
+    let project: String
+    let directory: String
 }
 
 struct NewTerminalSession: View {
@@ -67,6 +124,7 @@ struct NewTerminalSession: View {
     let destinations: [SessionDestination]
     let recovery: RecoverableTerminalSession?
     let signIn: Bool
+    let openExisting: (TerminalHost, TerminalSession) -> Void
     let didCreate: (TerminalHost, TerminalSession) -> Void
 
     @State private var selectedHost: UUID
@@ -74,36 +132,166 @@ struct NewTerminalSession: View {
     @State private var loginTool: TerminalLoginTool?
     @State private var directory = ""
     @State private var browseFolders = false
-    #if os(macOS)
-    @State private var chooseLocalFolder = false
-    #endif
+    @State private var choice = AgentChoice()
+    /// A folder picked together with a project change, so `onChange(of: selectedProject)` keeps it.
+    @State private var pendingDirectory: String?
+    @State private var matches: [FolderSessionMatch] = []
+    @State private var matchedFolder: FolderSessionSearch?
     @State private var name = ""
     @State private var issue: String?
     @State private var working = false
     @State private var lastRequest: NewSessionRequest?
     @State private var lastHost: UUID?
+    @State private var showingAgentSetup = false
+    /// Agents refreshed by Agent Setup while this sheet is open; the destinations were captured earlier.
+    @State private var refreshedAgents: [UUID: [TerminalAgentOption]] = [:]
 
-    init(destinations: [SessionDestination], recovery: RecoverableTerminalSession? = nil, signIn: Bool = false,
+    init(destinations: [SessionDestination], preferredHost: UUID? = nil, recovery: RecoverableTerminalSession? = nil, signIn: Bool = false,
+         openExisting: @escaping (TerminalHost, TerminalSession) -> Void,
          didCreate: @escaping (TerminalHost, TerminalSession) -> Void) {
         self.destinations = destinations
         self.recovery = recovery
         self.signIn = signIn
+        self.openExisting = openExisting
         self.didCreate = didCreate
-        _selectedHost = State(initialValue: destinations[0].id)
-        _selectedProject = State(initialValue: signIn ? TerminalProject.homeID : recovery?.project ?? destinations[0].projects[0].id)
-        _loginTool = State(initialValue: signIn ? destinations[0].loginTools.first : nil)
-        _directory = State(initialValue: recovery?.directory ?? destinations[0].projects.first {
-            $0.id == (recovery?.project ?? destinations[0].projects[0].id)
+        #if os(macOS)
+        let defaultDestination = destinations.first { $0.host.isLocal } ?? destinations[0]
+        #else
+        let defaultDestination = destinations[0]
+        #endif
+        let initialDestination = destinations.first { $0.id == preferredHost } ?? defaultDestination
+        let plain = !signIn && recovery == nil
+        let remembered = plain ? Self.rememberedStart(in: initialDestination) : nil
+        let initialProject = signIn ? TerminalProject.homeID
+            : recovery?.project ?? remembered?.project ?? initialDestination.projects[0].id
+        _selectedHost = State(initialValue: initialDestination.id)
+        _selectedProject = State(initialValue: initialProject)
+        _loginTool = State(initialValue: signIn ? initialDestination.loginTools.first : nil)
+        _directory = State(initialValue: recovery?.directory ?? remembered?.directory ?? initialDestination.projects.first {
+            $0.id == initialProject
         }?.directory ?? "")
+        if plain { _choice = State(initialValue: AgentChoice(restoring: initialDestination)) }
     }
 
-    private var destination: SessionDestination? { destinations.first { $0.id == selectedHost } }
+    private static func isUsable(_ folder: RecentSessionFolder, on host: TerminalHost) -> Bool {
+        #if os(macOS)
+        if host.isLocal {
+            var isFolder: ObjCBool = false
+            return FileManager.default.fileExists(atPath: folder.directory, isDirectory: &isFolder) && isFolder.boolValue
+        }
+        #endif
+        return true
+    }
+
+    /// Remembered folders of this host whose project the host still offers, most recent first.
+    private static func recentFolders(in destination: SessionDestination) -> [RecentSessionFolder] {
+        guard destination.folderBrowser else { return [] }
+        var seen: Set<RecentSessionFolder> = []
+        let folders = NewSessionMemory.folders(host: destination.id) + destination.recentFolders
+        return Array(folders.filter { folder in
+            seen.insert(folder).inserted && isUsable(folder, on: destination.host)
+                && destination.projects.contains { $0.id == folder.project }
+        }.prefix(NewSessionMemory.limit))
+    }
+
+    private static func rememberedStart(in destination: SessionDestination, project: String? = nil) -> RecentSessionFolder? {
+        recentFolders(in: destination).first {
+            project == nil || $0.project == project
+        }
+    }
+
+    private var plainSession: Bool { !signIn && recovery == nil }
+    private var recentFolders: [RecentSessionFolder] {
+        guard plainSession, let destination else { return [] }
+        return Self.recentFolders(in: destination)
+    }
+    private var selectedAgent: TerminalAgentOption? {
+        guard plainSession, let tool = choice.tool else { return nil }
+        return destination?.agents.first { $0.id == tool }
+    }
+
+    private func select(project id: String, directory path: String) {
+        if selectedProject != id {
+            pendingDirectory = path
+            selectedProject = id
+        }
+        directory = path
+    }
+
+    private func choose(project id: String, directory path: String, on host: TerminalHost) {
+        select(project: id, directory: path)
+        NewSessionMemory.record(RecentSessionFolder(project: id, directory: path), host: host.id)
+        issue = nil
+    }
+
+    private func recentLabel(_ folder: RecentSessionFolder) -> String {
+        #if os(macOS)
+        if destination?.host.isLocal == true { return (folder.directory as NSString).abbreviatingWithTildeInPath }
+        #endif
+        return folder.directory
+    }
+
+    private var agentBinding: Binding<String> {
+        Binding(get: { choice.tool ?? "" }, set: { id in
+            var next = choice
+            if next.tool != id { next.dropCustomModel() }
+            next.tool = id.isEmpty ? nil : id
+            next.normalise(for: destination?.agents.first { $0.id == id })
+            choice = next
+        })
+    }
+
+    #if os(macOS)
+    private func chooseLocalFolder() {
+        guard let destination, let project else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose"
+        panel.directoryURL = URL(fileURLWithPath: directory.isEmpty ? NSHomeDirectory() : directory, isDirectory: true)
+        let apply: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url, selectedHost == destination.id else { return }
+            choose(project: project.id, directory: url.path, on: destination.host)
+        }
+        if let window = NSApp.keyWindow, window.sheetParent == nil, window.attachedSheet == nil {
+            panel.beginSheetModal(for: window, completionHandler: apply)
+        } else {
+            panel.begin(completionHandler: apply)
+        }
+    }
+    #endif
+
+    private var destination: SessionDestination? {
+        guard var found = destinations.first(where: { $0.id == selectedHost }) else { return nil }
+        if let refreshed = refreshedAgents[found.id] { found.agents = refreshed }
+        return found
+    }
     private var project: TerminalProject? { destination?.projects.first { $0.id == selectedProject } }
 
-    private var title: String { signIn ? "Sign In" : recovery == nil ? "New Session" : "Start a Fresh Shell" }
+    private var title: String {
+        if signIn { return "Sign In" }
+        if recovery?.resumes_codex == true { return "Resume Codex Session" }
+        if recovery?.interrupted_by_reboot == true { return "Restore Session" }
+        return recovery == nil ? "New Session" : "Start a Fresh Shell"
+    }
+
+    private var folderSearch: FolderSessionSearch? {
+        guard !signIn, recovery == nil, let destination, let project,
+              directory.hasPrefix("/") else { return nil }
+        return FolderSessionSearch(host: destination.host, project: project.id, directory: directory)
+    }
+
+    private var startLabel: LocalizedStringKey {
+        if signIn { return "Sign In" }
+        if recovery?.resumes_codex == true { return "Resume Codex" }
+        if recovery?.interrupted_by_reboot == true { return "Restore" }
+        return recovery == nil ? "Start New" : "Start"
+    }
 
     private var startButton: some View {
-        Button(signIn ? "Sign In" : "Start", action: start)
+        Button(startLabel, action: start)
             .disabled(working || project == nil || (signIn ? loginTool == nil : directory.isEmpty))
     }
 
@@ -111,18 +299,8 @@ struct NewTerminalSession: View {
         #if os(macOS)
         if destination?.host.isLocal == true {
             Text(directory).textSelection(.enabled).font(.callout.monospaced())
-            Button("Choose Folder…", systemImage: "folder") { chooseLocalFolder = true }
+            Button("Choose Folder…", systemImage: "folder", action: chooseLocalFolder)
                 .disabled(project == nil)
-                .fileImporter(isPresented: $chooseLocalFolder, allowedContentTypes: [.folder]) { result in
-                    do {
-                        directory = try result.get().path
-                        issue = nil
-                    } catch {
-                        issue = error.localizedDescription
-                    }
-                }
-                .fileDialogDefaultDirectory(URL(fileURLWithPath: directory, isDirectory: true))
-                .fileDialogConfirmationLabel("Choose")
         } else {
             hostFolderSelector
         }
@@ -145,14 +323,66 @@ struct NewTerminalSession: View {
         }
     }
 
+    private func agentSection(_ agents: [TerminalAgentOption]) -> some View {
+        Section("Agent") {
+            Picker("Agent", selection: agentBinding) {
+                Text("None").tag("")
+                ForEach(agents) { agent in Text(agent.name).tag(agent.id) }
+            }
+            if let agent = selectedAgent {
+                Picker("Model", selection: $choice.model) {
+                    Text("Default").tag("")
+                    ForEach(agent.models, id: \.self) { Text($0).tag($0) }
+                    Text("Custom…").tag(AgentChoice.customModelTag)
+                }
+                if choice.model == AgentChoice.customModelTag {
+                    TextField("Model name", text: $choice.customModel)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+                }
+                Picker("Permissions", selection: $choice.permission) {
+                    Text("Default").tag("")
+                    ForEach(agent.permissions, id: \.self) { Text(agentPermissionName($0)).tag($0) }
+                }
+                if choice.permission == "bypass" {
+                    Text("The agent runs commands and edits files without asking.").foregroundStyle(.secondary)
+                }
+                if agent.accounts.count > 1 {
+                    Picker("Account", selection: $choice.account) {
+                        Text("Automatic").tag("")
+                        ForEach(agent.accounts) { Text($0.name).tag($0.id) }
+                    }
+                    if choice.account.isEmpty {
+                        Text("Uses the account your shell picks for this folder.").foregroundStyle(.secondary)
+                    }
+                }
+                if agent.missingActivityReports(account: choice.account) {
+                    Text("Terminal can’t show this agent’s activity or subagents on this host yet.")
+                        .foregroundStyle(.orange)
+                    Button("Agent Setup…") { showingAgentSetup = true }
+                }
+            }
+        }
+    }
+
     private var fields: some View {
         Form {
             if let recovery {
                 LabeledContent("Session", value: recovery.name)
                 if let destination { LabeledContent("Host", value: destination.host.name) }
                 if let project { LabeledContent("Location", value: project.name) }
-                Text("The previous process ended. Start a fresh shell in this location.")
-                    .foregroundStyle(.secondary)
+                Group {
+                    if recovery.resumes_codex == true {
+                        Text("Resume the saved Codex conversation in its original starting folder.")
+                    } else if recovery.interrupted_by_reboot == true {
+                        Text("The Mac restarted. Restore this session’s name and starting folder in a fresh shell.")
+                    } else {
+                        Text("The previous process ended. Start a fresh shell in this location.")
+                    }
+                }
+                .foregroundStyle(.secondary)
             } else {
                 Picker("Host", selection: $selectedHost) {
                     ForEach(destinations) { destination in
@@ -181,6 +411,38 @@ struct NewTerminalSession: View {
                         folderSelector
                     } else {
                         Text(directory).textSelection(.enabled).font(.callout.monospaced())
+                    }
+                    if !recentFolders.isEmpty {
+                        Menu("Recent Folders", systemImage: "clock") {
+                            if let destination {
+                                ForEach(recentFolders, id: \.self) { folder in
+                                    Button(recentLabel(folder)) {
+                                        choose(project: folder.project, directory: folder.directory, on: destination.host)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if plainSession, let agents = destination?.agents, !agents.isEmpty {
+                agentSection(agents)
+            }
+            if let destination, matchedFolder == folderSearch, !matches.isEmpty {
+                Section("Open an Existing Session") {
+                    ForEach(matches, id: \.session.stableIdentity) { match in
+                        Button {
+                            if let project { choose(project: project.id, directory: directory, on: destination.host) }
+                            openExisting(destination.host, match.session)
+                            dismiss()
+                        } label: {
+                            LabeledContent {
+                                Text(Date(timeIntervalSince1970: match.created_at), style: .relative)
+                            } label: {
+                                Label(match.session.name, systemImage: "terminal")
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -216,22 +478,65 @@ struct NewTerminalSession: View {
         #endif
         panel
         .onChange(of: selectedHost) { _, _ in
-            selectedProject = signIn ? TerminalProject.homeID : destination?.projects.first?.id ?? ""
             loginTool = signIn ? destination?.loginTools.first : nil
-            directory = project?.directory ?? ""
+            if signIn {
+                selectedProject = TerminalProject.homeID
+                directory = project?.directory ?? ""
+            } else if let destination {
+                let first = destination.projects.first
+                let start = recovery == nil ? Self.rememberedStart(in: destination) : nil
+                select(project: start?.project ?? first?.id ?? "", directory: start?.directory ?? first?.directory ?? "")
+                if recovery == nil { choice = AgentChoice(restoring: destination) }
+            }
         }
-        .onChange(of: selectedProject) { _, _ in directory = project?.directory ?? "" }
+        .onChange(of: selectedProject) { _, _ in
+            if let pendingDirectory {
+                directory = pendingDirectory
+                self.pendingDirectory = nil
+            } else if plainSession, let destination, let start = Self.rememberedStart(in: destination, project: selectedProject) {
+                directory = start.directory
+            } else {
+                directory = project?.directory ?? ""
+            }
+        }
         .sheet(isPresented: $browseFolders) {
             if let destination, let project {
                 TerminalFolderPicker(host: destination.host, project: project, startPath: directory) {
-                    directory = $0
+                    choose(project: project.id, directory: $0, on: destination.host)
                 }
             }
         }
+        .sheet(isPresented: $showingAgentSetup) {
+            if let destination, let setup = destination.agentSetup {
+                AgentSetupView(host: destination.host, agents: destination.agents, context: setup) { agents in
+                    refreshedAgents[destination.id] = agents
+                }
+            }
+        }
+        .task(id: folderSearch) { await findSessions(in: folderSearch) }
         .interactiveDismissDisabled(working)
         #if os(macOS)
         .frame(minWidth: 480, minHeight: signIn ? 300 : 385)
         #endif
+    }
+
+    private func findSessions(in search: FolderSessionSearch?) async {
+        matches = []
+        guard let search, var url = URLComponents(url: search.host.endpoint("session-matches"),
+                                                  resolvingAgainstBaseURL: false) else { return }
+        url.queryItems = [URLQueryItem(name: "project", value: search.project), URLQueryItem(name: "path", value: search.directory)]
+        guard let endpoint = url.url else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let request = try TerminalHTTP.request(endpoint, hostID: search.host.id)
+            let found: [FolderSessionMatch] = try await TerminalHTTP.fetch(request, on: search.host)
+            if !Task.isCancelled, folderSearch == search {
+                matchedFolder = search
+                matches = found
+            }
+        } catch {
+            // Folder suggestions are optional, including on older hosts.
+        }
     }
 
     private func start() {
@@ -241,10 +546,12 @@ struct NewTerminalSession: View {
         let title = loginTool.map { "\($0.name) Sign-in" }
             ?? recovery?.name ?? (trimmed.isEmpty ? project.defaultSessionName : trimmed)
         let startingFolder = !signIn && recovery == nil && directory != project.directory ? directory : nil
+        let agent = plainSession ? choice.launch(for: selectedAgent) : nil
         var payload = NewSessionRequest(project: project.id, title: title, replaces: recovery?.id,
-                                        login: loginTool?.rawValue, directory: startingFolder)
+                                        login: loginTool?.rawValue, directory: startingFolder, agent: agent)
         if lastHost == host.id, let lastRequest, lastRequest.title == title, lastRequest.project == project.id,
-           lastRequest.login == payload.login, lastRequest.directory == payload.directory {
+           lastRequest.login == payload.login, lastRequest.directory == payload.directory,
+           lastRequest.agent == payload.agent {
             payload = lastRequest
         }
         lastHost = host.id
@@ -263,12 +570,70 @@ struct NewTerminalSession: View {
                     lastRequest = nil
                     throw TerminalHostError.detail(outcome.message ?? "The host could not start the session.")
                 }
+                if plainSession {
+                    NewSessionMemory.record(RecentSessionFolder(project: project.id, directory: directory), host: host.id)
+                    NewSessionMemory.setAgent(agent, host: host.id)
+                }
                 didCreate(host, session)
                 dismiss()
             } catch {
                 issue = error.localizedDescription
             }
         }
+    }
+}
+
+/// The Agent section's state. Every value is checked against the agent actually selected, so a
+/// model, permission or account the agent does not offer can never be sent.
+private struct AgentChoice: Equatable {
+    static let customModelTag = "\u{1}custom-model"
+
+    var tool: String?
+    var model = ""
+    var customModel = ""
+    var permission = ""
+    var account = ""
+
+    init() {}
+
+    /// The last choice made on this host, when the host still offers that agent.
+    init(restoring destination: SessionDestination) {
+        guard let launch = NewSessionMemory.agent(host: destination.id),
+              let option = destination.agents.first(where: { $0.id == launch.tool }) else { return }
+        tool = option.id
+        if let remembered = launch.model {
+            if option.models.contains(remembered) {
+                model = remembered
+            } else {
+                model = Self.customModelTag
+                customModel = remembered
+            }
+        }
+        permission = launch.permissions ?? ""
+        account = launch.account ?? ""
+        normalise(for: option)
+    }
+
+    mutating func dropCustomModel() {
+        if model == Self.customModelTag { model = "" }
+        customModel = ""
+    }
+
+    mutating func normalise(for option: TerminalAgentOption?) {
+        guard let option else { self = AgentChoice(); return }
+        if !model.isEmpty, model != Self.customModelTag, !option.models.contains(model) { model = "" }
+        if !permission.isEmpty, !option.permissions.contains(permission) { permission = "" }
+        if !account.isEmpty, !option.accounts.contains(where: { $0.id == account }) { account = "" }
+    }
+
+    func launch(for option: TerminalAgentOption?) -> AgentLaunch? {
+        guard let option, tool == option.id else { return nil }
+        let custom = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenModel = model == Self.customModelTag ? custom : model
+        return AgentLaunch(tool: option.id,
+                           model: chosenModel.isEmpty ? nil : chosenModel,
+                           permissions: permission.isEmpty ? nil : permission,
+                           account: option.accounts.count > 1 && !account.isEmpty ? account : nil)
     }
 }
 

@@ -13,6 +13,7 @@ import os
 import pty
 import re
 import secrets
+import shlex
 import signal
 import socket
 import ssl
@@ -29,13 +30,15 @@ from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 import psutil
-from codex_runtime_activity import resumed_codex_state
+from codex_runtime_activity import RESUME_ID, codex_home, resumed_codex_state, resumed_conversation
 import job_sandbox
 import tmux_arguments
+from agent_launch import MODEL
 from native_restart import NativeRestarts
 from new_sessions import HOME_DESTINATION, LOGIN_PREFIX, NewSessions, PROJECT_ID, load_projects
 from pane_restart import PaneRestarts
 from project_jobs import JOB_PREFIX, MAX_PATCH, MAX_TASK, ProjectJobs, load_job_profiles
+import conversations
 from report_codex_activity import PROCESS_COMMANDS, agent_on_terminal, process_details
 from terminal_pairing import DEVICE_PREFIX, SECRET, PairingStore, SessionAccess, certificate_pin, host_name
 
@@ -60,7 +63,7 @@ FORMAT = "\t".join((
     "#{s/[\x01-\x1f\x7f]/ /g:@gitkittie_label}", "#{s/[\x01-\x1f\x7f]/ /g:@gitkittie_project}",
     "#{s/[\x01-\x1f\x7f]/ /g:@gitkittie_agent_state}",
     "#{s/[\x01-\x1f\x7f]/ /g:pane_current_command}",
-    "#{pane_tty}", "#{pane_pid}",
+    "#{pane_tty}", "#{pane_pid}", "#{pane_id}", "#{session_activity}",
 ))
 
 
@@ -113,7 +116,18 @@ def agent_roster(report, detected, terminal="", *, allow_bound_age=False):
                 or not isinstance(activity, str) or activity not in SUBAGENT_STATES):
             return None
         seen.add(identity)
-        roster.append({"id": identity, "name": label.strip(), "state": activity})
+        entry = {"id": identity, "name": label.strip(), "state": activity}
+        # Optional facts: one that fails validation is dropped, never the row.
+        task, model, started, parent = (row.get(key) for key in ("task", "model", "started", "parent"))
+        if isinstance(task, str) and len(task) <= 80 and task.strip() and task.isprintable():
+            entry["task"] = task.strip()
+        if isinstance(model, str) and MODEL.fullmatch(model):
+            entry["model"] = model
+        if type(started) is int and 0 <= started <= 999_999_999_999:
+            entry["started"] = started
+        if isinstance(parent, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", parent):
+            entry["parent"] = parent
+        roster.append(entry)
     return {
         "agent_name": name,
         "agent_state": state,
@@ -144,11 +158,55 @@ def agent_activity(report, foreground="", terminal=""):
 def codex_screen_state(output: bytes) -> str | None:
     # Only inspect the visible prompt area and return a state, never screen text.
     lines = [line.strip() for line in output.decode("utf-8", errors="replace").splitlines() if line.strip()][-10:]
-    if any(re.fullmatch(r"•\s+Working\s+\([^)]*\besc to interrupt\)", line) for line in lines):
+    if any(re.fullmatch(r"[•◦]\s+(?:Working|Thinking|Reconnecting[^()]*)\s+\([^)]*\besc to interrupt\)", line)
+           for line in lines):
         return "running"
     if any(re.fullmatch(r"›\s+Ask Codex to do anything", line) for line in lines):
         return "idle"
     return None
+
+
+def claude_foreground(pane_pid, terminal):
+    try:
+        pane = psutil.Process(pane_pid)
+        candidates = [pane, *pane.children(recursive=True)]
+    except psutil.Error:
+        return False
+    return any((details := process_details(process.pid)) and details.foreground
+               and agent_on_terminal(details, "claude", terminal) for process in candidates)
+
+
+def claude_screen_state(output: bytes) -> str | None:
+    lines = [line.strip() for line in output.decode("utf-8", errors="replace").splitlines() if line.strip()][-10:]
+    for index in range(len(lines) - 2, 1, -1):
+        if (re.fullmatch(r"─{4,}", lines[index]) and lines[index - 1].startswith("❯")
+                and re.fullmatch(r"─{4,}", lines[index - 2])):
+            footer = " ".join(lines[index + 1:])
+            if re.search(r"(?:^|·\s+)esc to interrupt(?:\s*·|$)", footer):
+                return "running"
+            if "? for shortcuts" in footer or (footer.startswith("⏵") and "shift+tab" in footer):
+                return "idle"
+            break
+    return None
+
+
+def reconcile_codex_activity(activity, runtime, report):
+    state = activity.get("agent_state")
+    if runtime is None or runtime.state == "unavailable" or state in {"waiting-for-input", "needs-attention"}:
+        return
+    if state is None:
+        activity["agent_state"] = runtime.state
+        return
+    if runtime.timestamp is None:
+        return
+    # Hook times use whole seconds. Keep the explicit report when the two
+    # sources cannot be ordered, including while a new turn is starting.
+    if report.startswith("{"):
+        reported = json.loads(report)["timestamp"]
+    else:
+        reported = int(report.split(":", 1)[0])
+    if runtime.timestamp >= reported + 1:
+        activity["agent_state"] = runtime.state
 
 
 @dataclass(frozen=True)
@@ -167,7 +225,16 @@ class Session:
     agent_name: str | None = None
     subagents_working: int | None = None
     subagents_done: int | None = None
-    subagent_roster: list[dict[str, str]] | None = None
+    subagent_roster: list[dict[str, str | int]] | None = None
+    last_used_at: int | None = None
+    codex_conversation: tuple[str, Path] | None = None
+
+    def payload(self):
+        body = asdict(self)
+        del body["codex_conversation"]
+        if self.kind == "tmux" and self.agent_name in conversations.AGENTS:
+            body["conversation"] = True
+        return body
 
 
 @dataclass(frozen=True)
@@ -198,7 +265,9 @@ class Tmux:
     def command(self, socket: str, *args: str, allow_start=False) -> list[str]:
         path = self.sockets[socket]
         options = ["-f", str(self.config)] if allow_start and self.config else []
-        return [self.executable, *([] if allow_start else ["-N"]), *options,
+        # GUI launches can lack a UTF-8 locale. tmux otherwise replaces the
+        # tab separators in its output, which makes the inventory unreadable.
+        return [self.executable, "-u", *([] if allow_start else ["-N"]), *options,
                 *(["-S", path] if path else []), *args]
 
     async def run(self, socket: str, *args: str, allow_start=False) -> tuple[int, bytes, bytes]:
@@ -241,40 +310,60 @@ class Tmux:
         result = []
         for line in out.decode("utf-8", errors="replace").rstrip("\n").split("\n") if out else []:
             fields = line.split("\t")
-            if len(fields) != 13:
+            if len(fields) != 15:
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
-            identity, pid, started, created, windows, clients, backend_name, label, project, report, foreground, terminal, pane_pid = fields
+            (identity, pid, started, created, windows, clients, backend_name, label, project,
+             report, foreground, terminal, pane_pid, pane, last_activity) = fields
             if not SESSION_ID.fullmatch(identity) or not all(s.isascii() and s.isdecimal() for s in fields[1:6]):
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
             job = backend_name.removeprefix(JOB_PREFIX) if backend_name.startswith(JOB_PREFIX) else None
+            ordinary_pane = not job and not backend_name.startswith(LOGIN_PREFIX)
+            if (read_activity and ordinary_pane and pane_pid.isdecimal()
+                    and (foreground in {"node", "bun"} or re.fullmatch(r"\d+\.\d+\.\d+", foreground))
+                    and await asyncio.to_thread(claude_foreground, int(pane_pid), terminal)):
+                foreground = "claude"
             if report.startswith("{"):
                 activity = await asyncio.to_thread(agent_activity, report, foreground, terminal)
             else:
                 activity = agent_activity(report, foreground)
-            if read_activity and foreground == "codex" and not job and not backend_name.startswith(LOGIN_PREFIX):
-                runtime = await asyncio.to_thread(resumed_codex_state, int(pane_pid), terminal) if pane_pid.isdecimal() else None
-                if runtime == "running" and activity.get("agent_state") not in {"waiting-for-input", "needs-attention"}:
-                    activity["agent_state"] = "running"
-                elif runtime == "idle" and activity.get("agent_state") == "running":
-                    activity["agent_state"] = "idle"
-                elif activity.get("agent_state") is None:
+            screen_state = {"codex": codex_screen_state, "claude": claude_screen_state}.get(AGENT_COMMANDS.get(foreground))
+            conversation = None
+            if read_activity and ordinary_pane and screen_state:
+                runtime = None
+                if foreground == "codex" and pane_pid.isdecimal():
+                    tracked = await asyncio.to_thread(resumed_conversation, int(pane_pid), terminal)
+                    runtime = await asyncio.to_thread(resumed_codex_state, tracked)
+                    if re.fullmatch(r"gitkittie-[0-9a-f]{32}", backend_name):
+                        conversation = tracked
+                        # A validated process-bound hook can report a newer conversation than argv.
+                        if report.startswith("{") and activity.get("agent_name") == "codex" and "subagent_roster" in activity:
+                            body = json.loads(report)
+                            thread, process = body.get("session"), body.get("process")
+                            if process and isinstance(thread, str) and RESUME_ID.fullmatch(thread):
+                                if (home := await asyncio.to_thread(codex_home, process["pid"])) is not None:
+                                    conversation = thread, home
+                    reconcile_codex_activity(activity, runtime, report)
+                if activity.get("agent_state") is None and re.fullmatch(r"%[0-9]+", pane):
                     try:
-                        code, screen, _ = await self.run(socket, "capture-pane", "-p", "-t", identity)
+                        code, screen, _ = await self.run(socket, "capture-pane", "-p", "-t", pane)
                     except web.HTTPServiceUnavailable:
                         code, screen = 1, b""
-                    if code == 0 and (state := codex_screen_state(screen)) is not None:
-                        if state != "idle" or runtime != "unavailable":
+                    if code == 0 and (state := screen_state(screen)) is not None:
+                        if state != "idle" or runtime is None:
                             activity["agent_state"] = state
+            if activity.get("subagents_working") and activity.get("agent_state") not in {"waiting-for-input", "needs-attention"}:
+                activity["agent_state"] = "running"
             result.append(Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
                                   int(windows), int(clients), kind="login" if backend_name.startswith(LOGIN_PREFIX) else "tmux",
                                   project=project, backend_name=backend_name,
-                                  job_id=job, **activity))
+                                  job_id=job, last_used_at=int(last_activity) if last_activity.isdecimal() else None,
+                                  codex_conversation=conversation, **activity))
         return result
 
-    async def resolve(self, socket: str, identity: str, generation: str) -> Session:
+    async def resolve(self, socket: str, identity: str, generation: str, *, read_activity: bool = False) -> Session:
         if socket not in self.sockets or not SESSION_ID.fullmatch(identity):
             raise web.HTTPBadRequest(text="Invalid session")
-        for session in await self.sessions(socket):
+        for session in await self.sessions(socket, read_activity=read_activity):
             if session.id == identity and session.generation == generation:
                 return session
         raise web.HTTPConflict(text="This session changed. Refresh the session list.")
@@ -282,7 +371,7 @@ class Tmux:
 
 class Host:
     def __init__(self, tmux: Tmux, credentials: dict[str, Device], native=None, *, restart_db=None, projects=None,
-                 job_profiles=None, job_root=None, pairing=None, name=None):
+                 job_profiles=None, job_root=None, pairing=None, name=None, boot_id=None, agent_instructions=None):
         self.tmux = tmux
         self.credentials = credentials
         self.native = native
@@ -298,7 +387,7 @@ class Host:
                         title TEXT, color TEXT NOT NULL, icon TEXT NOT NULL
                     )
                 """)
-        self.new_sessions = NewSessions(tmux, projects or {}, self.restarts.db) if may_launch and self.restarts else None
+        self.new_sessions = NewSessions(tmux, projects or {}, self.restarts.db, boot_id, agent_instructions) if may_launch and self.restarts else None
         self.jobs = ProjectJobs(tmux, projects, job_profiles, self.restarts.db, job_root) if job_profiles else None
         self.native_input = asyncio.Lock()
         self.native_restarts = NativeRestarts(native, self.restarts.db, self.native_input) if native and self.restarts else None
@@ -320,6 +409,20 @@ class Host:
             "SELECT title, color, icon FROM host_appearance WHERE singleton = 1").fetchone()
         title, color, icon = row if row else (None, "cyan", "desktopcomputer")
         return {"title": title or self.name, "color": color, "icon": icon}
+
+    async def agent_setup(self, request):
+        device = self.authenticate(request)
+        if self.new_sessions is None or not self.may_edit_appearance(request, device):
+            raise web.HTTPForbidden(text="This device cannot set up agents on the host.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid agent setup request.")
+        if not isinstance(body, dict) or not all(isinstance(body.get(key), str) for key in ("tool", "account", "action")):
+            raise web.HTTPBadRequest(text="Invalid agent setup request.")
+        result = await asyncio.to_thread(self.new_sessions.set_up_agent, body["tool"], body["account"], body["action"],
+                                         self.tmux.executable)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def edit_appearance(self, request):
         device = self.authenticate(request)
@@ -395,6 +498,8 @@ class Host:
 
     async def inventory(self, request: web.Request) -> web.Response:
         device = self.authenticate(request)
+        observed_at = time.time_ns()
+        previously_live = self.new_sessions.live_before_inventory() if self.new_sessions else {}
         sources = {socket: self.tmux.sessions(socket, read_activity=True) for socket in self.tmux.sockets}
         if self.native is not None:
             sources["iterm2"] = self.native_sessions()
@@ -406,15 +511,23 @@ class Host:
                     raise result
                 errors[socket] = result.text
             else:
-                active[socket] = {session.backend_name for session in result}
-                sessions.extend(asdict(session) for session in result if self.can_view(device, session))
+                active[socket] = {session.backend_name: (session.last_used_at, session.codex_conversation) for session in result}
+                sessions.extend(session.payload() for session in result if self.can_view(device, session))
+        if self.new_sessions:
+            self.new_sessions.remember_inventory(previously_live, active, observed_at)
         projects = self.new_sessions.list_projects(device.session_destinations) if self.new_sessions else []
         recovery = self.new_sessions.recoverable(device.session_destinations, active) if self.new_sessions else []
         appearance = self.appearance() if self.restarts is not None else None
+        agents = await asyncio.to_thread(self.new_sessions.agents, device) if self.new_sessions else []
+        agent_instructions = await asyncio.to_thread(self.new_sessions.agent_instructions, device) if self.new_sessions else None
         return web.json_response({"sessions": sessions, "errors": errors, "may_control": device.control,
                                   "projects": projects, "recoverable": recovery, "online_sources": sorted(active),
                                   "login_tools": self.new_sessions.login_tools(device) if self.new_sessions else [],
                                   "folder_browser": self.new_sessions is not None and device.control and bool(projects),
+                                  "recent_folders": self.new_sessions.recent_folders(device) if self.new_sessions else [],
+                                  "agents": agents,
+                                  "agent_instructions": agent_instructions,
+                                  "may_setup_agents": self.new_sessions is not None and self.may_edit_appearance(request, device),
                                    "device_stats": self.device_stats(),
                                   "host_name": appearance["title"] if appearance is not None else self.name,
                                   "appearance": appearance,
@@ -443,6 +556,32 @@ class Host:
         except ValueError:
             raise web.HTTPBadRequest(text="Invalid new session request.")
         return web.json_response(await self.new_sessions.request(device, payload))
+
+    async def matching_sessions(self, request):
+        device = self.authenticate(request)
+        if not device.control:
+            raise web.HTTPForbidden(text="This device cannot look up sessions by folder.")
+        path = self.new_sessions.folder(device, request.query.get("project"), request.query.get("path"))
+        socket = self.new_sessions.projects[request.query.get("project")].socket
+        sessions = await self.tmux.sessions(socket)
+        matches = []
+        if sessions:
+            fields = "#{session_id}\t#{pid}.#{start_time}.#{session_created}\tx#{q:pane_current_path}"
+            status, data, _ = await self.tmux.run(socket, "list-sessions", "-F", fields)
+            if status == 0:
+                try:
+                    values = shlex.split(data.decode("utf-8"))
+                except ValueError as error:
+                    raise web.HTTPServiceUnavailable(text="Could not read the session folders.") from error
+                if len(values) % 3:
+                    raise web.HTTPServiceUnavailable(text="Could not read the session folders.")
+                keys = {(identity, generation) for identity, generation, directory in zip(values[::3], values[1::3], values[2::3])
+                        if directory == "x" + str(path)}
+                matches = [{"session": session.payload(), "created_at": int(session.generation.rsplit(".", 1)[1])}
+                           for session in sessions if (session.id, session.generation) in keys
+                           and session.kind == "tmux" and not session.job_id and self.can_view(device, session)]
+        matches.sort(key=lambda item: item["created_at"], reverse=True)
+        return web.json_response(matches[:5], headers={"Cache-Control": "no-store"})
 
     async def session_directories(self, request):
         device = self.authenticate(request)
@@ -476,6 +615,63 @@ class Host:
             size += len(encoded)
             kept.append(line)
         return web.json_response({"lines": list(reversed(kept))}, headers={"Cache-Control": "no-store"})
+
+    async def session_conversation(self, request):
+        device = self.authenticate(request)
+        query = request.query
+        socket, identity, generation = (query.get(key, "") for key in ("socket", "id", "generation"))
+        offsets = {}
+        for key in ("before", "after", "limit"):
+            if key in query:
+                if not (query[key].isascii() and query[key].isdecimal() and len(query[key]) <= 15):
+                    raise web.HTTPBadRequest(text="Invalid conversation request.")
+                offsets[key] = int(query[key])
+        if "before" in offsets and "after" in offsets:
+            raise web.HTTPBadRequest(text="Invalid conversation request.")
+        if socket == "iterm2":
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        session = await self.tmux.resolve(socket, identity, generation, read_activity=True)
+        if not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session belongs to another device.")
+        if session.kind != "tmux" or session.agent_name not in conversations.AGENTS:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        status, data, _ = await self.tmux.run(
+            socket, "display-message", "-p", "-t", session.id, "#{pane_pid}\t#{pane_tty}\t#{@gitkittie_agent_state}\t#{pane_current_path}")
+        fields = data.decode("utf-8", errors="replace").rstrip("\n").split("\t", 3) if status == 0 else []
+        if len(fields) != 4:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        path = await asyncio.to_thread(self.conversation_file, session, *fields)
+        if path is None:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        try:
+            page = await asyncio.to_thread(
+                conversations.read_page, path, session.agent_name, before=offsets.get("before"),
+                after=offsets.get("after"), limit=offsets.get("limit", conversations.DEFAULT_LIMIT))
+        except conversations.BadOffset as error:
+            raise web.HTTPBadRequest(text=str(error))
+        except OSError:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        return web.json_response(page, headers={"Cache-Control": "no-store"})
+
+    def conversation_file(self, session, pane_pid, terminal, report, folder):
+        home = Path.home()
+        if session.agent_name == "claude":
+            started = conversations.claude_started(int(pane_pid), terminal) if pane_pid.isdecimal() else None
+            return conversations.locate_claude(home, report, folder, started)
+        thread = session.codex_conversation[0] if session.codex_conversation else None
+        if thread is None and report.startswith("{"):
+            try:
+                body = json.loads(report)
+            except (ValueError, RecursionError):
+                body = None
+            if isinstance(body, dict) and body.get("agent") == "codex" and isinstance(body.get("session"), str):
+                thread = body["session"]
+        located = conversations.locate_codex(home, thread)
+        if located is None and pane_pid.isdecimal():
+            launch = conversations.codex_launch(int(pane_pid), terminal)
+            if launch is not None:
+                located = conversations.locate_codex_by_start(home, *launch)
+        return located
 
     async def list_panes(self, request):
         self.authorize_restart(request)
@@ -544,7 +740,7 @@ class Host:
             target = await self.tmux.resolve(*key)
         if target is None:
             raise web.HTTPConflict(text="The renamed session is no longer available.")
-        return web.json_response(asdict(target), headers={"Cache-Control": "no-store"})
+        return web.json_response(target.payload(), headers={"Cache-Control": "no-store"})
 
     async def close_session(self, request):
         device = self.authenticate(request)
@@ -554,7 +750,8 @@ class Host:
         if key[0] == "iterm2" and self.native is not None:
             await self.native.close_pane(*key[1:])
         else:
-            session = await self.tmux.resolve(*key)
+            observed_at = time.time_ns()
+            session = await self.tmux.resolve(*key, read_activity=True)
             if session.kind == "login" or session.job_id is not None or not self.can_view(device, session):
                 raise web.HTTPForbidden(text="This session cannot be closed from the sidebar.")
             # Check the generation again inside tmux before killing the session.
@@ -563,6 +760,8 @@ class Host:
                                                  f"kill-session -t '{session.id}'", "display-message -p stale")
             if code or output.strip():
                 raise web.HTTPConflict(text="This session changed or could not be closed. Refresh the session list.")
+            if self.new_sessions:
+                self.new_sessions.remember_closed(session, observed_at)
         return web.json_response({"closed": True}, headers={"Cache-Control": "no-store"})
 
     async def codex_resume(self, request):
@@ -908,10 +1107,12 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     app.router.add_get("/v1/sessions", host.inventory, allow_head=False)
     app.router.add_get("/v1/attach", host.attach, allow_head=False)
     app.router.add_get("/v1/history", host.session_history, allow_head=False)
+    app.router.add_get("/v1/session-conversation", host.session_conversation, allow_head=False)
     app.router.add_post("/v1/session-image", host.upload_image)
     app.router.add_post("/v1/session-name", host.rename_session)
     app.router.add_post("/v1/session-close", host.close_session)
     app.router.add_post("/v1/host-appearance", host.edit_appearance)
+    app.router.add_post("/v1/agent-setup", host.agent_setup)
     app.router.add_get("/v1/session-codex-resume", host.codex_resume, allow_head=False)
     if host.pairing is not None:
         app.router.add_post("/v1/pair", host.redeem_invite)
@@ -957,6 +1158,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     if host.new_sessions is not None:
         app.router.add_post("/v1/sessions", host.new_session)
         app.router.add_get("/v1/session-directories", host.session_directories, allow_head=False)
+        app.router.add_get("/v1/session-matches", host.matching_sessions, allow_head=False)
 
         async def reconcile_sessions(_app):
             await host.new_sessions.reconcile_replacements()
@@ -1185,7 +1387,7 @@ async def serve_local_and_network(app, local_port, address, port, tls, relay_por
             loop.remove_signal_handler(signum)
 
 
-def main(argv=None):
+def main(argv=None, *, boot_id=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credentials", type=Path)
     parser.add_argument("--name", type=host_name, help="Display name reported to paired clients")
@@ -1202,6 +1404,7 @@ def main(argv=None):
     parser.add_argument("--no-default", action="store_true")
     parser.add_argument("--projects", type=Path, help="JSON file of project directories for New Session")
     parser.add_argument("--job-profiles", type=Path, help="JSON file of approved project commands")
+    parser.add_argument("--agent-instructions", type=Path, help="Global agent instructions folder (default ~/Projects/Agents)")
     parser.add_argument("--iterm2", action="store_true", help="Allow access to ordinary iTerm2 panes (macOS)")
     parser.add_argument("--advertise-name", help="Bonjour name shown to nearby clients")
     parser.add_argument("--advertise-url", help="HTTPS endpoint announced to nearby clients")
@@ -1231,6 +1434,8 @@ def main(argv=None):
         if not socket.is_absolute():
             parser.error("--socket requires an absolute path")
         sockets[f"socket-{index}"] = str(socket)
+    if args.agent_instructions is not None and not args.agent_instructions.is_absolute():
+        parser.error("--agent-instructions requires an absolute path")
     if not sockets and not args.iterm2:
         parser.error("Provide at least one tmux socket")
     configuration = args.credentials or args.pairing_store
@@ -1280,7 +1485,8 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         parser.error(str(error))
     app = create_app(Host(Tmux(args.tmux, sockets, args.tmux_config), credentials, native, restart_db=restart_db, projects=projects,
-                          job_profiles=job_profiles, job_root=job_root, pairing=pairing, name=args.name),
+                          job_profiles=job_profiles, job_root=job_root, pairing=pairing, name=args.name, boot_id=boot_id,
+                          agent_instructions=args.agent_instructions),
                      pairing_requests=args.local_port is not None,
                      pairing_pin=pairing_pin)
     if advertisement:

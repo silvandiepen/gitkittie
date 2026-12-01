@@ -7,9 +7,11 @@ import sqlite3
 import stat
 import time
 from contextlib import closing
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
+from typing import NamedTuple
 
 import psutil
 
@@ -17,10 +19,28 @@ from report_codex_activity import agent_on_terminal, process_details
 
 RESUME_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 STATE_DB = re.compile(r"state_(\d+)\.sqlite")
-LIFECYCLE = {"task_started": "running", "task_complete": "idle", "turn_aborted": "idle"}
+LIFECYCLE = {"task_started": "running", "task_complete": "done", "turn_aborted": "idle"}
 MAX_TAIL_BYTES = 64 * 1024 * 1024
 LIFECYCLE_FIELD = re.compile(rb'"type"\s*:\s*"(?:task_started|task_complete|turn_aborted)"')
 ACTIVE_FRESHNESS = 300
+
+
+class CodexLifecycle(NamedTuple):
+    state: str
+    timestamp: float | None = None
+
+
+def codex_home(pid):
+    try:
+        override = psutil.Process(pid).environ().get("CODEX_HOME")
+        if override:
+            path = Path(override)
+            if not path.is_absolute():
+                path = Path(psutil.Process(pid).cwd()) / path
+            return path.resolve()
+        return Path.home() / ".codex"
+    except (OSError, RuntimeError, psutil.Error):
+        return None
 
 
 def resumed_conversation(pane_pid, terminal):
@@ -32,9 +52,8 @@ def resumed_conversation(pane_pid, terminal):
             argv = process.cmdline()
             for command, thread in zip(argv[1:], argv[2:]):
                 if command == "resume" and RESUME_ID.fullmatch(thread):
-                    environment = process.environ()
-                    home = environment.get("CODEX_HOME")
-                    return thread, Path(home) if home else Path.home() / ".codex"
+                    if (home := codex_home(process.pid)) is not None:
+                        return thread, home
     except psutil.Error:
         return None
     return None
@@ -121,12 +140,20 @@ def lifecycle_in(tail):
             continue
         if payload.get("root_turn_id") not in (None, payload.get("turn_id")):
             continue
-        return LIFECYCLE[kind]
+        timestamp = event.get("timestamp")
+        observed = None
+        if isinstance(timestamp, str):
+            try:
+                instant = datetime.fromisoformat(timestamp)
+                if instant.tzinfo is not None:
+                    observed = instant.timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        return CodexLifecycle(LIFECYCLE[kind], observed)
     return None
 
 
-def resumed_codex_state(pane_pid, terminal):
-    tracked = resumed_conversation(pane_pid, terminal)
+def resumed_codex_state(tracked):
     if tracked is None:
         return None
     thread, home = tracked
@@ -135,9 +162,9 @@ def resumed_codex_state(pane_pid, terminal):
         try:
             attributes = path.stat()
             if stat.S_ISREG(attributes.st_mode) and attributes.st_uid == os.getuid():
-                state = reader_for(path).read(path)
-                if state == "idle" or (state == "running" and time.time() - attributes.st_mtime < ACTIVE_FRESHNESS):
-                    return state
+                lifecycle = reader_for(path).read(path)
+                if lifecycle and (lifecycle.state != "running" or time.time() - attributes.st_mtime < ACTIVE_FRESHNESS):
+                    return lifecycle
         except OSError:
             pass
-    return "unavailable"
+    return CodexLifecycle("unavailable")

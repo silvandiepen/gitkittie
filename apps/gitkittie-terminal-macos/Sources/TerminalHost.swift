@@ -18,6 +18,7 @@ struct TerminalHost: Codable, Identifiable, Hashable {
     let url: URL
     let certificateSHA256: String?
     private(set) var appearance: TerminalHostAppearance?
+    var wakeRelayURL: URL?
 
     var isLocal: Bool { ["localhost", "127.0.0.1"].contains(url.host ?? "") }
 
@@ -68,8 +69,9 @@ struct TerminalHost: Codable, Identifiable, Hashable {
         return components.url ?? endpoint
     }
 
-    func reference(to session: TerminalSession) -> String? {
-        guard var parts = URLComponents(url: endpoint("attach"), resolvingAgainstBaseURL: false) else { return nil }
+    func reference(to session: TerminalSession, at address: URL? = nil) -> String? {
+        let endpoint = address.map { $0.appendingPathComponent("v1").appendingPathComponent("attach") } ?? self.endpoint("attach")
+        guard var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return nil }
         parts.queryItems = [
             URLQueryItem(name: "socket", value: session.socket),
             URLQueryItem(name: "id", value: session.id),
@@ -83,8 +85,29 @@ struct TerminalSessionReference {
     let endpoint: URL
     let identity: [String]
 
+    static func link(to reference: String) -> URL? {
+        guard let target = Self(reference), target.endpoint.scheme == "https" else { return nil }
+        var link = URLComponents()
+        link.scheme = "gitkittie-terminal"
+        link.host = "session"
+        link.queryItems = [URLQueryItem(name: "ref", value: reference)]
+        return link.url
+    }
+
+    init?(link: URL) {
+        guard let parts = URLComponents(url: link, resolvingAgainstBaseURL: false),
+              parts.scheme == "gitkittie-terminal", parts.host == "session", parts.path.isEmpty,
+              parts.port == nil, parts.user == nil, parts.password == nil, parts.fragment == nil,
+              let items = parts.queryItems, items.count == 1, items[0].name == "ref",
+              let reference = items[0].value else { return nil }
+        self.init(reference)
+        guard endpoint.scheme == "https" else { return nil }
+    }
+
     init?(_ reference: String) {
         guard var parts = URLComponents(string: reference), parts.fragment == nil,
+              parts.user == nil, parts.password == nil, parts.host != nil,
+              parts.path.hasSuffix("/v1/attach"),
               let items = parts.queryItems, items.count == 3 else { return nil }
         let values = ["socket", "id", "generation"].compactMap { key in
             items.first { $0.name == key }?.value
@@ -107,11 +130,14 @@ struct TerminalSession: Codable, Hashable {
     let kind: String?
     let project: String?
     let job_id: String?
+    let backend_name: String?
     let agent_state: String?
     let agent_name: String?
     let subagents_working: Int?
     let subagents_done: Int?
     let subagent_roster: [TerminalSubagent]?
+    /// The host can show this session's agent conversation as Chat.
+    let conversation: Bool?
 
     var isNativeITerm: Bool { kind == "iterm2" }
     var isLogin: Bool { kind == "login" }
@@ -158,6 +184,12 @@ struct TerminalSubagent: Codable, Hashable, Identifiable {
     let id: String
     let name: String
     let state: String
+    /// Newer hosts also report what the subagent is doing, which model it runs, when it started
+    /// (Unix seconds) and the row it was started by. Older hosts send none of these.
+    let task: String?
+    let model: String?
+    let started: TimeInterval?
+    let parent: String?
 
     var statusLabel: String {
         if let activity = TerminalAgentState(rawValue: state) { return activity.label }
@@ -221,7 +253,7 @@ enum TerminalAgentState: String {
     }
 }
 
-struct SessionSelection: Hashable {
+struct SessionSelection: Codable, Hashable {
     let hostID: UUID
     let socket: String
     let sessionID: String
@@ -241,6 +273,10 @@ struct TerminalInventory: Decodable {
     let may_edit_appearance: Bool?
     let login_tools: [String]?
     let folder_browser: Bool?
+    let recent_folders: [RecentSessionFolder]?
+    let agents: [TerminalAgentOption]?
+    let agent_instructions: TerminalAgentInstructions?
+    let may_setup_agents: Bool?
     let image_uploads: Bool?
     let session_rename: Bool?
     let session_close: Bool?
@@ -565,10 +601,10 @@ struct TerminalHTTP {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func fetch<T: Decodable>(_ request: URLRequest, on host: TerminalHost) async throws -> T {
+    static func fetch<T: Decodable>(_ request: URLRequest, on host: TerminalHost, expectedStatus: Int = 200) async throws -> T {
         let (data, response) = try await load(request, on: host)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else {
+        guard status == expectedStatus else {
             if !(300..<400).contains(status),
                let text = String(data: data, encoding: .utf8), !text.isEmpty, text.count < 300 {
                 throw TerminalHostError.detail(text)

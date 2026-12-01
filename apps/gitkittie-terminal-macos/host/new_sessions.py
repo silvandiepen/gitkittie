@@ -5,12 +5,16 @@ import json
 import os
 import re
 import shutil
-from dataclasses import asdict, dataclass, replace
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import UUID
 
 from aiohttp import web
+import agent_launch
 import tmux_arguments
+from agent_setup import AgentSetup
+from codex_runtime_activity import RESUME_ID
 
 PROJECT_ID = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 HOME_DESTINATION = "@home"
@@ -35,16 +39,26 @@ exit "$status"
 """
 
 
-def login_command(tool):
-    command, *arguments = LOGIN_COMMANDS[tool]
+def tool_search_path():
     home = Path.home()
     nvm = sorted((home / ".nvm/versions/node").glob("v[0-9]*.*/bin"),
                  key=lambda folder: tuple(int(part) for part in re.findall(r"\d+", folder.parent.name)), reverse=True)
     directories = [os.environ.get("NVM_BIN"), str(home / ".local/bin"), *map(str, nvm), str(home / ".bun/bin"),
                    os.environ.get("PATH", os.defpath), "/opt/homebrew/bin", "/usr/local/bin"]
-    path = os.pathsep.join(directory for directory in directories if directory)
+    return os.pathsep.join(directory for directory in directories if directory)
+
+
+def login_command(tool):
+    command, *arguments = LOGIN_COMMANDS[tool]
+    path = tool_search_path()
     executable = shutil.which(command, path=path)
     return ["/bin/sh", "-c", LOGIN_SCRIPT, "login", path, executable, *arguments] if executable else None
+
+
+CODEX_RESUME_SCRIPT = """
+PATH="$1" CODEX_HOME="$2" "$3" resume "$4"
+exec "$5" -l
+"""
 
 
 @dataclass(frozen=True)
@@ -73,12 +87,15 @@ def load_projects(path: Path, sockets: dict[str, str | None]) -> dict[str, Proje
 
 
 class NewSessions:
-    def __init__(self, tmux, projects, db):
+    def __init__(self, tmux, projects, db, boot_id=None, agent_instructions=None):
         self.tmux = tmux
         self.projects = dict(projects)
         if tmux.sockets:
             self.projects[HOME_DESTINATION] = Project("Home Folder", Path.home().resolve(), next(iter(tmux.sockets)))
         self.db = db
+        self.boot_id = boot_id
+        self.home = Path.home()
+        self.agent_setup = AgentSetup(agent_instructions)
         self.pending = {}
         with db:
             db.execute("""
@@ -96,6 +113,14 @@ class NewSessions:
                 db.execute("ALTER TABLE new_sessions ADD COLUMN launch_directory TEXT")
             if "display_label" not in columns:
                 db.execute("ALTER TABLE new_sessions ADD COLUMN display_label TEXT")
+            if "last_live_boot" not in columns:
+                db.execute("ALTER TABLE new_sessions ADD COLUMN last_live_boot TEXT")
+            if "agent" not in columns:
+                db.execute("ALTER TABLE new_sessions ADD COLUMN agent TEXT")
+            for column, kind in (("last_used_at", "INTEGER"), ("codex_thread", "TEXT"),
+                                 ("codex_home", "TEXT"), ("codex_observed_at", "INTEGER")):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE new_sessions ADD COLUMN {column} {kind}")
             db.execute("CREATE INDEX IF NOT EXISTS session_replacement ON new_sessions(replaces)")
 
     async def close(self):
@@ -126,6 +151,20 @@ class NewSessions:
         if not device.control or HOME_DESTINATION not in device.session_destinations or HOME_DESTINATION not in self.projects:
             return []
         return [tool for tool in LOGIN_COMMANDS if login_command(tool)]
+
+    def agents(self, device):
+        if not device.control or not device.session_destinations:
+            return []
+        return self.agent_setup.snapshot(tool_search_path(), self.home)[0]
+
+    def agent_instructions(self, device):
+        if not device.control or not device.session_destinations:
+            return None
+        return self.agent_setup.snapshot(tool_search_path(), self.home)[1]
+
+    def set_up_agent(self, tool, account, action, tmux):
+        agents, instructions = self.agent_setup.apply(tool, account, action, tool_search_path(), self.home, tmux)
+        return {"agents": agents, "agent_instructions": instructions}
 
     def may_view_login(self, device, backend_name):
         identity = backend_name.removeprefix(LOGIN_PREFIX)
@@ -171,22 +210,96 @@ class NewSessions:
         return {"path": str(current), "parent": str(current.parent) if current != root else None,
                 "folders": entries[:500], "truncated": len(entries) > 500}
 
+    def live_before_inventory(self):
+        if self.boot_id is None:
+            return {}
+        return dict(self.db.execute("SELECT id, socket FROM new_sessions WHERE last_live_boot = ?",
+                                    (self.boot_id,)))
+
+    def remember_inventory(self, previous, active, observed_at):
+        ended = [(identity, self.boot_id) for identity, socket in previous.items()
+                 if socket in active and self.tmux_name(identity) not in active[socket]]
+        live = [(self.boot_id, used_at, name.removeprefix("gitkittie-"), socket, self.boot_id, used_at)
+                for socket, names in active.items() for name, (used_at, _) in names.items()
+                if re.fullmatch(r"gitkittie-[0-9a-f]{32}", name)]
+        with self.db:
+            self.db.executemany("UPDATE new_sessions SET last_live_boot = NULL WHERE id = ? AND last_live_boot = ?", ended)
+            self.db.executemany("""
+                UPDATE new_sessions SET last_live_boot = ?, last_used_at = MAX(COALESCE(last_used_at, 0), COALESCE(?, 0))
+                WHERE id = ? AND socket = ? AND last_live_boot IS NOT ''
+                AND (last_live_boot IS NOT ? OR COALESCE(last_used_at, 0) < ?)
+            """, live)
+
+            for socket, names in active.items():
+                for name, (_, conversation) in names.items():
+                    if conversation and re.fullmatch(r"gitkittie-[0-9a-f]{32}", name):
+                        self.remember_codex(socket, name, conversation, observed_at)
+
+    def remember_codex(self, socket, backend_name, conversation, observed_at):
+        thread, home = conversation
+        self.db.execute("""
+            UPDATE new_sessions SET codex_thread = ?, codex_home = ?, codex_observed_at = ?
+            WHERE id = ? AND socket = ? AND last_live_boot IS NOT ''
+            AND (codex_observed_at IS NULL OR codex_observed_at < ?)
+        """, (thread, str(home), observed_at, backend_name.removeprefix("gitkittie-"), socket, observed_at))
+
+    def remember_closed(self, session, observed_at):
+        # An older inventory snapshot may still list the shell after a successful close.
+        if re.fullmatch(r"gitkittie-[0-9a-f]{32}", session.backend_name):
+            with self.db:
+                if session.codex_conversation:
+                    self.remember_codex(session.socket, session.backend_name, session.codex_conversation, observed_at)
+                self.db.execute("""
+                    UPDATE new_sessions SET last_live_boot = '',
+                        last_used_at = MAX(COALESCE(last_used_at, 0), COALESCE(?, 0))
+                    WHERE id = ? AND socket = ?
+                """, (session.last_used_at, session.backend_name.removeprefix("gitkittie-"), session.socket))
+
+    def recent_folders(self, device):
+        if not device.control:
+            return []
+        rows = self.db.execute("""
+            SELECT project, socket, launch_directory FROM new_sessions
+            WHERE owner = ? AND login IS NULL AND json_extract(result, '$.state') = 'created'
+            GROUP BY project, socket, launch_directory ORDER BY MAX(rowid) DESC
+        """, (device.name,))
+        result, seen = [], set()
+        for project_id, socket, directory in rows:
+            project = self.projects.get(project_id)
+            if project_id not in device.session_destinations or not project or project.socket != socket:
+                continue
+            folder = directory or str(project.directory)
+            key = project_id, folder
+            if key not in seen:
+                seen.add(key)
+                result.append({"project": project_id, "directory": folder})
+                if len(result) == 8:
+                    break
+        return result
+
     def recoverable(self, allowed, active):
         if not allowed:
             return []
         rows = self.db.execute("""
-            SELECT original.id, original.project, original.socket, COALESCE(original.display_label, original.label), original.launch_directory FROM new_sessions original
+            SELECT original.id, original.project, original.socket, COALESCE(original.display_label, original.label), original.launch_directory, original.last_live_boot, original.last_used_at, original.codex_thread
+            FROM new_sessions original
             WHERE original.login IS NULL AND json_extract(original.result, '$.state') = 'created' AND NOT EXISTS (
                 SELECT 1 FROM new_sessions replacement WHERE replacement.replaces = original.id
                 AND (replacement.result IS NULL OR json_extract(replacement.result, '$.state') = 'created')
-            ) ORDER BY original.rowid DESC
-        """)
+            ) ORDER BY (COALESCE(original.last_live_boot, '') NOT IN ('', ?)) DESC, original.last_used_at DESC, original.rowid DESC
+        """, (self.boot_id,))
         result = []
-        for identity, project_id, socket, title, folder in rows:
+        for identity, project_id, socket, title, folder, last_live_boot, used_at, codex_thread in rows:
             project = self.projects.get(project_id)
             if (project_id in allowed and project and project.socket == socket and socket in active
                     and self.tmux_name(identity) not in active[socket]):
                 item = {"id": identity, "project": project_id, "name": title}
+                if self.boot_id and last_live_boot and last_live_boot != self.boot_id:
+                    item["interrupted_by_reboot"] = True
+                if codex_thread:
+                    item["resumes_codex"] = True
+                if used_at:
+                    item["last_used_at"] = used_at
                 if folder is not None:
                     item["directory"] = folder
                 result.append(item)
@@ -215,6 +328,13 @@ class NewSessions:
                 raise web.HTTPBadRequest(text="Choose a supported sign-in tool in the Home Folder.")
             if not device.control:
                 raise web.HTTPForbidden(text="This device cannot start sign-in sessions.")
+        agent, command = None, []
+        if data.get("agent") is not None:
+            if login is not None or replaces:
+                raise web.HTTPBadRequest(text="An agent can only start in a new session.")
+            if not device.control:
+                raise web.HTTPForbidden(text="This device cannot start an agent.")
+            agent, command = agent_launch.launch_command(data["agent"], tool_search_path(), self.home)
         if replaces:
             original = self.db.execute("SELECT launch_directory FROM new_sessions WHERE id = ?", (replaces,)).fetchone()
             if original:
@@ -223,38 +343,54 @@ class NewSessions:
         override = str(folder) if requested_folder is not None else None
         active = await self.tmux.sessions(project.socket) if replaces else ()
         recorded = self.db.execute(
-            "SELECT owner, project, socket, label, replaces, login, launch_directory, result FROM new_sessions WHERE id = ?",
+            "SELECT owner, project, socket, label, replaces, login, launch_directory, agent, result FROM new_sessions WHERE id = ?",
             (identity,)).fetchone()
         if recorded:
-            if (device.name, project_id, project.socket, title, replaces, login, override) != recorded[:7]:
+            if (device.name, project_id, project.socket, title, replaces, login, override, agent) != recorded[:8]:
                 raise web.HTTPConflict(text="This session request ID is already in use.")
             if identity in self.pending:
                 return await asyncio.shield(self.pending[identity])
-            if recorded[7] is not None:
-                return json.loads(recorded[7])
+            if recorded[8] is not None:
+                return json.loads(recorded[8])
             return await self.recover(identity, project.socket, project_id, title, login)
 
         if not folder.is_dir() or folder.resolve() != folder:
             raise web.HTTPConflict(text="The launch directory is unavailable on this host.")
+        conversation = None
+        if login:
+            command = login_command(login)
+            if command is None:
+                raise web.HTTPConflict(text="This sign-in tool is not installed on the host.")
         if replaces:
-            self.authorize_replacement(replaces, project_id, project.socket, title, active)
-        command = login_command(login) if login else []
-        if command is None:
-            raise web.HTTPConflict(text="This sign-in tool is not installed on the host.")
+            thread, home = self.authorize_replacement(replaces, project_id, project.socket, title, active)
+            if thread:
+                if not device.control:
+                    raise web.HTTPForbidden(text="This device cannot resume Codex conversations.")
+                if not RESUME_ID.fullmatch(thread) or not home or not Path(home).is_absolute():
+                    raise web.HTTPConflict(text="The saved Codex conversation could not be verified.")
+                path = tool_search_path()
+                executable = shutil.which("codex", path=path)
+                if not executable:
+                    raise web.HTTPConflict(text="Codex is not installed on the host.")
+                conversation = thread, home
+                command = ["/bin/sh", "-c", CODEX_RESUME_SCRIPT, "resume-codex", tmux_arguments.literal(path),
+                           tmux_arguments.literal(home), tmux_arguments.literal(executable), thread, agent_launch.login_shell()]
         with self.db:
-            self.db.execute("""INSERT INTO new_sessions(id, owner, project, socket, label, replaces, login, launch_directory)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (identity, device.name, project_id, project.socket, title, replaces, login, override))
+            self.db.execute("""INSERT INTO new_sessions(id, owner, project, socket, label, replaces, login, launch_directory, agent)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (identity, device.name, project_id, project.socket, title, replaces, login, override, agent))
+            if conversation:
+                self.remember_codex(project.socket, self.tmux_name(identity), conversation, time.time_ns())
         task = asyncio.create_task(self.launch(identity, project_id, replace(project, directory=folder), title, login, command))
         self.pending[identity] = task
         return await asyncio.shield(task)
 
     def authorize_replacement(self, identity, project, socket, label, active):
         original = self.db.execute("""
-            SELECT project, socket, COALESCE(display_label, label) FROM new_sessions
+            SELECT project, socket, COALESCE(display_label, label), codex_thread, codex_home FROM new_sessions
             WHERE id = ? AND login IS NULL AND json_extract(result, '$.state') = 'created'
         """, (identity,)).fetchone()
-        if original != (project, socket, label):
+        if not original or original[:3] != (project, socket, label):
             raise web.HTTPNotFound(text="This managed session is unavailable for recovery.")
         if any(item.backend_name == self.tmux_name(identity) for item in active):
             raise web.HTTPConflict(text="The original shell is still running.")
@@ -264,6 +400,7 @@ class NewSessions:
         """, (identity,)).fetchone()
         if replacement:
             raise web.HTTPConflict(text="A replacement shell has already been requested.")
+        return original[3:]
 
     async def launch(self, identity, project_id, project, title, login, command):
         try:
@@ -308,7 +445,7 @@ class NewSessions:
         if code:
             raise web.HTTPServiceUnavailable(text="The shell started but its display details could not be saved.")
         updated = await self.tmux.resolve(socket, session.id, session.generation)
-        return self.record(identity, "created", session=asdict(updated))
+        return self.record(identity, "created", session=updated.payload())
 
     @staticmethod
     def tmux_name(identity, login=None):
@@ -317,5 +454,9 @@ class NewSessions:
     def record(self, identity, state, **values):
         result = {"state": state, **values}
         with self.db:
-            self.db.execute("UPDATE new_sessions SET result = ? WHERE id = ?", (json.dumps(result), identity))
+            self.db.execute("""
+                UPDATE new_sessions SET result = ?, last_live_boot = CASE WHEN ? = 'created' AND login IS NULL THEN ? END,
+                    last_used_at = MAX(COALESCE(last_used_at, 0), COALESCE(?, 0))
+                WHERE id = ?
+            """, (json.dumps(result), state, self.boot_id, values.get("session", {}).get("last_used_at"), identity))
         return result

@@ -8,7 +8,7 @@ Use tmux as the first persistence backend. A host-side helper inventories access
 
 Each GitKittie attachment has its own PTY dimensions. tmux shares the actual pane size across attachments. It excludes GitKittie clients from sizing while an ordinary client is attached to the server. When all clients are flagged to ignore size, tmux falls back to its configured window-size policy. A remote viewer can therefore change the shared pane size in a remote-only session. [tmux 3.8 sizing implementation](https://github.com/tmux/tmux/blob/3.8/resize.c)
 
-For a new interactive session, the device chooses a project ID from its host-side grants. The directory and tmux socket come from host configuration. The host reserves a request ID before starting the shell and gives tmux a deterministic session name for recovery. Inventory uses a separate user-facing title and project label. Replaying an acknowledged request returns the original identity. An interrupted request reconciles any existing shell before reporting an outcome.
+For a new interactive session, the device chooses a project ID from its host-side grants. The directory and tmux socket come from host configuration. The host reserves a request ID before starting the shell and gives tmux a deterministic session name for recovery. Inventory uses a separate user-facing title and project label. Replaying an acknowledged request returns the original identity. An interrupted request reconciles any existing shell before reporting an outcome. The request can also name an optional agent tool, model, permission level and account. Choosing an agent needs the control grant, and the host still builds the command itself.
 
 An optional macOS adapter runs in the logged-in user's iTerm2 context with scripting permission. It inventories native sessions independently of tmux and reports supported operations. Deduplicate an iTerm2 view of a tmux pane when the association is known. A process listing alone cannot reconstruct terminal state or establish a right to input. A plain Linux shell must already be hosted by a supported backend to attach to it.
 
@@ -23,6 +23,12 @@ Server Mode is an opt-in Mac setting. The app launches its bundled helper under 
 Discovery advertises the HTTPS endpoint and protocol version. Pairing uses a ten-minute, single-use invite created on the host. For a directly configured TLS certificate, the invite also carries a SHA-256 fingerprint. The client verifies that fingerprint before sending the invite secret and continues to use it for HTTP and WebSocket connections. Endpoints with a system-trusted certificate can use system trust. The service stores invite and device-token hashes, and the client stores its issued device token in Keychain. The Mac app issues invites and the local administration command can revoke devices, including open attachments.
 
 Once paired, a client can list and attach to sessions exposed by the host, take or release input, and start sessions according to its grants. The authenticated host inventory also includes platform, uptime, CPU load and memory usage. Keep statistics off the discovery advertisement. The existing inventory refresh updates them without extra polling.
+
+## Optional wake relay
+
+An always-on Raspberry Pi on the Mac’s LAN can run `host/wake_relay.py` as a user service. It listens on loopback, and private Tailscale Serve forwards HTTPS to it. The configuration lists approved Tailscale logins and named hosts. Each host has a MAC address and a Pi IPv4 source address on its LAN. The subnet prefix defaults to 24 and can be set per host.
+
+A POST to `/v1/hosts/<id>/wake` accepts a registered ID and responds once the relay has sent a Wake-on-LAN packet. Repeat requests for a target are limited to one packet per 15 seconds. Terminal stores a wake link alongside the existing host pairing. After requesting wake, it checks that host’s normal authenticated inventory for up to 45 seconds. The relay has no Terminal pairing tokens and carries no session traffic.
 
 ## Control and recovery
 
@@ -39,6 +45,8 @@ The host can also offer its home directory through an explicit per-device shell 
 A managed tmux shell's launch record survives the tmux server and host process. Inventory can offer a recent closed shell for explicit recovery once that socket has responded. The current project grant and socket configuration must still match. Creating a replacement records a new launch and retains the earlier outcome. Concurrent confirmations can reserve only one replacement for the same shell. Host startup reconciles interrupted replacement requests against tmux.
 
 The sidebar identifies known foreground agent executables in tmux. Activity and subagent counts come from explicit, recent reports on the native iTerm2 pane or the active pane of a tmux session. The host validates the report's timestamp and vocabulary and reads it with the existing inventory request. Cached sessions keep their identity when a host goes offline, and the app hides their live status until the host responds.
+
+The endpoint `GET /v1/session-conversation` returns normalised messages in pages read backwards from a byte offset, using `before=` and `after=` offsets so the whole conversation file is never loaded. While the Chat view is visible, the client keeps about 300 messages in memory and polls `after=<end>` every 2 seconds.
 
 ## Agent jobs
 

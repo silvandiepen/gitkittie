@@ -127,7 +127,8 @@ class CodexProcessTests(unittest.IsolatedAsyncioTestCase):
         hook = Path(__file__).with_name("report_codex_activity.py")
         config = json.loads(subprocess.check_output([sys.executable, str(hook), "--agent", "claude", "--print-hooks"]))
         self.assertEqual(set(config["hooks"]), {
-            "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "StopFailure", "SessionEnd"})
+            "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "StopFailure", "SessionEnd",
+            "PreToolUse", "PostToolUse"})
         for handlers in config["hooks"].values():
             self.assertEqual(shlex.split(handlers[0]["hooks"][0]["command"])[-2:], ["--agent", "claude"])
 
@@ -140,5 +141,6 @@ class CodexProcessTests(unittest.IsolatedAsyncioTestCase):
                                       "agent_type": "Explore"}, agent="claude")
             self.assertEqual(current["state"], expected)
             self.assertNotIn("private", json.dumps(current))
-        self.assertEqual(current["subagents"], [{"id": "a123", "name": "Explore", "state": "done"}])
+        self.assertEqual([{key: value for key, value in row.items() if key != "started"} for row in current["subagents"]],
+                         [{"id": "a123", "name": "Explore", "state": "done"}])
         self.assertIsNone(update(current, {**event, "hook_event_name": "SessionEnd"}, agent="claude"))
