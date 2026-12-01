@@ -1,3 +1,4 @@
+import GitKanbanKit
 import GitKittieKit
 import SwiftUI
 
@@ -8,6 +9,10 @@ import SwiftUI
 // whom and when, and Change Answer until the agent has acted on it.
 
 struct ReviewQuestionView: View {
+    @Environment(AppModel.self) private var model
+    /// The request the question belongs to: its folder holds the question's and the
+    /// options' pictures, and the pictures in the question's Markdown.
+    let request: ReviewRequest
     let question: ReviewQuestion
     /// A write is under way: the buttons wait.
     var isSaving = false
@@ -23,6 +28,7 @@ struct ReviewQuestionView: View {
     @State private var otherText = ""
     @State private var comment = ""
     @State private var submitting = false
+    @State private var enlarged: EnlargedImage?
     @FocusState private var otherFocused: Bool
 
     /// Choosing, rather than looking at an answer.
@@ -42,6 +48,10 @@ struct ReviewQuestionView: View {
             if !question.comments.isEmpty { comments }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .reviewImages(model: model, request: request)
+        .sheet(item: $enlarged) { shown in
+            EnlargedReviewImage(request: request, image: shown)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("reviewQuestion-\(question.id)")
     }
@@ -59,6 +69,21 @@ struct ReviewQuestionView: View {
             if let detail = question.detail {
                 MarkdownPage(markdown: detail).padding(.top, 4)
             }
+            if let file = question.image {
+                Button { enlarged = EnlargedImage(file: file, label: question.imageAlt ?? question.question) } label: {
+                    ReviewImage(request: request, file: file, maxPixel: 1400)
+                        .frame(maxWidth: .infinity, maxHeight: 320)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.stroke))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .accessibilityLabel(question.imageAlt ?? question.question)
+                .accessibilityHint("Enlarges the picture")
+                .accessibilityAddTraits(.isImage)
+                .accessibilityIdentifier("reviewQuestionImage-\(question.id)")
+            }
         }
     }
 
@@ -66,7 +91,8 @@ struct ReviewQuestionView: View {
         VStack(spacing: 0) {
             ForEach(Array(question.options.enumerated()), id: \.element.id) { index, option in
                 if index > 0 { divider }
-                row(label: option.label, detail: option.detail, selected: isChosen(option.id),
+                row(label: option.label, detail: option.detail, image: option.image,
+                    imageAlt: option.imageAlt, selected: isChosen(option.id),
                     identifier: "reviewOption-\(question.id)-\(option.id)") { toggle(option.id) }
             }
             if question.allowsOther {
@@ -85,33 +111,51 @@ struct ReviewQuestionView: View {
 
     /// One option: its mark, its label in body weight and what it means below. The chosen
     /// ones have a tinted fill.
-    private func row(label: String, detail: String?, selected: Bool, identifier: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 12) {
-                mark(selected)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(label).font(.body).foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let detail {
-                        Text(MarkdownPage.inline(detail))
-                            .font(.callout).foregroundStyle(.secondary)
+    private func row(label: String, detail: String?, image: String? = nil, imageAlt: String? = nil, selected: Bool,
+                     identifier: String, action: @escaping () -> Void) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            Button(action: action) {
+                HStack(alignment: .top, spacing: 12) {
+                    mark(selected)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(label).font(.body).foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
+                        if let detail {
+                            Text(MarkdownPage.inline(detail))
+                                .font(.callout).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(.leading, 14).padding(.trailing, image == nil ? 14 : 8).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14).padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .allowsHitTesting(isOpen && !isSaving)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityHint(isOpen ? (single ? "Chooses this answer" : "Adds or removes this answer") : "")
+            .accessibilityIdentifier(identifier)
+            if let image {
+                // A button of its own beside the choice: enlarging never chooses.
+                Button { enlarged = EnlargedImage(file: image, label: imageAlt ?? label) } label: {
+                    ReviewImage(request: request, file: image, maxPixel: 480)
+                        .frame(width: 96, height: 96)
+                        .background(Theme.window, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.stroke))
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 14).padding(.vertical, 12)
+                .accessibilityLabel(imageAlt ?? label)
+                .accessibilityHint("Enlarges the picture")
+                .accessibilityIdentifier("\(identifier)-image")
+            }
         }
-        .buttonStyle(.plain)
         // An explicit rectangle: a plain colour fills the button's own rounded shape on iOS 26.
         .background(Rectangle().fill(selected ? Theme.accent.opacity(0.16) : Color.clear))
-        .allowsHitTesting(isOpen && !isSaving)
         .opacity(!isOpen && !selected ? 0.6 : 1)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(isOpen ? (single ? "Chooses this answer" : "Adds or removes this answer") : "")
-        .accessibilityIdentifier(identifier)
     }
 
     private func mark(_ selected: Bool) -> some View {
@@ -261,5 +305,38 @@ struct ReviewQuestionView: View {
                 onAnswered?()
             }
         }
+    }
+}
+
+
+/// A question's or option's picture shown large.
+struct EnlargedImage: Identifiable {
+    let file: String
+    let label: String
+    var id: String { file }
+}
+
+private struct EnlargedReviewImage: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: ReviewRequest
+    let image: EnlargedImage
+
+    var body: some View {
+        NavigationStack {
+            ReviewImage(request: request, file: image.file, maxPixel: 2400)
+                .padding()
+                .background(Theme.window)
+                .accessibilityLabel(image.label)
+                .navigationTitle(image.label)
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                }
+        }
+        #if os(macOS)
+        .frame(minWidth: 520, idealWidth: 760, minHeight: 440, idealHeight: 620)
+        #endif
     }
 }

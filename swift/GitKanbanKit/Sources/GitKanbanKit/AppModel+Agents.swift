@@ -436,11 +436,13 @@ extension AppModel {
                                          actions: try Self.agentActions(raw, what: "item \"\(id)\"")),
                     data: data, preview: preview)
             }
-            let questions = try rawQuestions.map(Self.agentQuestion)
+            let parsed = try rawQuestions.map(Self.agentQuestionWithImages)
+            let questions = parsed.map(\.question)
+            let images = try Self.uniqueImages(parsed.flatMap(\.images))
             let checks = try rawChecks.map(Self.agentCheck)
             let result = try await board.createReview(request: string("request"), card: string("card"), title: string("title"),
                                                       question: string("question"), notes: string("notes"), uploads: uploads,
-                                                      questions: questions, checks: checks, notify: notify, options: options,
+                                                      questions: questions, checks: checks, images: images, notify: notify, options: options,
                                                       agent: try required("agent"))
             await agentReviewsDidChange(repo, selected.folder)
             return json(result)
@@ -562,8 +564,36 @@ extension AppModel {
 
     /// A question as `create_review` receives it.
     nonisolated static func agentQuestion(_ raw: [String: Any]) throws -> Review.NewQuestion {
+        try agentQuestionWithImages(raw).question
+    }
+
+    /// A question with the pictures handed over with it. A picture is `image` (a file already
+    /// in the request's folder) or `image_file_name` with `image_base64` (written there);
+    /// the same on each option. `image_alt` describes it.
+    nonisolated static func agentQuestionWithImages(_ raw: [String: Any]) throws -> (question: Review.NewQuestion, images: [AgentBoard.ReviewImageFile]) {
         func text(_ key: String, in dict: [String: Any] = raw) -> String? {
             (dict[key] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        }
+        var images: [AgentBoard.ReviewImageFile] = []
+        /// The file name a picture goes by, collecting the data when it is handed over.
+        func picture(_ dict: [String: Any], what: String) throws -> String? {
+            let encoded = text("image_base64", in: dict)
+            let given = text("image_file_name", in: dict)
+            let existing = text("image", in: dict)
+            if let encoded {
+                guard let name = given ?? existing else {
+                    throw AgentBoardError("The picture of \(what) needs \"image_file_name\" next to \"image_base64\".")
+                }
+                guard let data = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters), !data.isEmpty else {
+                    throw AgentBoardError("\"image_base64\" of \(what) is not valid base64.")
+                }
+                images.append(AgentBoard.ReviewImageFile(file: name, data: data))
+                return name
+            }
+            if given != nil {
+                throw AgentBoardError("The picture of \(what) has \"image_file_name\" but no \"image_base64\". To use a file already in the folder, give \"image\".")
+            }
+            return existing
         }
         guard let id = text("id"), let question = text("question") else {
             throw AgentBoardError("Every question needs \"id\" and \"question\".")
@@ -572,14 +602,36 @@ extension AppModel {
         guard let select = QuestionSelect(rawValue: rawSelect) else {
             throw AgentBoardError("\"select\" of question \"\(id)\" is one or many.")
         }
+        let questionImage = try picture(raw, what: "question \"\(id)\"")
         let options = try (raw["options"] as? [[String: Any]] ?? []).map { option -> ReviewQuestionOption in
             guard let optionID = text("id", in: option), let label = text("label", in: option) else {
                 throw AgentBoardError("Every option of question \"\(id)\" needs \"id\" and \"label\".")
             }
-            return ReviewQuestionOption(id: optionID, label: label, detail: text("detail", in: option))
+            let image = try picture(option, what: "option \"\(optionID)\" of question \"\(id)\"")
+            return ReviewQuestionOption(id: optionID, label: label, detail: text("detail", in: option),
+                                        image: image, imageAlt: image == nil ? nil : text("image_alt", in: option))
         }
-        return Review.NewQuestion(id: id, question: question, detail: text("detail"), select: select,
-                                  allowsOther: raw["other"] as? Bool ?? false, options: options)
+        return (Review.NewQuestion(id: id, question: question, detail: text("detail"), image: questionImage,
+                                   imageAlt: questionImage == nil ? nil : text("image_alt"), select: select,
+                                   allowsOther: raw["other"] as? Bool ?? false, options: options), images)
+    }
+
+    /// Pictures handed over for several questions: the same name with the same bytes is
+    /// written once; the same name with different bytes is a mistake.
+    nonisolated static func uniqueImages(_ images: [AgentBoard.ReviewImageFile]) throws -> [AgentBoard.ReviewImageFile] {
+        var seen: [String: Data] = [:]
+        var out: [AgentBoard.ReviewImageFile] = []
+        for image in images {
+            if let data = seen[image.file] {
+                guard data == image.data else {
+                    throw AgentBoardError("Two different pictures are both named \"\(image.file)\". Give each picture its own \"image_file_name\".")
+                }
+                continue
+            }
+            seen[image.file] = image.data
+            out.append(image)
+        }
+        return out
     }
 }
 

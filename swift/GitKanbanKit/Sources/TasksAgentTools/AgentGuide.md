@@ -259,6 +259,14 @@ writes their answer back to the board.
 - **Questions** are for decisions: each has options, `select: one` (default) or `many`, and
   `other: true` when they may write their own answer. Never turn options into little files to
   approve.
+- **Questions about something visual carry the pictures.** A question takes an `image` and every
+  option takes its own `image` (with `image_alt`, one line for VoiceOver): the form shows the
+  question's picture under its detail and each option's picture as a thumbnail in its row, tap to
+  enlarge. Hand a picture over as `image_file_name` + `image_base64`, or name a file already in the
+  request's folder with `image`. Use it whenever the choice is "which of these looks right" (letter
+  shapes, icons, colours, layouts); never describe the alternatives in words only, and never make
+  them items to approve. Markdown images in a question's `detail` (`![alt](file.png)`) load from the
+  request's folder too.
 - **Items** are files to approve or reject (`kind`: image, model, audio, animation, video, other).
   Items in one `group` are shown side by side; `pick_one` makes the reviewer choose one of them. A
   model or video needs a `preview` PNG.
@@ -315,6 +323,13 @@ tasks raw create_review --board MyProject - <<'JSON'
   ]
 }
 JSON
+```
+
+A question with pictures (the option pictures are local files here, sent for you by the CLI through
+`image_path`; the tool itself takes `image_file_name` + `image_base64`):
+
+```sh
+tasks review create --card FONT-3 --title "Senglea Sans: the l" '{"questions": [{"id": "l", "question": "Which l?", "image_path": "specimen.png", "image_alt": "The word hello set in both forms", "options": [{"id": "tailed", "label": "Tailed l (recommended)", "image_path": "l-tailed.png", "image_alt": "A tailed l"}, {"id": "plain", "label": "Plain l", "image_path": "l-plain.png", "image_alt": "A plain l"}]}]}'
 ```
 
 Files are sent base64-encoded in `items` (`"content_base64": "<base64 of the file>"`, e.g. from

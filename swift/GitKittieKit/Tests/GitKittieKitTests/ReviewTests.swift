@@ -90,6 +90,26 @@ Made with Tripo.
         #expect(Review.parse(quiet, folder: "M/review/x").items == Review.parse(reviewText, folder: "M/review/x").items)
     }
 
+    @Test func questionAndOptionPicturesRoundTrip() throws {
+        let question = Review.NewQuestion(
+            id: "l", question: "Which l?", detail: "See below.", image: "specimen.png", imageAlt: "The word hello",
+            options: [ReviewQuestionOption(id: "tailed", label: "Tailed", image: "l-tailed.png", imageAlt: "A tailed l"),
+                      ReviewQuestionOption(id: "plain", label: "Plain")])
+        let text = try Review.render(id: "x", project: "M", card: nil, title: "X", question: nil, requestedBy: "claude",
+                                     notes: nil, items: [], questions: [question])
+        #expect(text.contains("image: l-tailed.png\n"))
+        #expect(text.contains("image_alt: A tailed l\n"))
+        let parsed = try #require(Review.parse(text, folder: "M/review/x").questions.first)
+        #expect(parsed.image == "specimen.png" && parsed.imageAlt == "The word hello")
+        #expect(parsed.options[0].image == "l-tailed.png" && parsed.options[0].imageAlt == "A tailed l")
+        #expect(parsed.options[1].image == nil && parsed.options[1].imageAlt == nil)
+        // A question without pictures writes no picture keys.
+        let plain = try Review.render(id: "x", project: "M", card: nil, title: "X", question: nil, requestedBy: "claude", notes: nil,
+                                      items: [], questions: [Review.NewQuestion(id: "q", question: "Q?", options: [ReviewQuestionOption(id: "a", label: "A")])])
+        #expect(!plain.contains("image"))
+        #expect(Review.parse(plain, folder: "M/review/x").questions.first?.image == nil)
+    }
+
     @Test func parsesRequestAndItems() {
         let r = Review.parse(reviewText, folder: "Morrow/review/MORROW-182-pet-models")
         #expect(r.id == "MORROW-182-pet-models")

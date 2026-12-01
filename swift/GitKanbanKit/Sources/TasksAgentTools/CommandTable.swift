@@ -244,7 +244,7 @@ public enum CommandTable {
                         OptionSpec("card", value: "card", "create, check: the card the request belongs to; wait: only requests of this card (also picks the board)."),
                         OptionSpec("timeout", value: "seconds", "wait: how long, up to 240 (default 120)."),
                     ],
-                    notes: "create and check take a JSON object as well (the create_review arguments: items, checks, questions, per-entry on_accept …), merged over the options. Questions and per-file actions need the JSON (or `tasks raw create_review`).",
+                    notes: "create and check take a JSON object as well (the create_review arguments: items, checks, questions, per-entry on_accept …), merged over the options. Questions and per-file actions need the JSON (or `tasks raw create_review`); in a question or option, `image_path` is a local picture that is read and sent for you (`image_file_name` + `image_base64`).",
                     examples: ["tasks review show PROJ-12-sync-badge --board MyProject", "tasks review wait --card PROJ-12 --timeout 240",
                                "tasks review handle PROJ-12-sync-badge providers --board MyProject",
                                "tasks review handle PROJ-12-sync-badge providers logo --board MyProject",
