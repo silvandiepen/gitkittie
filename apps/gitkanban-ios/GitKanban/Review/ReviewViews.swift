@@ -821,7 +821,7 @@ private struct QuestionSlide: View {
 
     var body: some View {
         ScrollView {
-            ReviewQuestionView(question: question, isSaving: model.isSaving, onAnswer: { choices, other, comment in
+            ReviewQuestionView(request: request, question: question, isSaving: model.isSaving, onAnswer: { choices, other, comment in
                 await model.answer(request, question: question, choices: choices, other: other, comment: comment)
             }, onAnswered: {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()

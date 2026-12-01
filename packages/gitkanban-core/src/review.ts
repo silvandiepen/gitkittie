@@ -91,6 +91,10 @@ export interface ReviewQuestionOption {
   label: string
   /** Markdown: what choosing it means, and what it costs. */
   detail?: string
+  /** A file in the request folder, shown as a thumbnail in the option's row. */
+  image?: string
+  /** Describes `image` for people who can't see it. */
+  imageAlt?: string
 }
 
 export interface ReviewQuestion {
@@ -98,6 +102,10 @@ export interface ReviewQuestion {
   question: string
   /** Markdown under the question. */
   detail?: string
+  /** A file in the request folder, shown under the detail. */
+  image?: string
+  /** Describes `image` for people who can't see it. */
+  imageAlt?: string
   select: QuestionSelect
   /** The reviewer may write an answer of their own. */
   other: boolean
@@ -218,7 +226,7 @@ function parseQuestion(value: unknown, index: number): ReviewQuestion | null {
     if (entry && typeof entry === 'object') {
       const o = entry as Record<string, unknown>
       const id = str(o.id) ?? `option-${i + 1}`
-      return [{ id, label: str(o.label) ?? id, detail: str(o.detail) }]
+      return [{ id, label: str(o.label) ?? id, detail: str(o.detail), image: str(o.image), imageAlt: str(o.image_alt) }]
     }
     // A bare `- iCloud only` is an option whose label is its id.
     const id = str(entry)
@@ -233,6 +241,8 @@ function parseQuestion(value: unknown, index: number): ReviewQuestion | null {
     id: str(r.id) ?? `question-${index + 1}`,
     question,
     detail: str(r.detail),
+    image: str(r.image),
+    imageAlt: str(r.image_alt),
     select,
     other,
     options,

@@ -314,6 +314,54 @@ final class AgentReviewTests: XCTestCase {
                                      ReviewQuestionOption(id: "imap", label: "iCloud and IMAP")])
     }
 
+    func testQuestionPicturesAreWrittenAndReferenced() async throws {
+        let png = Data("png-bytes".utf8)
+        let raw: [String: Any] = [
+            "id": "l", "question": "Which l?", "image_file_name": "specimen.png", "image_base64": png.base64EncodedString(),
+            "image_alt": "The word hello",
+            "options": [
+                ["id": "tailed", "label": "Tailed", "image_file_name": "l-tailed.png", "image_base64": png.base64EncodedString(), "image_alt": "A tailed l"],
+                ["id": "plain", "label": "Plain", "image": "specimen.png"],
+            ],
+        ]
+        let parsed = try AppModel.agentQuestionWithImages(raw)
+        XCTAssertEqual(parsed.images.map(\.file), ["specimen.png", "l-tailed.png"])
+        XCTAssertEqual(parsed.question.options[1].image, "specimen.png")
+        let made = try await board.createReview(request: nil, card: "PETS-001", title: "Letters", question: nil, notes: nil, uploads: [],
+                                                questions: [parsed.question], images: parsed.images, agent: "claude")
+        XCTAssertEqual(made["questions"] as? [String], ["l"])
+        XCTAssertTrue(exists("Pets/review/PETS-001-letters/specimen.png"))
+        XCTAssertTrue(exists("Pets/review/PETS-001-letters/l-tailed.png"))
+        let listed = try await board.listReviews(state: "pending", card: nil)
+        let question = try XCTUnwrap((listed.first?["questions"] as? [[String: Any]])?.first)
+        XCTAssertEqual(question["image"] as? String, "specimen.png")
+        XCTAssertEqual(question["image_alt"] as? String, "The word hello")
+        let options = try XCTUnwrap(question["options"] as? [[String: Any]])
+        XCTAssertEqual(options[0]["image"] as? String, "l-tailed.png")
+        XCTAssertEqual(options[0]["image_alt"] as? String, "A tailed l")
+
+        // A later round names a file already in the folder, without sending it again.
+        let again = Review.NewQuestion(id: "l2", question: "And this?", image: "l-tailed.png",
+                                       options: [ReviewQuestionOption(id: "a", label: "A", image: "specimen.png")])
+        _ = try await board.createReview(request: "PETS-001-letters", card: nil, title: nil, question: nil, notes: nil, uploads: [],
+                                         questions: [again], agent: "claude")
+        let text = try String(contentsOf: root.appendingPathComponent("Pets/review/PETS-001-letters/review.md"), encoding: .utf8)
+        XCTAssertEqual(Review.parse(text, folder: "Pets/review/PETS-001-letters").questions.map(\.image), ["specimen.png", "l-tailed.png"])
+
+        // A picture that is neither handed over nor in the folder is refused before anything is written.
+        let missing = Review.NewQuestion(id: "m", question: "M?", options: [ReviewQuestionOption(id: "a", label: "A", image: "nope.png")])
+        do {
+            _ = try await board.createReview(request: nil, card: nil, title: "Missing", question: nil, notes: nil, uploads: [],
+                                             questions: [missing], agent: "claude")
+            XCTFail("a missing picture is refused")
+        } catch is AgentBoardError {}
+        XCTAssertFalse(exists("Pets/review/missing"))
+        // Names with folders are refused, and base64 needs a name.
+        XCTAssertThrowsError(try AppModel.agentQuestionWithImages(["id": "q", "question": "Q?", "image_file_name": "../x.png", "image_base64": png.base64EncodedString(), "options": [["id": "a", "label": "A"]]]).question) { _ in }
+        XCTAssertThrowsError(try AppModel.agentQuestionWithImages(["id": "q", "question": "Q?", "image_base64": png.base64EncodedString(), "options": [["id": "a", "label": "A"]]]))
+        XCTAssertThrowsError(try AppModel.uniqueImages([AgentBoard.ReviewImageFile(file: "a.png", data: png), AgentBoard.ReviewImageFile(file: "a.png", data: Data("other".utf8))]))
+    }
+
     func testQuestionsAreAskedAnsweredAndHandled() async throws {
         let platforms = Review.NewQuestion(id: "platforms", question: "Where?", select: .many,
                                            options: [ReviewQuestionOption(id: "mac", label: "Mac"), ReviewQuestionOption(id: "ios", label: "iPhone")])

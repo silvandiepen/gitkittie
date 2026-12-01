@@ -88,7 +88,13 @@ public struct ReviewQuestionOption: Equatable, Sendable, Identifiable, Hashable 
     public var label: String
     /// Markdown: what choosing it means, and what it costs.
     public var detail: String?
-    public init(id: String, label: String, detail: String? = nil) { self.id = id; self.label = label; self.detail = detail }
+    /// A file in the request folder, shown as a thumbnail in the option's row.
+    public var image: String?
+    /// Describes `image` for people who can't see it.
+    public var imageAlt: String?
+    public init(id: String, label: String, detail: String? = nil, image: String? = nil, imageAlt: String? = nil) {
+        self.id = id; self.label = label; self.detail = detail; self.image = image; self.imageAlt = imageAlt
+    }
 }
 
 /// A question in a review request. The agent writes the question and its options; the
@@ -98,6 +104,10 @@ public struct ReviewQuestion: Equatable, Sendable, Identifiable, Hashable {
     public var question: String
     /// Markdown under the question.
     public var detail: String?
+    /// A file in the request folder, shown under the detail.
+    public var image: String?
+    /// Describes `image` for people who can't see it.
+    public var imageAlt: String?
     public var select: QuestionSelect
     /// The reviewer may write an answer of their own.
     public var allowsOther: Bool
@@ -663,7 +673,8 @@ public enum Review {
         let options: [ReviewQuestionOption] = (map["options"]?.sequence.map(Array.init) ?? []).enumerated().compactMap { offset, entry in
             if let option = entry.mapping {
                 let id = string(option["id"]) ?? "option-\(offset + 1)"
-                return ReviewQuestionOption(id: id, label: string(option["label"]) ?? id, detail: string(option["detail"]))
+                return ReviewQuestionOption(id: id, label: string(option["label"]) ?? id, detail: string(option["detail"]),
+                                          image: string(option["image"]), imageAlt: string(option["image_alt"]))
             }
             // A bare `- iCloud only` is an option whose label is its id.
             return string(entry).map { ReviewQuestionOption(id: $0, label: $0) }
@@ -676,6 +687,8 @@ public enum Review {
             id: string(map["id"]) ?? "question-\(index + 1)",
             question: text,
             detail: string(map["detail"]),
+            image: string(map["image"]),
+            imageAlt: string(map["image_alt"]),
             select: select,
             allowsOther: allowsOther,
             options: options,
@@ -873,13 +886,15 @@ public enum Review {
         public var id: String
         public var question: String
         public var detail: String?
+        public var image: String?
+        public var imageAlt: String?
         public var select: QuestionSelect
         public var allowsOther: Bool
         public var options: [ReviewQuestionOption]
-        public init(id: String, question: String, detail: String? = nil, select: QuestionSelect = .one,
-                    allowsOther: Bool = false, options: [ReviewQuestionOption]) {
-            self.id = id; self.question = question; self.detail = detail; self.select = select
-            self.allowsOther = allowsOther; self.options = options
+        public init(id: String, question: String, detail: String? = nil, image: String? = nil, imageAlt: String? = nil,
+                    select: QuestionSelect = .one, allowsOther: Bool = false, options: [ReviewQuestionOption]) {
+            self.id = id; self.question = question; self.detail = detail; self.image = image; self.imageAlt = imageAlt
+            self.select = select; self.allowsOther = allowsOther; self.options = options
         }
     }
 
@@ -939,11 +954,15 @@ public enum Review {
     private static func node(_ question: NewQuestion) -> Node {
         var pairs: [(Node, Node)] = [(scalar("id"), scalar(question.id)), (scalar("question"), scalar(question.question))]
         if let detail = question.detail?.nilIfEmpty { pairs.append((scalar("detail"), scalar(detail))) }
+        if let image = question.image?.nilIfEmpty { pairs.append((scalar("image"), scalar(image))) }
+        if let alt = question.imageAlt?.nilIfEmpty { pairs.append((scalar("image_alt"), scalar(alt))) }
         pairs.append((scalar("select"), scalar(question.select.rawValue)))
         if question.allowsOther { pairs.append((scalar("other"), Node("true", Tag(.bool)))) }
         let options = question.options.map { option -> Node in
             var entry: [(Node, Node)] = [(scalar("id"), scalar(option.id)), (scalar("label"), scalar(option.label))]
             if let detail = option.detail?.nilIfEmpty { entry.append((scalar("detail"), scalar(detail))) }
+            if let image = option.image?.nilIfEmpty { entry.append((scalar("image"), scalar(image))) }
+            if let alt = option.imageAlt?.nilIfEmpty { entry.append((scalar("image_alt"), scalar(alt))) }
             return .mapping(Node.Mapping(entry))
         }
         pairs.append((scalar("options"), .sequence(Node.Sequence(options))))

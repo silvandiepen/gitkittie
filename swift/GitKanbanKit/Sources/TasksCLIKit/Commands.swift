@@ -595,7 +595,26 @@ private struct Context {
         guard arguments["title"] != nil || arguments["request"] != nil else {
             throw CLIError.usage("review \(sub): give --title for a new request, or --request <id> to add to one.")
         }
+        if case .array(let questions)? = arguments["questions"] {
+            arguments["questions"] = .array(try questions.map(readingImagePaths))
+        }
         return arguments
+    }
+
+    /// A question's or option's `image_path` (a local file) is read and sent as
+    /// `image_file_name` + `image_base64`, as `--file` does for items.
+    private func readingImagePaths(_ value: JSONValue) throws -> JSONValue {
+        guard case .object(var object) = value else { return value }
+        if case .string(let path)? = object["image_path"] {
+            let data = try read(path)
+            object["image_path"] = nil
+            if object["image_file_name"] == nil { object["image_file_name"] = .string((path as NSString).lastPathComponent) }
+            object["image_base64"] = .string(data.base64EncodedString())
+        }
+        if case .array(let options)? = object["options"] {
+            object["options"] = .array(try options.map(readingImagePaths))
+        }
+        return .object(object)
     }
 
     /// Lower case words joined by `-`, as review ids are written.

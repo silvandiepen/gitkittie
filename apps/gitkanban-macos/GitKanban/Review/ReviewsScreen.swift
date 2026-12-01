@@ -662,7 +662,7 @@ private struct ReviewQuestionRow: View {
     let worked: () -> Void
 
     var body: some View {
-        ReviewQuestionView(question: question, isSaving: model.isSaving) { choices, other, comment in
+        ReviewQuestionView(request: request, question: question, isSaving: model.isSaving) { choices, other, comment in
             worked()
             return await model.answer(request, question: question, choices: choices, other: other, comment: comment)
         }
