@@ -301,3 +301,18 @@ extension GitPontError: @retroactive BoardLoadHaltingError {
         return false
     }
 }
+
+extension GitPontFileSource {
+    /// A file's bytes, or nil when the repository has no such file. Any other failure throws, so a
+    /// caller never mistakes "could not look" (offline, no access) for "not there".
+    func readDataIfPresent(_ path: String) async throws -> Data? {
+        let reference = GitFileReference(repository: repository, path: full(path), ref: ref)
+        do {
+            return try await provider.readFile(reference, context: context).content
+        } catch GitPontError.notFound {
+            return nil
+        } catch {
+            throw Self.readable(error, path: path, action: "read")
+        }
+    }
+}

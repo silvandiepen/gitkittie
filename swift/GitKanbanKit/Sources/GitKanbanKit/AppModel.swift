@@ -657,7 +657,7 @@ public final class AppModel {
             provider: connection.provider, instance: connection.instance,
             owner: repo.namespace, repo: repo.name, branch: repo.branch, token: connection.token, httpClient: connection.httpClient)
         // Images and other big files go to the repository's bucket, when it has one.
-        return BucketSource(base: provider, repoKey: repo.id, keys: { [bucketCredentials] in bucketCredentials.load(for: $0) })
+        return BucketSource(base: mediaSource(wrapping: provider, repoID: repo.id), repoKey: repo.id, keys: { [bucketCredentials] in bucketCredentials.load(for: $0) })
     }
 
     public func boardCount(_ repo: AddedRepo, _ folder: String) -> Int? { boardSummaries["\(repo.id)|\(folder)"]?.total }
@@ -1584,7 +1584,10 @@ public final class AppModel {
         let name = String(safe).trimmingCharacters(in: .whitespaces)
         isSaving = true; errorMessage = nil; defer { isSaving = false }
         do {
-            try await source.writeData(path: "\(dir)/\(name)", data: data, message: "Attach \(name) to \(cardID)")
+            // Pictures are compressed here (the name follows the type); the source then moves them to
+            // the media service where the repo uses it, also when the write is sent later from the outbox.
+            let file = await Self.compressedAttachment(data, name: name)
+            try await source.writeData(path: "\(dir)/\(file.name)", data: file.data, message: "Attach \(file.name) to \(cardID)")
             return true
         } catch { errorMessage = error.localizedDescription; return false }
     }
