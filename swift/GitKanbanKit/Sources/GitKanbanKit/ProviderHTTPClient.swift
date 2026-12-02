@@ -153,7 +153,7 @@ actor ProviderHTTPClient: HTTPClient {
     private var pending: [Key: Pending] = [:]
     private var cachedBytes = 0
 
-    init(base: any HTTPClient = UncachedHTTPClient(), counter: ProviderCallCounter,
+    init(base: any HTTPClient = ConditionalRequestCache.shared, counter: ProviderCallCounter,
          now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.edge = CountedProviderEdge(base: base, counter: counter)
         self.now = now

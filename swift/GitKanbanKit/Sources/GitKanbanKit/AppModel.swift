@@ -921,6 +921,7 @@ public final class AppModel {
         addedRepos.removeAll { !$0.kind.isFolder }
         persistAddedRepos()
         stopWatching()
+        Task { await ConditionalRequestCache.shared.removeAll() }
         activeRepo = nil
         activeBoardFolder = nil
         workspace = nil

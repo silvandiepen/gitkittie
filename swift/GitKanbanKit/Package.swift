@@ -50,6 +50,8 @@ let package = Package(
         ),
         // The media store's tests are their own target: they need only GitKanbanKit's public API, and
         // they run independently of the AppModel test target.
-        .testTarget(name: "MediaStoreTests", dependencies: ["GitKanbanKit", "GitKittieKit"])
+        .testTarget(name: "MediaStoreTests", dependencies: ["GitKanbanKit", "GitKittieKit"]),
+        // The conditional-request cache's tests need only GitKanbanKit and git-pont's HTTP types.
+        .testTarget(name: "ProviderCacheTests", dependencies: ["GitKanbanKit", .product(name: "GitPontCore", package: "git-pont")])
     ]
 )
