@@ -11,6 +11,7 @@ struct BoardScreen: View {
     @Environment(AppModel.self) private var model
     @State private var showNewProject = false
     @State private var showLiveUpdates = false
+    @State private var showPictureStorage = false
     @State private var settingsProject: BoardProject?
     @State private var setupProject: BoardProject?
     @State private var setupConfig: DetectedBoardConfig?
@@ -93,6 +94,7 @@ struct BoardScreen: View {
         }
         .sheet(isPresented: $showNewProject) { ProjectSheet(editing: nil).environment(model) }
         .sheet(isPresented: $showLiveUpdates) { LiveUpdatesSheet().environment(model) }
+        .sheet(isPresented: $showPictureStorage) { PictureStorageSheet().environment(model) }
         .sheet(item: $settingsProject) { project in ProjectSheet(editing: project).environment(model) }
         .sheet(item: $setupProject) { project in ProjectSheet(editing: project, prefill: setupConfig).environment(model) }
         .task(id: model.selectedProject?.id) { await maybeOfferSetup() }
@@ -231,6 +233,7 @@ struct BoardScreen: View {
             Divider()
             if !model.isDemo {
                 Button("Live Updates…", systemImage: "dot.radiowaves.left.and.right") { showLiveUpdates = true }
+                Button("Picture Storage…", systemImage: "photo.on.rectangle") { showPictureStorage = true }
             }
             Button("New Project…", systemImage: "plus") { showNewProject = true }
             if let project = model.selectedProject {
