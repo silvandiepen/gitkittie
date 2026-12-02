@@ -655,7 +655,8 @@ public final class AppModel {
         guard !repo.kind.isFolder, let connection else { return nil }
         let provider = GitPontFileSource(
             provider: connection.provider, instance: connection.instance,
-            owner: repo.namespace, repo: repo.name, branch: repo.branch, token: connection.token, httpClient: connection.httpClient)
+            owner: repo.namespace, repo: repo.name, branch: repo.branch, token: connection.token, httpClient: connection.httpClient,
+            snapshots: .shared)
         // Images and other big files go to the repository's bucket, when it has one.
         return BucketSource(base: mediaSource(wrapping: provider, repoID: repo.id), repoKey: repo.id, keys: { [bucketCredentials] in bucketCredentials.load(for: $0) })
     }
@@ -922,6 +923,8 @@ public final class AppModel {
         persistAddedRepos()
         stopWatching()
         Task { await ConditionalRequestCache.shared.removeAll() }
+        Task { await BlobCache.shared.removeAll() }
+        try? FileManager.default.removeItem(at: RepositorySnapshotRegistry.defaultDirectory)
         activeRepo = nil
         activeBoardFolder = nil
         workspace = nil

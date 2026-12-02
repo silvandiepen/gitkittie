@@ -14,16 +14,18 @@ import GitPontGitHub
 /// way. Writes will use `commitFile`/`deleteFile` in a later step; this is the read
 /// path the board loads through.
 struct GitPontFileSource: BoardFileSource, BulkTextSource {
-    private let provider: any GitProvider
-    private let context: GitProviderRequestContext
-    private let repository: GitRepositoryReference
-    private let ref: String
+    let provider: any GitProvider
+    let context: GitProviderRequestContext
+    let repository: GitRepositoryReference
+    let ref: String
     private let httpClient: ProviderHTTPClient?
+    /// The repository read as one snapshot, when this source was given the registry for it.
+    let snapshot: RepositorySnapshot?
     /// A subfolder the source is rooted at; all paths are relative to it.
-    private let basePath: String
+    let basePath: String
 
     /// Prefix a source-relative path with the base folder to get the real repo path.
-    private func full(_ path: String) -> String {
+    func full(_ path: String) -> String {
         guard !basePath.isEmpty else { return path }
         return path.isEmpty ? basePath : "\(basePath)/\(path)"
     }
@@ -36,7 +38,8 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
         branch: String,
         token: String,
         basePath: String = "",
-        httpClient: ProviderHTTPClient? = nil
+        httpClient: ProviderHTTPClient? = nil,
+        snapshots: RepositorySnapshotRegistry? = nil
     ) {
         self.provider = provider
         self.httpClient = httpClient
@@ -59,6 +62,7 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
             instance: instance, namespace: owner, name: repo, defaultBranch: branch
         )
         self.ref = branch
+        self.snapshot = snapshots?.snapshot(provider: provider, context: context, repository: repository, branch: branch)
     }
 
     /// Convenience for a github.com repo.
@@ -70,15 +74,17 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
         )
     }
 
-    private func resource(_ path: String, _ kind: ProviderResource.Kind) -> ProviderResource {
+    func resource(_ path: String, _ kind: ProviderResource.Kind) -> ProviderResource {
         ProviderResource(repository: repository, branch: ref, path: full(path), kind: kind)
     }
 
     private func didWrite(_ paths: [String]) async {
+        await snapshot?.invalidate()
         await httpClient?.invalidate(paths.map { resource($0, .text) })
     }
 
     func list(_ directory: String) async throws -> [BoardFileEntry] {
+        if let listed = try await snapshotListing(directory) { return listed }
         let reference = GitFileReference(repository: repository, path: full(directory), ref: ref)
         let result = try await ProviderAccess.$resource.withValue(resource(directory, .listing)) {
             try await described(directory, "list") { try await provider.listDirectory(reference, context: context) }
@@ -107,6 +113,7 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
 
     /// A file's raw bytes (for attachments/images).
     func readData(_ path: String) async throws -> Data {
+        if let data = try await snapshotData(path) { return data }
         let reference = GitFileReference(repository: repository, path: full(path), ref: ref)
         return try await described(path, "read") { try await provider.readFile(reference, context: context).content }
     }
@@ -115,6 +122,7 @@ struct GitPontFileSource: BoardFileSource, BulkTextSource {
     /// hundred cards is otherwise a hundred requests. `nil` for providers that cannot and
     /// whenever it does not work, so the caller reads file by file as before.
     func readTexts(in directory: String) async -> [String: String]? {
+        if let texts = await snapshotTexts(in: directory) { return texts }
         guard provider.capabilities.contains(.directoryTextRead) else { return nil }
         let reference = GitFileReference(repository: repository, path: full(directory), ref: ref)
         let resource = resource(directory, .laneTexts)
@@ -201,6 +209,7 @@ extension GitPontFileSource: WebLinkingSource {
 
 extension GitPontFileSource: TreeListingSource {
     func listFiles(under directory: String) async -> [BoardFileEntry]? {
+        if let files = await snapshotFiles(under: directory) { return files }
         guard provider.capabilities.contains(.treeList) else { return nil }
         let reference = GitFileReference(repository: repository, path: full(directory), ref: ref)
         let result = await ProviderAccess.$resource.withValue(resource(directory, .tree)) {
@@ -248,7 +257,7 @@ extension GitPontFileSource {
 
     // MARK: Errors
 
-    private func described<T>(_ path: String, _ action: String, _ work: () async throws -> T) async throws -> T {
+    func described<T>(_ path: String, _ action: String, _ work: () async throws -> T) async throws -> T {
         do { return try await work() } catch { throw Self.readable(error, path: path, action: action) }
     }
 
@@ -306,6 +315,10 @@ extension GitPontFileSource {
     /// A file's bytes, or nil when the repository has no such file. Any other failure throws, so a
     /// caller never mistakes "could not look" (offline, no access) for "not there".
     func readDataIfPresent(_ path: String) async throws -> Data? {
+        if let tree = try await snapshotTree(path, "read") {
+            guard let entry = tree.entry(at: full(path)), entry.type == .file else { return nil }
+            if let data = try await snapshotData(path) { return data }
+        }
         let reference = GitFileReference(repository: repository, path: full(path), ref: ref)
         do {
             return try await provider.readFile(reference, context: context).content
