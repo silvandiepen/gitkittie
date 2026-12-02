@@ -76,11 +76,25 @@ public enum MediaMigration {
     ) async throws -> Report {
         let root = folder.standardizedFileURL
         let source = LocalFolderSource(root: root, securityScoped: false)
-        let configURL = root.appendingPathComponent(MediaConfig.path)
+        let configURL = configURL(for: root)
         let store = MediaStore(
             loadConfig: { FileManager.default.fileExists(atPath: configURL.path) ? try Data(contentsOf: configURL) : nil },
             cacheDirectory: cacheDirectory, clientFactory: clientFactory)
         return try await run(board: FolderBoard(source: source), store: store, options: options, progress: progress)
+    }
+
+    /// The media settings belong to the repository, and a repository can hold several boards as
+    /// folders. Given one board's folder, look in it and then in the folders above it.
+    static func configURL(for board: URL) -> URL {
+        var folder = board
+        for _ in 0..<4 {
+            let candidate = folder.appendingPathComponent(MediaConfig.path)
+            if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            let parent = folder.deletingLastPathComponent()
+            if parent.path == folder.path { break }
+            folder = parent
+        }
+        return board.appendingPathComponent(MediaConfig.path)
     }
 
     struct FolderBoard: Board {
