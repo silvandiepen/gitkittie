@@ -134,6 +134,8 @@ public struct TasksCommand {
                 output(json ? Renderer.pretty(text) : text)
             case .run(let plan):
                 try await execute(plan, json: json)
+            case .media(let request):
+                try await migrateMedia(request, json: json)
             }
             return 0
         } catch let error as CLIError {

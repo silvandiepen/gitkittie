@@ -41,6 +41,16 @@ public enum Invocation: Equatable, Sendable {
     /// The agent guide (offline); with a board, that board's rules are fetched and appended.
     case guide(board: String?)
     case run(Plan)
+    /// A media migration on a board folder, run in this process (not through the app).
+    case media(MediaMigrationRequest)
+}
+
+/// What `tasks media migrate` was asked to do.
+public struct MediaMigrationRequest: Equatable, Sendable {
+    public var folder: String
+    public var dryRun: Bool
+    public var keepOriginal: Bool
+    public var limit: Int?
 }
 
 /// What the command line can read besides its arguments.
@@ -319,6 +329,18 @@ private struct Context {
             if let description = args.value("description") { arguments["description"] = .string(description) }
             if let repository = args.value("repository") { arguments["repository"] = .string(repository) }
             return .run(Plan(tool: "create_board", arguments: arguments, board: .none, view: .boardCreated))
+        case "media":
+            guard positionals.first == "migrate" else {
+                throw CLIError.usage("media: the only action is `migrate`. Usage: \(spec.usage[0])")
+            }
+            let folder = try positional(1, "board-folder")
+            try noMorePositionals(than: 2)
+            var limit: Int?
+            if let text = args.value("limit") {
+                guard let number = Int(text), number > 0 else { throw CLIError.usage("media: --limit is a whole number above 0.") }
+                limit = number
+            }
+            return .media(MediaMigrationRequest(folder: folder, dryRun: args.has("dry-run"), keepOriginal: args.has("keep-original"), limit: limit))
         case "raw":
             return .run(try raw())
         default:

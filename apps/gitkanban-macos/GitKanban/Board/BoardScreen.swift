@@ -12,6 +12,7 @@ struct BoardScreen: View {
     @State private var showNewProject = false
     @State private var betterFolder: String?
     @State private var showLiveUpdates = false
+    @State private var showPictureStorage = false
     @State private var showGitHubIssues = false
     @State private var settingsProject: BoardProject?
     @State private var setupProject: BoardProject?
@@ -67,6 +68,7 @@ struct BoardScreen: View {
         .sheet(isPresented: $model.showQuickCreate) { QuickCreateSheet().environment(model) }
         .sheet(isPresented: $showNewProject) { ProjectSheet(editing: nil).environment(model) }
         .sheet(isPresented: $showLiveUpdates) { LiveUpdatesSheet().environment(model) }
+        .sheet(isPresented: $showPictureStorage) { PictureStorageSheet().environment(model) }
         .sheet(isPresented: $showGitHubIssues) { GitHubIssuesSheet().environment(model) }
         .sheet(item: $settingsProject) { project in ProjectSheet(editing: project).environment(model) }
         .sheet(item: $setupProject) { project in ProjectSheet(editing: project, prefill: setupConfig).environment(model) }
@@ -285,6 +287,7 @@ struct BoardScreen: View {
         Menu {
             if !model.isDemo {
                 Button("Live Updates…", systemImage: "dot.radiowaves.left.and.right") { showLiveUpdates = true }
+                Button("Picture Storage…", systemImage: "photo.on.rectangle") { showPictureStorage = true }
             }
             Button("New Project…", systemImage: "plus") { showNewProject = true }
             if let project = model.selectedProject {

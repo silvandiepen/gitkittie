@@ -553,9 +553,10 @@ public struct AgentBoard {
         let safe = String(fileName.map { $0.isLetter || $0.isNumber || "._-".contains($0) ? $0 : "-" })
         guard !safe.trimmingCharacters(in: CharacterSet(charactersIn: ".-")).isEmpty else { throw AgentBoardError("Give the attachment a file name.") }
         guard !data.isEmpty else { throw AgentBoardError("The attachment is empty.") }
-        let path = join(folder, "attachments", found.id, safe)
-        try await source.writeData(path: path, data: data, message: "chore(tasks): attach \(safe) to \(found.id)")
-        return ["id": found.id, "path": path, "bytes": data.count]
+        let file = await Task.detached { MediaEncoder.encode(data, name: safe) }.value
+        let path = join(folder, "attachments", found.id, file.name)
+        try await source.writeData(path: path, data: file.data, message: "chore(tasks): attach \(file.name) to \(found.id)")
+        return ["id": found.id, "path": path, "bytes": file.data.count]
     }
 }
 

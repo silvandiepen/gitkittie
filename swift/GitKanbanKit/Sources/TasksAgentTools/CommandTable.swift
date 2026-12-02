@@ -266,6 +266,17 @@ public enum CommandTable {
                               OptionSpec("repository", value: "name", "Which repository, when the app has more than one.")],
                     examples: ["tasks create-board Website --description \"The marketing site and its copy.\""],
                     returns: "`{\"board\", \"folder\", \"lanes\"}`."),
+        CommandSpec(name: "media", usage: ["tasks media migrate <board-folder> [--dry-run] [--keep-original] [--limit <n>]"],
+                    summary: "Move a board's big pictures and attachments out of git into the media store.", tools: [],
+                    options: [OptionSpec("dry-run", "Only count: files and bytes by kind, and what compressing would save. Changes nothing."),
+                              OptionSpec("keep-original", "Upload the bytes as they are, without compressing pictures."),
+                              OptionSpec("limit", value: "n", "Migrate at most this many files, then stop (a later run continues).")],
+                    notes: """
+                    Works on a checkout of the board's repository (the folder that holds `review/` and `attachments/`), not through the app; run it with the app closed or the folder in sync. Looks at files under `review/` and `attachments/` that are larger than 4 KB and not pointers yet. A real run needs `.gitkanban/media.json` (turn on Picture Storage for the board first); `--dry-run` does not.
+                    Every migrated file keeps its path: the pointer is written at the original path, with the real type in its `type` line, so cards and review files that name the file need no changes (compression may change a PNG into JPEG bytes, and the file name still ends in .png). Files are written in batches of at most 50, a pointer only after the media service has the object; a failed upload stops the run after committing what is done, and running it again continues. The tool writes files; committing the folder in git is up to you.
+                    """,
+                    examples: ["tasks media migrate ~/Repositories/tasks --dry-run", "tasks media migrate ~/Repositories/tasks --limit 100"],
+                    returns: "`{\"dry_run\", \"migrated\", \"commits\", \"remaining\", \"failure\"}`, with the counts by kind."),
         CommandSpec(name: "tools", usage: ["tasks tools [<tool>]"], summary: "The app's tools and their arguments (what `raw` can call).", tools: [],
                     examples: ["tasks tools", "tasks tools create_review"]),
         CommandSpec(name: "raw", aliases: ["call"], usage: ["tasks raw <tool> ['<json>' | -]"], summary: "Call any tool with a JSON object of arguments; prints its JSON answer.", tools: [],

@@ -29,7 +29,9 @@ let package = Package(
         // The agent guide's prose is compiled into the binary (`PackageResources.AgentGuide_md`):
         // the `tasks` tool ships alone in Contents/Helpers, with no resource bundle beside it.
         .target(name: "TasksAgentTools", resources: [.embedInCode("AgentGuide.md")]),
-        .target(name: "TasksCLIKit", dependencies: ["TasksAgentTools"]),
+        // `tasks media migrate` works on a board folder directly, so the CLI links the app layer
+        // for the media store and the folder source.
+        .target(name: "TasksCLIKit", dependencies: ["TasksAgentTools", "GitKanbanKit"]),
         .executableTarget(name: "TasksCLI", dependencies: ["TasksCLIKit"]),
         .target(
             name: "GitKanbanKit",
@@ -45,6 +47,11 @@ let package = Package(
         .testTarget(
             name: "GitKanbanKitTests",
             dependencies: ["GitKanbanKit", "GitKittieKit", "TasksAgentTools", "TasksCLIKit", .product(name: "GitPontCore", package: "git-pont"), .product(name: "GitPontGitHub", package: "git-pont")]
-        )
+        ),
+        // The media store's tests are their own target: they need only GitKanbanKit's public API, and
+        // they run independently of the AppModel test target.
+        .testTarget(name: "MediaStoreTests", dependencies: ["GitKanbanKit", "GitKittieKit"]),
+        // The conditional-request cache's and the repository snapshot's tests need only GitKanbanKit and git-pont.
+        .testTarget(name: "ProviderCacheTests", dependencies: ["GitKanbanKit", "GitKittieKit", .product(name: "GitPontCore", package: "git-pont"), .product(name: "GitPontGitHub", package: "git-pont")])
     ]
 )
