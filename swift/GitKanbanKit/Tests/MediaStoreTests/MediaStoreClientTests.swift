@@ -39,7 +39,7 @@ final class MediaStoreClientTests: XCTestCase {
             switch (request.httpMethod ?? "", request.url?.path ?? "") {
             case ("GET", let p) where p.hasSuffix("/usage"): return (200, Data(#"{"objects":3,"bytes":99}"#.utf8))
             case ("GET", let p) where p.hasSuffix("/objects"):
-                return (200, Data(#"{"objects":[{"sha256":"\#(self.objectHash)","size":5,"uploaded":"2026-12-01T00:00:00Z"}],"cursor":"next"}"#.utf8))
+                return (200, Data(#"{"objects":[{"sha256":"\#(self.objectHash)","size":5,"uploaded":"2026-12-01T00:00:00Z"}],"next":"next"}"#.utf8))
             case ("GET", _): return (200, Data("bytes".utf8))
             case ("HEAD", _): return (404, Data())
             default: return (204, Data())
@@ -62,7 +62,7 @@ final class MediaStoreClientTests: XCTestCase {
         let transport = FakeTransport()
         let client = MediaStoreClient(config: config, transport: transport)
         let cases: [(Int, MediaStoreError)] = [(401, .unauthorized), (403, .unauthorized), (404, .notFound), (413, .tooLarge),
-                                               (429, .quotaExceeded), (507, .quotaExceeded), (500, .server(status: 500)), (400, .rejected(status: 400))]
+                                               (429, .quotaExceeded), (422, .hashMismatch), (500, .server(status: 500)), (400, .rejected(status: 400))]
         for (status, expected) in cases {
             transport.respond = { _ in (status, Data("key \(self.config.key)".utf8)) }
             do { _ = try await client.get(sha256: objectHash); XCTFail("should throw") }
@@ -101,5 +101,41 @@ final class MediaStoreClientTests: XCTestCase {
             _ = try await MediaStoreClient.createSpace(serviceURL: "https://m.example", clientID: "id", transport: transport)
             XCTFail()
         } catch { XCTAssertEqual(error as? MediaStoreError, .invalidResponse) }
+    }
+
+    // MARK: Contract with apps/gitkittie-media (shapes copied from src/index.ts; keep in step)
+
+    func testWorkerContractListShapeAndLastPage() async throws {
+        let transport = FakeTransport()
+        let client = MediaStoreClient(config: config, transport: transport)
+        // Worker: {objects: [{sha256,size,uploaded}], next: string | null}
+        transport.respond = { _ in (200, Data(#"{"objects":[],"next":null}"#.utf8)) }
+        let last = try await client.list()
+        XCTAssertNil(last.cursor)
+        XCTAssertNil(transport.sent.last?.request.url?.query)
+    }
+
+    func testWorkerContractUploadAnswers() async throws {
+        let transport = FakeTransport()
+        let client = MediaStoreClient(config: config, transport: transport)
+        // Worker: 201 {sha256, stored: true}, or 200 {sha256, stored: false} when it already had it.
+        for status in [200, 201] {
+            transport.respond = { _ in (status, Data(#"{"sha256":"\#(self.objectHash)","stored":\#(status == 201)}"#.utf8)) }
+            try await client.put(sha256: objectHash, data: Data([1]), mimeType: "image/png")
+        }
+        // Worker: HEAD 200 when stored, 404 {error:"not found"} when not; DELETE 204, 404 when gone.
+        transport.respond = { _ in (404, Data(#"{"error":"not found"}"#.utf8)) }
+        let missing = try await client.exists(sha256: objectHash)
+        XCTAssertFalse(missing)
+        try await client.delete(sha256: objectHash)
+    }
+
+    func testClientProofMatchesWorkerFormat() throws {
+        // Worker: /^id=([0-9a-f]{32}),t=(\d{1,12}),v1=([0-9a-f]{64})$/ in X-GitKanban-Client
+        let id = String(repeating: "ab", count: 16)
+        let header = RelayClientProof.header(clientID: id, body: Data("{}".utf8), time: Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertEqual(RelayClientProof.headerName, "X-GitKanban-Client")
+        let pattern = try NSRegularExpression(pattern: "^id=[0-9a-f]{32},t=\\d{1,12},v1=[0-9a-f]{64}$")
+        XCTAssertEqual(pattern.numberOfMatches(in: header, range: NSRange(header.startIndex..., in: header)), 1)
     }
 }

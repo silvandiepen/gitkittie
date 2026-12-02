@@ -83,17 +83,30 @@ final class MediaStoreTests: XCTestCase {
         let subject = store(config: configData, fake: fake)
         let result = try await subject.store(png, name: "shot.png")
         let pointer = try XCTUnwrap(MediaPointer.parse(result.data))
-        XCTAssertEqual(pointer.sha256, MediaStore.sha256(png), "uncompressed bytes, hashed locally")
-        XCTAssertEqual(pointer.size, png.count)
-        XCTAssertEqual(pointer.type, "image/png")
-        XCTAssertEqual(pointer.name, "shot.png")
-        XCTAssertEqual(result.name, "shot.png")
+        let encoded = MediaEncoder.encode(png, name: "shot.png")
+        XCTAssertLessThan(encoded.data.count, png.count)
+        XCTAssertEqual(pointer.sha256, MediaStore.sha256(encoded.data), "the compressed bytes are what is stored")
+        XCTAssertEqual(pointer.size, encoded.data.count)
+        XCTAssertEqual(pointer.type, "image/jpeg")
+        XCTAssertEqual(pointer.name, "shot.jpg")
+        XCTAssertEqual(result.name, "shot.jpg")
         XCTAssertTrue(fake.has(pointer.sha256))
+        XCTAssertFalse(fake.has(MediaStore.sha256(png)))
         XCTAssertEqual(fake.puts, 1)
         _ = try await subject.store(png, name: "again.png")
         XCTAssertEqual(fake.puts, 1, "an object the service already has is not uploaded again")
         let usesStore = await subject.usesStore
         XCTAssertTrue(usesStore)
+    }
+
+    func testKeepOriginalUploadsTheOriginalBytes() async throws {
+        let fake = FakeObjectClient()
+        let png = noisyPNG()
+        let result = try await store(config: configData, fake: fake).store(png, name: "shot.png", keepOriginal: true)
+        let pointer = try XCTUnwrap(MediaPointer.parse(result.data))
+        XCTAssertEqual(pointer.sha256, MediaStore.sha256(png))
+        XCTAssertEqual(pointer.type, "image/png")
+        XCTAssertEqual(result.name, "shot.png")
     }
 
     func testFailedUploadThrowsAndWritesNoPointer() async {

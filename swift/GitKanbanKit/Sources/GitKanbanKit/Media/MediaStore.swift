@@ -91,31 +91,28 @@ public actor MediaStore {
     /// What to write into the repo for a file the user attached.
     ///
     /// - A file that already is a pointer comes back unchanged.
-    /// - Without `media.json`: pictures are compressed (`MediaEncoder`, unless `keepOriginal`).
-    /// - With `media.json`: the bytes are uploaded as they are (compression is for git's sake), and
-    ///   the pointer is returned only after the service has them. A failed upload throws and
-    ///   nothing is returned to write. Files that are not pictures and are under
-    ///   `inRepoLimit` bytes stay in the repo as they are.
-    /// - The returned name has its extension changed if compression changed the file's type.
+    /// - Pictures are compressed first on every board (`MediaEncoder`, unless `keepOriginal`).
+    /// - Without `media.json`: the encoded bytes come back, to be written into git.
+    /// - With `media.json`: the encoded bytes are uploaded, and the pointer (hash, size and type of
+    ///   the encoded file, and its possibly changed name) is returned only after the service has
+    ///   them. A failed upload throws and nothing is returned to write. Files that are not
+    ///   pictures and are under `inRepoLimit` bytes stay in the repo as they are.
     public func store(_ data: Data, name: String, keepOriginal: Bool = false) async throws -> (data: Data, name: String) {
         if MediaPointer.parse(data) != nil { return (data, name) }
-        guard let config = try await configuration() else {
-            let encoded = MediaEncoder.encode(data, name: name, keepOriginal: keepOriginal)
-            return (encoded.data, encoded.name)
-        }
-        _ = config
-        let type = MediaEncoder.pictureType(of: data)
-        if type == nil, data.count < Self.inRepoLimit { return (data, name) }
+        let encoded = MediaEncoder.encode(data, name: name, keepOriginal: keepOriginal)
+        guard try await configuration() != nil else { return (encoded.data, encoded.name) }
+        let type = MediaEncoder.pictureType(of: encoded.data)
+        if type == nil, encoded.data.count < Self.inRepoLimit { return (encoded.data, encoded.name) }
 
         let client = try await requireClient()
-        let hash = Self.sha256(data)
-        let mime = MediaEncoder.mimeType(for: type, name: name)
+        let hash = Self.sha256(encoded.data)
+        let mime = MediaEncoder.mimeType(for: type, name: encoded.name)
         if try await !client.exists(sha256: hash) {
-            try await client.put(sha256: hash, data: data, mimeType: mime)
+            try await client.put(sha256: hash, data: encoded.data, mimeType: mime)
         }
-        let pointer = MediaPointer(sha256: hash, size: data.count, type: mime, name: name)
-        try? write(data, hash: hash) // keep it: the next look at this file is a cache hit
-        return (pointer.serialised(), name)
+        let pointer = MediaPointer(sha256: hash, size: encoded.data.count, type: mime, name: encoded.name)
+        try? write(encoded.data, hash: hash) // keep it: the next look at this file is a cache hit
+        return (pointer.serialised(), encoded.name)
     }
 
     // MARK: Reading

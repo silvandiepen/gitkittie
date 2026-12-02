@@ -8,7 +8,7 @@ import GitKittieKit
 //   HEAD   /v1/spaces/:space/objects/:sha256   Bearer key
 //   DELETE /v1/spaces/:space/objects/:sha256   Bearer key
 //   GET    /v1/spaces/:space/usage             Bearer key -> {objects, bytes}
-//   GET    /v1/spaces/:space/objects?cursor=   Bearer key -> {objects:[{sha256,size,uploaded}], cursor?}
+//   GET    /v1/spaces/:space/objects?cursor=   Bearer key -> {objects:[{sha256,size,uploaded}], next: string|null}
 
 /// What can go wrong talking to the media service. No case carries the space key.
 public enum MediaStoreError: Error, Equatable, Sendable, LocalizedError {
@@ -140,7 +140,8 @@ public struct MediaStoreClient: MediaObjectClient {
         case 401, 403: return .unauthorized
         case 404: return .notFound
         case 413: return .tooLarge
-        case 402, 429, 507: return .quotaExceeded
+        case 429: return .quotaExceeded // "too many spaces today"
+        case 422: return .hashMismatch // the Worker: "body does not match sha256"
         case 500...: return .server(status: status)
         default: return .rejected(status: status)
         }
@@ -203,8 +204,8 @@ public struct MediaStoreClient: MediaObjectClient {
         let query = cursor.map { [URLQueryItem(name: "cursor", value: $0)] } ?? []
         let (data, response) = try await transport.send(try makeRequest("GET", "objects", query: query), body: nil)
         guard response.statusCode == 200 else { throw Self.error(for: response.statusCode) }
-        struct Page: Decodable { let objects: [MediaObjectInfo]; let cursor: String? }
+        struct Page: Decodable { let objects: [MediaObjectInfo]; let next: String? }
         guard let page = try? JSONDecoder().decode(Page.self, from: data) else { throw MediaStoreError.invalidResponse }
-        return MediaListPage(objects: page.objects, cursor: page.cursor)
+        return MediaListPage(objects: page.objects, cursor: page.next)
     }
 }
