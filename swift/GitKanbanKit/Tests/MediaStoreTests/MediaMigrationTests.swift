@@ -3,6 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import XCTest
 @testable import GitKanbanKit
+import GitKittieKit
 
 /// An in-memory media service that can start refusing uploads after a number of puts.
 private final class MigrationFakeClient: MediaObjectClient, @unchecked Sendable {
@@ -186,7 +187,9 @@ final class MediaMigrationTests: XCTestCase {
         }
         // The pointer sits at the original path, with the real type; the path never changed.
         let shot = try XCTUnwrap(pointer("review/R-1/shot.png"))
-        XCTAssertEqual(shot.name, "shot.png")
+        // The name line follows what was stored (shot.jpg when compression made it a JPEG); the path stays.
+        XCTAssertTrue(["shot.png", "shot.jpg"].contains(shot.name ?? ""))
+        XCTAssertEqual(shot.type, MediaEncoder.pictureType(of: try XCTUnwrap(client.stored[shot.sha256])) == "public.jpeg" ? "image/jpeg" : "image/png")
         XCTAssertTrue(shot.type.hasPrefix("image/"))
         XCTAssertEqual(try XCTUnwrap(client.stored[try XCTUnwrap(pointer("attachments/doc.bin")).sha256]), attachment)
         XCTAssertEqual(try read("attachments/note.txt"), small)

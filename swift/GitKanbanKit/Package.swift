@@ -29,7 +29,9 @@ let package = Package(
         // The agent guide's prose is compiled into the binary (`PackageResources.AgentGuide_md`):
         // the `tasks` tool ships alone in Contents/Helpers, with no resource bundle beside it.
         .target(name: "TasksAgentTools", resources: [.embedInCode("AgentGuide.md")]),
-        .target(name: "TasksCLIKit", dependencies: ["TasksAgentTools"]),
+        // `tasks media migrate` works on a board folder directly, so the CLI links the app layer
+        // for the media store and the folder source.
+        .target(name: "TasksCLIKit", dependencies: ["TasksAgentTools", "GitKanbanKit"]),
         .executableTarget(name: "TasksCLI", dependencies: ["TasksCLIKit"]),
         .target(
             name: "GitKanbanKit",
