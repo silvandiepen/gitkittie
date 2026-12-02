@@ -45,6 +45,9 @@ let package = Package(
         .testTarget(
             name: "GitKanbanKitTests",
             dependencies: ["GitKanbanKit", "GitKittieKit", "TasksAgentTools", "TasksCLIKit", .product(name: "GitPontCore", package: "git-pont"), .product(name: "GitPontGitHub", package: "git-pont")]
-        )
+        ),
+        // The media store's tests are their own target: they need only GitKanbanKit's public API, and
+        // they run independently of the AppModel test target.
+        .testTarget(name: "MediaStoreTests", dependencies: ["GitKanbanKit", "GitKittieKit"])
     ]
 )
