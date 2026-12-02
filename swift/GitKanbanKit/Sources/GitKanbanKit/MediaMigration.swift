@@ -159,9 +159,12 @@ public enum MediaMigration {
             return report
         }
 
-        var queue = work
-        if let limit = options.limit { queue = Array(work.prefix(max(0, limit))) }
-        report.remaining = work.count - queue.count
+        // The limit counts files actually moved. Files that stay in git by rule (small
+        // non-pictures) must not use it up, or a limited run could keep meeting the same ones
+        // and never reach the rest.
+        let queue = work
+        let limit = options.limit.map { max(0, $0) }
+        var taken = 0
 
         var batch: [String: Data] = [:]
         var batchOriginal = 0, batchUploaded = 0
@@ -177,6 +180,10 @@ public enum MediaMigration {
         }
 
         for (index, item) in queue.enumerated() {
+            if let limit, taken >= limit {
+                report.remaining += queue.count - index
+                break
+            }
             do {
                 let name = (item.path as NSString).lastPathComponent
                 // The returned name is ignored on purpose: the file keeps its path.
@@ -186,6 +193,7 @@ public enum MediaMigration {
                     continue
                 }
                 batch[item.path] = stored.data
+                taken += 1
                 batchOriginal += item.data.count
                 batchUploaded += pointer.size
             } catch {
