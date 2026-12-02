@@ -1,0 +1,12 @@
+{
+  // GitKittie media store: content-addressed files (images, video, PDFs) that do not belong
+  // in a git repo, one folder per space in a single R2 bucket. The bucket is created once by
+  // hand (see README.md); nothing else needs configuring.
+  "name": "gitkittie-media",
+  // Sil's main Cloudflare account, the one his other projects deploy to.
+  "account_id": "8cef251b5fdcf6c6f63db98b7aa49f9a",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "gitkittie-media" }],
+  "observability": { "enabled": true }
+}
