@@ -83,6 +83,12 @@ public enum MediaMigration {
         return try await run(board: FolderBoard(source: source), store: store, options: options, progress: progress)
     }
 
+    /// A review's pictures are what the reviewer judges, often pixel by pixel (a font proof, a
+    /// rendered asset), so they move to the store as they are. Attachments are compressed.
+    static func keepsOriginal(_ kind: String, _ options: Options) -> Bool {
+        options.keepOriginal || kind == "review"
+    }
+
     /// The media settings belong to the repository, and a repository can hold several boards as
     /// folders. Given one board's folder, look in it and then in the folders above it.
     static func configURL(for board: URL) -> URL {
@@ -147,7 +153,7 @@ public enum MediaMigration {
         if options.dryRun {
             for item in work {
                 let name = (item.path as NSString).lastPathComponent
-                let encoded = MediaEncoder.encode(item.data, name: name, keepOriginal: options.keepOriginal)
+                let encoded = MediaEncoder.encode(item.data, name: name, keepOriginal: keepsOriginal(item.kind, options))
                 report.candidates[item.kind, default: Tally()].savedBytes += item.data.count - encoded.data.count
             }
             return report
@@ -174,7 +180,7 @@ public enum MediaMigration {
             do {
                 let name = (item.path as NSString).lastPathComponent
                 // The returned name is ignored on purpose: the file keeps its path.
-                let stored = try await store.store(item.data, name: name, keepOriginal: options.keepOriginal)
+                let stored = try await store.store(item.data, name: name, keepOriginal: keepsOriginal(item.kind, options))
                 guard let pointer = MediaPointer.parse(stored.data) else {
                     report.keptInRepo += 1 // a small non-picture: git keeps it as it is
                     continue

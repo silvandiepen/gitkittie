@@ -138,10 +138,8 @@ final class MediaMigrationTests: XCTestCase {
         XCTAssertEqual(report.candidates["attachments"]?.bytes, 70_000)
         XCTAssertEqual(report.alreadyPointers, 1)
         XCTAssertEqual(report.small, 1)
-        XCTAssertGreaterThan(report.candidates["review"]?.savedBytes ?? 0, 0, "noisy PNGs compress")
+        XCTAssertEqual(report.candidates["review"]?.savedBytes, 0, "a review's pictures move as they are")
         XCTAssertEqual(report.candidates["attachments"]?.savedBytes, 0, "a non-picture is not compressed")
-        let expected = [big, bigger].reduce(0) { $0 + $1.count - MediaEncoder.encode($1, name: "x.png").data.count }
-        XCTAssertEqual(report.candidates["review"]?.savedBytes, expected)
         let after = try ["review/PROJ-1-x/shot.png", "review/PROJ-1-x/shot2.png", "attachments/doc.bin", "attachments/tiny.txt", "attachments/old.png"].map(read)
         XCTAssertEqual(before, after)
         XCTAssertEqual(client.putCount, 0)
