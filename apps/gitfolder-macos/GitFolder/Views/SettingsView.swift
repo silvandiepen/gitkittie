@@ -92,24 +92,25 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 44)
 
-            VStack(spacing: 6) {
+            VStack(spacing: 2) {
                 ForEach(SettingsSection.allCases) { section in
                     Button {
                         selectedSection = section
                     } label: {
-                        HStack(spacing: 12) {
+                        HStack(spacing: 10) {
                             Image(systemName: section.systemImage)
-                                .font(.title3)
+                                .font(.system(size: 15, weight: .medium))
                                 .frame(width: 22)
                             if isSidebarExpanded {
                                 Text(section.title)
-                                    .font(.headline)
+                                    .font(.body.weight(.medium))
                                 Spacer()
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .foregroundStyle(selectedSection == section ? Theme.accent : Color.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                        .foregroundStyle(selectedSection == section ? Theme.accentText : Color.primary)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(selectedSection == section ? Theme.accent.opacity(0.14) : Color.clear)
@@ -152,8 +153,13 @@ struct SettingsView: View {
 
     private var syncSettings: some View {
         SettingsPane(title: "Sync", subtitle: "Control automatic syncing and run manual updates.") {
-            SettingsCard {
-                SettingsFieldRow(systemImage: "pause.fill", title: "Pause all syncing") {
+            SettingsGroup(title: "Automatic Sync") {
+                SettingsFieldRow(
+                    systemImage: "pause.fill",
+                    tint: .orange,
+                    title: "Pause all syncing",
+                    detail: "Scheduled syncs stop until you turn this off. Sync Now still works."
+                ) {
                     Toggle(
                         "Pause all syncing",
                         isOn: Binding(
@@ -164,27 +170,13 @@ struct SettingsView: View {
                             }
                         )
                     )
+                    .toggleStyle(.switch)
                     .labelsHidden()
                 }
 
                 SettingsDivider()
 
-                SettingsFieldRow(systemImage: "power", title: "Open at login") {
-                    Toggle(
-                        "Open at login",
-                        isOn: Binding(
-                            get: { appModel.config.app.launchAtLogin },
-                            set: { newValue in
-                                appModel.setLaunchAtLogin(newValue)
-                            }
-                        )
-                    )
-                    .labelsHidden()
-                }
-
-                SettingsDivider()
-
-                SettingsFieldRow(systemImage: "clock", title: "Default interval") {
+                SettingsFieldRow(systemImage: "clock.fill", tint: .blue, title: "Default interval") {
                     Picker(
                         "Default interval",
                         selection: Binding(
@@ -201,35 +193,79 @@ struct SettingsView: View {
                         Text("60 minutes").tag(60)
                     }
                     .labelsHidden()
-                    .frame(width: 160)
+                    .fixedSize()
                 }
+            }
 
-                SettingsDivider()
+            SettingsGroup(title: "General") {
+                SettingsFieldRow(
+                    systemImage: "power",
+                    tint: .gray,
+                    title: "Open at login",
+                    detail: "Start GitKittie Folder in the menu bar when you log in."
+                ) {
+                    Toggle(
+                        "Open at login",
+                        isOn: Binding(
+                            get: { appModel.config.app.launchAtLogin },
+                            set: { newValue in
+                                appModel.setLaunchAtLogin(newValue)
+                            }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                }
+            }
 
-                SettingsFieldRow(systemImage: "arrow.triangle.2.circlepath", title: "Manual sync") {
-                    Button(appModel.isSyncing ? "Syncing..." : "Sync All Now", systemImage: "arrow.triangle.2.circlepath") {
+            SettingsGroup(title: "Manual Sync") {
+                SettingsFieldRow(
+                    systemImage: "arrow.triangle.2.circlepath",
+                    tint: .green,
+                    title: "Sync all folders",
+                    detail: folderCountLabel
+                ) {
+                    Button(appModel.isSyncing ? "Syncing…" : "Sync All Now", systemImage: "arrow.triangle.2.circlepath") {
                         appModel.syncNow()
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(appModel.isSyncing || appModel.config.folders.isEmpty)
                 }
             }
         }
     }
 
+    private var folderCountLabel: String {
+        switch appModel.config.folders.count {
+        case 0: return "No folders added yet."
+        case 1: return "1 folder"
+        case let count: return "\(count) folders"
+        }
+    }
+
     private var githubSettings: some View {
         SettingsPane(title: "GitHub", subtitle: "Connect GitKittie Folder to GitHub and manage HTTPS token access.") {
-            SettingsCard {
-                SettingsFieldRow(systemImage: appModel.hasGitHubToken ? "key.fill" : "key", title: "Connection") {
-                    HStack(spacing: 12) {
-                        Text(gitHubConnectionStatus)
-                            .foregroundStyle(appModel.hasGitHubToken ? Color.secondary : Color.orange)
+            SettingsGroup(
+                title: "Account",
+                footer: "GitKittie Folder stores GitHub access in macOS Keychain and uses HTTPS repository URLs by default."
+            ) {
+                SettingsFieldRow(
+                    systemImage: appModel.hasGitHubToken ? "key.fill" : "key",
+                    tint: appModel.hasGitHubToken ? .green : .gray,
+                    title: "Connection",
+                    detail: gitHubConnectionStatus
+                ) {
+                    HStack(spacing: 10) {
                         if appModel.hasGitHubToken {
+                            StatusBadge(title: "Connected", systemImage: "checkmark.circle.fill", tint: .green)
                             Button("Disconnect", role: .destructive) {
                                 githubToken = ""
                                 appModel.clearGitHubToken()
                                 gitHubAuthorization = nil
                                 gitHubConnectionMessage = nil
                             }
+                        } else {
+                            StatusBadge(title: "Not connected", systemImage: "exclamationmark.circle.fill", tint: .orange)
                         }
                     }
                 }
@@ -237,52 +273,52 @@ struct SettingsView: View {
                 if appModel.hasGitHubToken {
                     SettingsDivider()
 
-                    SettingsFieldRow(systemImage: "person.crop.circle.badge.checkmark", title: "GitHub account") {
-                        HStack(spacing: 12) {
-                            Text(appModel.gitHubLogin.map { "@\($0)" } ?? "Connected")
-                                .foregroundStyle(.secondary)
-
-                            Button(isConnectingGitHub ? "Waiting..." : "Reconnect", systemImage: "arrow.triangle.2.circlepath") {
-                                connectGitHub()
-                            }
-                            .disabled(isConnectingGitHub)
+                    SettingsFieldRow(
+                        systemImage: "person.crop.circle.badge.checkmark",
+                        tint: .purple,
+                        title: "GitHub account",
+                        detail: appModel.gitHubLogin.map { "@\($0)" } ?? "Connected"
+                    ) {
+                        Button(isConnectingGitHub ? "Waiting…" : "Reconnect", systemImage: "arrow.triangle.2.circlepath") {
+                            connectGitHub()
                         }
+                        .disabled(isConnectingGitHub)
                     }
                 } else {
                     SettingsDivider()
 
-                    SettingsFieldRow(systemImage: "switch.2", title: "Connection method") {
+                    SettingsFieldRow(systemImage: "switch.2", tint: .blue, title: "Connection method") {
                         Picker("Connection method", selection: $gitHubAuthMode) {
                             Text("Connect").tag(GitHubAuthSetupMode.connect)
                             Text("PAT").tag(GitHubAuthSetupMode.pat)
                         }
                         .pickerStyle(.segmented)
-                        .frame(width: 260)
+                        .labelsHidden()
+                        .frame(width: 220)
                     }
 
                     SettingsDivider()
 
                     switch gitHubAuthMode {
                     case .connect:
-                        SettingsFieldRow(systemImage: "person.crop.circle.badge.checkmark", title: "GitHub account") {
-                            VStack(alignment: .trailing, spacing: 10) {
-                                Button(isConnectingGitHub ? "Waiting for GitHub..." : "Connect GitHub", systemImage: "link") {
-                                    connectGitHub()
-                                }
-                                .disabled(isConnectingGitHub)
-
-                                if let gitHubAuthorization {
-                                    GitHubDeviceCodeRow(authorization: gitHubAuthorization)
-                                        .frame(maxWidth: 420)
-                                }
+                        SettingsFieldRow(
+                            systemImage: "person.crop.circle.badge.checkmark",
+                            tint: .purple,
+                            title: "GitHub account",
+                            detail: "Sign in on github.com and approve GitKittie Folder."
+                        ) {
+                            Button(isConnectingGitHub ? "Waiting for GitHub…" : "Connect GitHub", systemImage: "link") {
+                                connectGitHub()
                             }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isConnectingGitHub)
                         }
                     case .pat:
-                        SettingsFieldRow(systemImage: "lock.rectangle", title: "Fine-grained token") {
+                        SettingsFieldRow(systemImage: "lock.rectangle", tint: .teal, title: "Fine-grained token") {
                             HStack(spacing: 10) {
                                 SecureField("GitHub token", text: $githubToken)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(width: 320)
+                                    .frame(width: 300)
 
                                 Button("Save Token") {
                                     appModel.saveGitHubToken(githubToken)
@@ -294,28 +330,25 @@ struct SettingsView: View {
                     }
                 }
 
-                if let gitHubAuthorization, appModel.hasGitHubToken {
+                if let gitHubAuthorization {
                     SettingsDivider()
                     GitHubDeviceCodeRow(authorization: gitHubAuthorization)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
+                        .padding(.leading, 52)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 10)
                 }
 
                 if let gitHubConnectionMessage {
                     SettingsDivider()
-                    Text(gitHubConnectionMessage)
+                    Label(gitHubConnectionMessage, systemImage: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 2)
+                        .padding(.leading, 52)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 10)
                 }
             }
-
-            Text("GitKittie Folder stores GitHub access in macOS Keychain and uses HTTPS repository URLs by default.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 2)
         }
     }
 
@@ -329,8 +362,11 @@ struct SettingsView: View {
 
     private var identitySettings: some View {
         SettingsPane(title: "Git Identity", subtitle: "Set the Git author used for snapshot commits.") {
-            SettingsCard {
-                SettingsFieldRow(systemImage: "person", title: "Author name") {
+            SettingsGroup(
+                title: "Commit Author",
+                footer: "Changes save as you type."
+            ) {
+                SettingsFieldRow(systemImage: "person.fill", tint: .blue, title: "Author name", labelWidth: 150) {
                     TextField(
                         "Name",
                         text: Binding(
@@ -342,12 +378,12 @@ struct SettingsView: View {
                         )
                     )
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 320)
+                    .frame(maxWidth: 340)
                 }
 
                 SettingsDivider()
 
-                SettingsFieldRow(systemImage: "envelope", title: "Author email") {
+                SettingsFieldRow(systemImage: "envelope.fill", tint: .indigo, title: "Author email", labelWidth: 150) {
                     TextField(
                         "Email",
                         text: Binding(
@@ -359,9 +395,8 @@ struct SettingsView: View {
                         )
                     )
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 320)
+                    .frame(maxWidth: 340)
                 }
-
             }
         }
     }
@@ -369,7 +404,7 @@ struct SettingsView: View {
     private var storageSettings: some View {
         SettingsPane(title: "Storage", subtitle: "Keep project files visible in Finder while large assets live in your own S3 or R2 bucket.") {
             if appModel.config.folders.isEmpty {
-                SettingsCard {
+                SettingsPanel {
                     ContentUnavailableView(
                         "Add a folder first",
                         systemImage: "externaldrive.badge.plus",
@@ -394,13 +429,24 @@ struct SettingsView: View {
 
     private var folderSettings: some View {
         SettingsPane(title: "Folders", subtitle: "Manage the local folders you sync with GitHub.") {
+            Button {
+                appModel.showAddFolderSheet()
+            } label: {
+                Label("Add Folder…", systemImage: "plus")
+            }
+        } content: {
             if appModel.config.folders.isEmpty {
-                SettingsCard {
-                    ContentUnavailableView(
-                        "No folders yet",
-                        systemImage: "folder.badge.plus",
-                        description: Text("Add a folder and connect it to a GitHub HTTPS repository URL.")
-                    )
+                SettingsPanel {
+                    ContentUnavailableView {
+                        Label("No folders yet", systemImage: "folder.badge.plus")
+                    } description: {
+                        Text("Add a folder and connect it to a GitHub HTTPS repository URL.")
+                    } actions: {
+                        Button("Add Folder…", systemImage: "plus") {
+                            appModel.showAddFolderSheet()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 36)
                 }
@@ -409,14 +455,6 @@ struct SettingsView: View {
                     FolderSettingsRow(folder: folder)
                 }
             }
-
-            Button {
-                appModel.showAddFolderSheet()
-            } label: {
-                Label("Add Folder...", systemImage: "plus")
-                    .frame(minWidth: 150)
-            }
-            .controlSize(.large)
         }
     }
 
@@ -465,196 +503,138 @@ private struct FolderSettingsRow: View {
     }
 
     var body: some View {
-        SettingsCard {
-            HStack(alignment: .center, spacing: 18) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(Theme.card)
-                        .frame(width: 62, height: 62)
+        SettingsPanel {
+            header
+                .padding(14)
 
-                    Image(systemName: "folder")
-                        .font(.system(size: 28, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    Image(systemName: statusSymbol)
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(statusColor(for: currentFolder.lastStatus))
-                        .background(Circle().fill(Theme.panel))
-                        .offset(x: 6, y: 6)
-                }
+            SettingsDivider(inset: false)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(draft.name)
-                            .font(.title3.weight(.semibold))
-
-                        if !draft.enabled {
-                            Text("Paused")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(.secondary.opacity(0.14))
-                                .clipShape(Capsule())
-                        }
-                    }
-
-                    Text(draft.localPath)
+            SettingsFieldRow(
+                systemImage: "clock.arrow.circlepath",
+                tint: currentFolder.lastSuccessfulSyncAt == nil ? .gray : .green,
+                title: "Last successful sync",
+                detail: lastSyncDetail
+            ) {
+                if let date = currentFolder.lastSuccessfulSyncAt {
+                    Text(date.formatted(date: .abbreviated, time: .shortened))
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+
+            SettingsDivider()
+
+            SettingsFieldRow(
+                systemImage: "link",
+                tint: .indigo,
+                title: "Repository",
+                detail: repositoryAccessDetail,
+                labelWidth: 170
+            ) {
+                HStack(spacing: 8) {
+                    TextField("https://github.com/owner/repo.git", text: $draft.repoUrl)
+                        .textFieldStyle(.roundedBorder)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                }
+                        .frame(maxWidth: 380)
 
-                Spacer()
-                statusBadge
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(draft.repoUrl, forType: .string)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Copy repository URL")
+                    .disabled(draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 16)
 
-            VStack(spacing: 0) {
-                FolderFieldRow(systemImage: "link", title: "Repository URL") {
-                    HStack(spacing: 10) {
-                        TextField("https://github.com/owner/repo.git", text: $draft.repoUrl)
-                            .textFieldStyle(.plain)
-                            .multilineTextAlignment(.trailing)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(width: 420)
+            SettingsDivider()
 
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(draft.repoUrl, forType: .string)
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Copy repository URL")
-                        .disabled(draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            SettingsFieldRow(systemImage: "arrow.triangle.branch", tint: .purple, title: "Branch") {
+                HStack(spacing: 8) {
+                    Button {
+                        loadBranches()
+                    } label: {
+                        Image(systemName: isLoadingBranches ? "hourglass" : "arrow.clockwise")
                     }
-                }
+                    .buttonStyle(.borderless)
+                    .help("Load branches from GitHub")
+                    .disabled(isLoadingBranches || draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (appModel.authMode(forRepositoryURL: draft.repoUrl) == .githubToken && !appModel.hasGitHubToken))
 
-                SettingsDivider()
-
-                FolderFieldRow(systemImage: "point.3.connected.trianglepath.dotted", title: "Branch") {
-                    HStack(spacing: 10) {
-                        Picker("Branch", selection: $draft.branch) {
-                            ForEach(branchPickerOptions, id: \.self) { branch in
-                                Text(branch).tag(branch)
-                            }
+                    Picker("Branch", selection: $draft.branch) {
+                        ForEach(branchPickerOptions, id: \.self) { branch in
+                            Text(branch).tag(branch)
                         }
-                        .labelsHidden()
-                        .frame(width: 150)
-
-                        Button {
-                            loadBranches()
-                        } label: {
-                            Image(systemName: isLoadingBranches ? "hourglass" : "arrow.clockwise")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Load branches from GitHub")
-                        .disabled(isLoadingBranches || draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (appModel.authMode(forRepositoryURL: draft.repoUrl) == .githubToken && !appModel.hasGitHubToken))
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-
-                SettingsDivider()
-
-                FolderFieldRow(systemImage: "clock", title: "Sync Interval") {
-                    Picker("Interval", selection: $draft.syncIntervalMinutes) {
-                        Text("5 min").tag(5)
-                        Text("15 min").tag(15)
-                        Text("30 min").tag(30)
-                        Text("60 min").tag(60)
                     }
                     .labelsHidden()
-                    .frame(width: 130)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(width: 160)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Theme.card)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Theme.stroke, lineWidth: 1)
-            )
-            .padding(.horizontal, 18)
+
+            SettingsDivider()
+
+            SettingsFieldRow(systemImage: "clock.fill", tint: .blue, title: "Sync interval") {
+                Picker("Interval", selection: $draft.syncIntervalMinutes) {
+                    Text("Every 5 minutes").tag(5)
+                    Text("Every 15 minutes").tag(15)
+                    Text("Every 30 minutes").tag(30)
+                    Text("Every 60 minutes").tag(60)
+                }
+                .labelsHidden()
+                .frame(width: 160)
+                .fixedSize(horizontal: true, vertical: false)
+            }
 
             if let error = latestError {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(error.message)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                SettingsNotice(
+                    title: error.title.isEmpty ? statusText(for: currentFolder) : error.title,
+                    message: error.message,
+                    tint: noticeTint
+                ) {
                     if let recoverySuggestion = error.recoverySuggestion {
                         Text(recoverySuggestion)
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if let paths = error.affectedPaths, !paths.isEmpty {
-                        ForEach(paths.prefix(5), id: \.self) { path in
-                            Text(path)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(paths.prefix(5), id: \.self) { path in
+                                Text(path)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                         }
+                        .padding(.vertical, 2)
+
                         Button("Exclude from Git and Sync", systemImage: "eye.slash") {
                             appModel.excludeAndSync(paths: paths, folderID: draft.id)
                         }
+                        .controlSize(.small)
                         .disabled(appModel.isSyncing)
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+                .padding(.top, 2)
             }
 
-            HStack {
-                Button(draft.enabled ? "Pause" : "Resume", systemImage: draft.enabled ? "pause.fill" : "play.fill") {
-                    appModel.updateFolder(authenticatedDraft())
-                    appModel.toggleFolder(id: draft.id)
-                    if let updated = appModel.config.folders.first(where: { $0.id == draft.id }) {
-                        draft = updated
-                    }
-                }
-                .frame(minWidth: 120)
+            SettingsDivider(inset: false)
 
-                Button("Save", systemImage: "square.and.arrow.down") {
-                    appModel.updateFolder(authenticatedDraft())
-                }
-                .frame(minWidth: 120)
-
-                Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
-                    appModel.updateFolder(authenticatedDraft())
-                    appModel.syncNow(folderID: draft.id)
-                }
-                .buttonStyle(.borderedProminent)
-                .frame(minWidth: 140)
-                .disabled(appModel.isSyncing || draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Button("Repair & Sync", systemImage: "wrench.and.screwdriver") {
-                    appModel.updateFolder(authenticatedDraft())
-                    appModel.repairAndSync(folderID: draft.id)
-                }
-                .help("Abort an interrupted Git operation, restore the configured branch, then sync")
-                .disabled(appModel.isSyncing || draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                Button("Remove", systemImage: "trash", role: .destructive) {
-                    appModel.removeFolder(id: draft.id)
-                }
-                .frame(minWidth: 120)
-            }
-            .padding(18)
-            .padding(.top, 2)
+            actionBar
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
         }
-        .overlay(alignment: .top) {
+        .overlay {
             if isFocused {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Theme.accent.opacity(0.55), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.5)
             }
         }
         .contextMenu {
@@ -689,14 +669,108 @@ private struct FolderSettingsRow: View {
         }
     }
 
-    private var statusBadge: some View {
-        Text(statusText(for: currentFolder))
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(statusColor(for: currentFolder.lastStatus).opacity(0.16))
-            .foregroundStyle(statusColor(for: currentFolder.lastStatus))
-            .clipShape(Capsule())
+    /// The folder: its icon, name and place on disk, and how its last sync went.
+    private var header: some View {
+        HStack(alignment: .center, spacing: 12) {
+            SettingsIcon(systemImage: "folder.fill", tint: draft.enabled ? .blue : .gray, size: 36)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(draft.name)
+                    .font(.headline)
+                    .lineLimit(1)
+
+                Text(draft.localPath)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(draft.localPath)
+            }
+
+            Spacer(minLength: 12)
+
+            if !draft.enabled && currentFolder.lastStatus != .paused {
+                StatusBadge(title: "Paused", systemImage: "pause.circle.fill", tint: .secondary)
+            }
+            StatusBadge(
+                title: statusText(for: currentFolder),
+                systemImage: statusSymbol,
+                tint: statusColor(for: currentFolder.lastStatus)
+            )
+        }
+    }
+
+    /// Sync Now is the one prominent action, on the right where macOS puts it; Remove sits apart
+    /// on the left, the way a destructive button does in a macOS dialog.
+    private var actionBar: some View {
+        HStack(spacing: 8) {
+            Button("Remove", systemImage: "trash", role: .destructive) {
+                appModel.removeFolder(id: draft.id)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.red)
+            .help("Stop syncing this folder. Its files stay on disk and on GitHub.")
+
+            Spacer(minLength: 16)
+
+            if hasUnsavedChanges {
+                Text("Unsaved changes")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button(draft.enabled ? "Pause" : "Resume", systemImage: draft.enabled ? "pause.fill" : "play.fill") {
+                appModel.updateFolder(authenticatedDraft())
+                appModel.toggleFolder(id: draft.id)
+                if let updated = appModel.config.folders.first(where: { $0.id == draft.id }) {
+                    draft = updated
+                }
+            }
+
+            Button("Repair & Sync", systemImage: "wrench.and.screwdriver") {
+                appModel.updateFolder(authenticatedDraft())
+                appModel.repairAndSync(folderID: draft.id)
+            }
+            .help("Abort an interrupted Git operation, restore the configured branch, then sync")
+            .disabled(appModel.isSyncing || draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button("Save", systemImage: "square.and.arrow.down") {
+                appModel.updateFolder(authenticatedDraft())
+            }
+            .disabled(!hasUnsavedChanges)
+            .help("Save the repository, branch and interval")
+
+            Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+                appModel.updateFolder(authenticatedDraft())
+                appModel.syncNow(folderID: draft.id)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(appModel.isSyncing || draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    /// Whether the repository, branch or interval in the fields differ from what is saved.
+    private var hasUnsavedChanges: Bool {
+        let saved = currentFolder
+        return draft.repoUrl.trimmingCharacters(in: .whitespacesAndNewlines) != saved.repoUrl
+            || draft.branch.trimmingCharacters(in: .whitespacesAndNewlines) != saved.branch
+            || draft.syncIntervalMinutes != saved.syncIntervalMinutes
+    }
+
+    private var lastSyncDetail: String {
+        guard let date = currentFolder.lastSuccessfulSyncAt else { return "Not synced yet" }
+        return date.formatted(.relative(presentation: .named))
+    }
+
+    private var repositoryAccessDetail: String {
+        appModel.authMode(forRepositoryURL: draft.repoUrl) == .ssh ? "Over SSH" : "Over HTTPS with your GitHub access"
+    }
+
+    private var noticeTint: Color {
+        switch currentFolder.lastStatus {
+        case .error, .conflict: return .red
+        default: return .orange
+        }
     }
 
     private var currentFolder: SyncedFolder {
@@ -756,7 +830,7 @@ private struct FolderSettingsRow: View {
         case .idle: return "Idle"
         case .checking: return "Checking"
         case .syncing: return "Syncing"
-        case .synced: return folder.lastSuccessfulSyncAt.map { "Synced \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Synced"
+        case .synced: return "Synced"
         case .paused: return "Paused"
         case .waitingForConnection: return "Waiting"
         case .needsAttention: return "Needs attention"
@@ -795,18 +869,11 @@ private struct BucketSettingsRow: View {
     }
 
     var body: some View {
-        SettingsCard {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.blue.opacity(0.16))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: "externaldrive.connected.to.line.below")
-                        .font(.title2)
-                        .foregroundStyle(.blue)
-                }
+        SettingsPanel {
+            HStack(spacing: 12) {
+                SettingsIcon(systemImage: "externaldrive.fill", tint: settings.enabled ? .blue : .gray, size: 36)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(folder.name)
                         .font(.headline)
                     Text("S3-compatible object storage")
@@ -817,11 +884,11 @@ private struct BucketSettingsRow: View {
                 Toggle("Use bucket", isOn: $settings.enabled)
                     .toggleStyle(.switch)
             }
-            .padding(18)
+            .padding(14)
 
-            SettingsDivider()
+            SettingsDivider(inset: false)
 
-            StorageFieldRow(systemImage: "building.2", title: "Provider") {
+            SettingsFieldRow(systemImage: "building.2", tint: .gray, title: "Provider", labelWidth: 150) {
                 Picker("Provider", selection: $settings.provider) {
                     Text("Cloudflare R2").tag(StorageProvider.cloudflare)
                     Text("Amazon S3").tag(StorageProvider.aws)
@@ -838,7 +905,7 @@ private struct BucketSettingsRow: View {
                 cloudflareConnectionSection
                 SettingsDivider()
             } else if settings.provider == .aws {
-                StorageFieldRow(systemImage: "person.crop.circle.badge.checkmark", title: "AWS account") {
+                SettingsFieldRow(systemImage: "person.crop.circle.badge.checkmark", tint: .purple, title: "AWS account", labelWidth: 150) {
                     VStack(alignment: .leading, spacing: 8) {
                         Button("Connect AWS", systemImage: "person.badge.key.fill") {
                             appModel.storageMessage = "AWS connection uses IAM Identity Center. Add your organization’s access portal URL, or choose Manual for access keys."
@@ -853,7 +920,7 @@ private struct BucketSettingsRow: View {
             }
 
             if settings.provider == .manual {
-                StorageFieldRow(systemImage: "network", title: "API endpoint") {
+                SettingsFieldRow(systemImage: "network", tint: .blue, title: "API endpoint", labelWidth: 150) {
                     TextField("https://account.r2.cloudflarestorage.com", text: $settings.endpoint)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 470)
@@ -861,7 +928,7 @@ private struct BucketSettingsRow: View {
 
                 SettingsDivider()
 
-                StorageFieldRow(systemImage: "shippingbox", title: "Bucket") {
+                SettingsFieldRow(systemImage: "shippingbox", tint: .brown, title: "Bucket", labelWidth: 150) {
                     TextField("project-assets", text: $settings.bucket)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 470)
@@ -869,7 +936,7 @@ private struct BucketSettingsRow: View {
 
                 SettingsDivider()
 
-                StorageFieldRow(systemImage: "map", title: "Region") {
+                SettingsFieldRow(systemImage: "map", tint: .teal, title: "Region", labelWidth: 150) {
                     TextField("auto", text: $settings.region)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 470)
@@ -878,7 +945,7 @@ private struct BucketSettingsRow: View {
                 SettingsDivider()
             }
 
-            StorageFieldRow(systemImage: "globe", title: "Public domain") {
+            SettingsFieldRow(systemImage: "globe", tint: .blue, title: "Public domain", labelWidth: 150) {
                 TextField("https://project-data.hakobs.com", text: $settings.publicBaseURL)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 470)
@@ -887,7 +954,7 @@ private struct BucketSettingsRow: View {
             SettingsDivider()
 
             if settings.provider == .manual {
-                StorageFieldRow(systemImage: "key", title: "Access key ID") {
+                SettingsFieldRow(systemImage: "key", tint: .gray, title: "Access key ID", labelWidth: 150) {
                     SecureField(appModel.hasStorageCredentials(folderID: folder.id) ? "Saved in Keychain" : "R2 or S3 access key", text: $accessKey)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 470)
@@ -895,7 +962,7 @@ private struct BucketSettingsRow: View {
 
                 SettingsDivider()
 
-                StorageFieldRow(systemImage: "lock", title: "Secret access key") {
+                SettingsFieldRow(systemImage: "lock", tint: .gray, title: "Secret access key", labelWidth: 150) {
                     SecureField(appModel.hasStorageCredentials(folderID: folder.id) ? "Saved in Keychain" : "Secret access key", text: $secretKey)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 470)
@@ -904,14 +971,14 @@ private struct BucketSettingsRow: View {
                 SettingsDivider()
             }
 
-            StorageFieldRow(systemImage: "arrow.up.doc", title: "Offload from") {
+            SettingsFieldRow(systemImage: "arrow.up.doc", tint: .green, title: "Offload from", labelWidth: 150) {
                 Stepper("\(settings.minimumFileSizeMB) MB", value: $settings.minimumFileSizeMB, in: 1...10_000, step: 5)
                     .frame(width: 150)
             }
 
             SettingsDivider()
 
-            StorageFieldRow(systemImage: "doc.badge.gearshape", title: "File extensions") {
+            SettingsFieldRow(systemImage: "doc.badge.gearshape", tint: .indigo, title: "File extensions", labelWidth: 150) {
                 TextField("psd, mov, mp4, blend", text: $extensionsText)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 470)
@@ -919,39 +986,59 @@ private struct BucketSettingsRow: View {
 
             SettingsDivider()
 
-            StorageFieldRow(systemImage: "pin", title: "Keep downloaded", alignment: .top) {
+            SettingsFieldRow(systemImage: "pin", tint: .orange, title: "Keep downloaded", labelWidth: 150, alignment: .top) {
                 TextEditor(text: $keepDownloadedText)
                     .font(.system(.body, design: .monospaced))
                     .scrollContentBackground(.hidden)
                     .padding(6)
                     .frame(maxWidth: 470, minHeight: 64, maxHeight: 64)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.stroke))
+                    .background(Theme.window, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.stroke))
             }
 
-            HStack(spacing: 12) {
-                Label(
-                    appModel.hasStorageCredentials(folderID: folder.id) ? "Credentials saved in Keychain" : "Credentials are stored only in Keychain",
-                    systemImage: appModel.hasStorageCredentials(folderID: folder.id) ? "checkmark.shield.fill" : "shield"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            SettingsDivider(inset: false)
 
-                if settings.provider == .manual {
-                    Link(
-                        "Create Cloudflare R2 key",
-                        destination: URL(string: "https://dash.cloudflare.com/?to=/:account/r2/api-tokens")!
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    Label(
+                        appModel.hasStorageCredentials(folderID: folder.id) ? "Credentials saved in Keychain" : "Credentials are stored only in Keychain",
+                        systemImage: appModel.hasStorageCredentials(folderID: folder.id) ? "checkmark.shield.fill" : "shield"
                     )
-                    .font(.caption)
-                }
+                    .foregroundStyle(appModel.hasStorageCredentials(folderID: folder.id) ? Color.green : Color.secondary)
 
-                Spacer()
-
-                if appModel.hasStorageCredentials(folderID: folder.id) {
-                    Button("Remove Credentials", role: .destructive) {
-                        appModel.clearBucketCredentials(folderID: folder.id)
+                    if settings.provider == .manual {
+                        Link(
+                            "Create Cloudflare R2 key",
+                            destination: URL(string: "https://dash.cloudflare.com/?to=/:account/r2/api-tokens")!
+                        )
                     }
                 }
+
+                if let message = appModel.storageMessage {
+                    Label(message, systemImage: appModel.isRunningStorage ? "arrow.triangle.2.circlepath" : "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("Uploads are content-addressed and checksum-verified before the Git manifest is updated. Secrets stay in Keychain. Finder on-demand placeholders require the File Provider extension and are not enabled until that domain is installed.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+
+            SettingsDivider(inset: false)
+
+            HStack(spacing: 8) {
+                if appModel.hasStorageCredentials(folderID: folder.id) {
+                    Button("Remove Credentials", systemImage: "trash", role: .destructive) {
+                        appModel.clearBucketCredentials(folderID: folder.id)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.red)
+                }
+
+                Spacer(minLength: 16)
 
                 Button("Test Connection", systemImage: "checkmark.shield") {
                     save()
@@ -959,39 +1046,26 @@ private struct BucketSettingsRow: View {
                 }
                 .disabled(appModel.isRunningStorage || !settings.enabled)
 
+                Button("Save", systemImage: "square.and.arrow.down") {
+                    save()
+                }
+                .disabled(settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || settings.bucket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
                 Button("Upload Now", systemImage: "arrow.up.circle.fill") {
                     save()
                     appModel.uploadBucketFiles(folderID: folder.id)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(appModel.isRunningStorage || !settings.enabled)
-
-                Button("Save", systemImage: "square.and.arrow.down") {
-                    save()
-                }
-                .disabled(settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || settings.bucket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .padding(18)
-
-            if let message = appModel.storageMessage {
-                Label(message, systemImage: appModel.isRunningStorage ? "arrow.triangle.2.circlepath" : "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 16)
-            }
-
-            Text("Uploads are content-addressed and checksum-verified before the Git manifest is updated. Secrets stay in Keychain. Finder on-demand placeholders require the File Provider extension and are not enabled until that domain is installed.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 18)
-                .padding(.bottom, 16)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
     }
 
     @ViewBuilder
     private var cloudflareConnectionSection: some View {
-        StorageFieldRow(systemImage: "cloud.fill", title: "Cloudflare") {
+        SettingsFieldRow(systemImage: "cloud.fill", tint: .orange, title: "Cloudflare", labelWidth: 150) {
             VStack(alignment: .leading, spacing: 10) {
                 if appModel.cloudflareAccounts.isEmpty {
                     Button("Connect Cloudflare", systemImage: "person.badge.key.fill") {
@@ -1089,14 +1163,14 @@ private struct AddFolderSheet: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Add Folder")
-                    .font(.title.bold())
+                    .font(.title2.weight(.semibold))
                 Text("Choose a local folder and connect it to a GitHub repository.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
 
-            SettingsCard {
-                SettingsFieldRow(systemImage: "folder", title: "Local folder") {
+            SettingsPanel {
+                SettingsFieldRow(systemImage: "folder.fill", tint: .blue, title: "Local folder") {
                     HStack(spacing: 12) {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text(selectedURL?.lastPathComponent ?? "No folder selected")
@@ -1110,7 +1184,7 @@ private struct AddFolderSheet: View {
                             }
                         }
 
-                        Button("Choose...", systemImage: "folder.badge.plus") {
+                        Button("Choose…", systemImage: "folder.badge.plus") {
                             selectedURL = FolderAccessService().pickFolder()
                         }
                     }
@@ -1118,7 +1192,7 @@ private struct AddFolderSheet: View {
 
                 SettingsDivider()
 
-                SettingsFieldRow(systemImage: "link", title: "Repository URL") {
+                SettingsFieldRow(systemImage: "link", tint: .indigo, title: "Repository URL") {
                     TextField("https://github.com/owner/repo.git", text: $repoUrl)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 360)
@@ -1130,9 +1204,9 @@ private struct AddFolderSheet: View {
                 if !appModel.hasGitHubToken && appModel.authMode(forRepositoryURL: repoUrl) == .githubToken {
                     SettingsDivider()
 
-                    SettingsFieldRow(systemImage: "key", title: "GitHub") {
+                    SettingsFieldRow(systemImage: "key.fill", tint: .gray, title: "GitHub") {
                         VStack(alignment: .trailing, spacing: 10) {
-                            Button(isConnectingGitHub ? "Waiting for GitHub..." : "Connect GitHub", systemImage: "link") {
+                            Button(isConnectingGitHub ? "Waiting for GitHub…" : "Connect GitHub", systemImage: "link") {
                                 connectGitHub()
                             }
                             .disabled(isConnectingGitHub)
@@ -1153,7 +1227,7 @@ private struct AddFolderSheet: View {
 
                 SettingsDivider()
 
-                SettingsFieldRow(systemImage: "point.3.connected.trianglepath.dotted", title: "Branch") {
+                SettingsFieldRow(systemImage: "arrow.triangle.branch", tint: .purple, title: "Branch") {
                     HStack(spacing: 10) {
                         Picker("Branch", selection: $branch) {
                             ForEach(branchPickerOptions, id: \.self) { branch in
@@ -1177,7 +1251,7 @@ private struct AddFolderSheet: View {
 
                 SettingsDivider()
 
-                SettingsFieldRow(systemImage: "clock", title: "Sync Interval") {
+                SettingsFieldRow(systemImage: "clock.fill", tint: .blue, title: "Sync interval") {
                     Picker("Interval", selection: $interval) {
                         Text("5 minutes").tag(5)
                         Text("15 minutes").tag(15)
@@ -1191,9 +1265,9 @@ private struct AddFolderSheet: View {
             }
 
             if let errorMessage {
-                Text(errorMessage)
-                    .foregroundStyle(.red)
-                    .font(.callout)
+                SettingsNotice(title: "Couldn’t add this folder", message: errorMessage, tint: .red) {
+                    EmptyView()
+                }
             }
 
             HStack {
@@ -1208,7 +1282,7 @@ private struct AddFolderSheet: View {
                 .disabled(isTesting || selectedURL == nil || repoUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (appModel.authMode(forRepositoryURL: repoUrl) == .githubToken && !appModel.hasGitHubToken))
             }
         }
-        .padding()
+        .padding(22)
         .frame(width: 680)
         .background(Theme.window)
         .tint(Theme.accent)
@@ -1298,136 +1372,6 @@ private struct AddFolderSheet: View {
 private enum GitHubAuthSetupMode: Hashable {
     case connect
     case pat
-}
-
-private struct SettingsPane<Content: View>: View {
-    let title: String
-    let subtitle: String
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(title)
-                        .font(.largeTitle.weight(.bold))
-                    Text(subtitle)
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-
-                content
-            }
-            .frame(maxWidth: 860, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.top, 22)
-            .padding(.bottom, 32)
-        }
-        .background(Theme.window)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct SettingsCard<Content: View>: View {
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            content
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Theme.panel)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Theme.stroke, lineWidth: 1)
-        )
-    }
-}
-
-private struct SettingsFieldRow<Content: View>: View {
-    let systemImage: String
-    let title: String
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        HStack(spacing: 14) {
-            Image(systemName: systemImage)
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .frame(width: 26)
-
-            Text(title)
-                .font(.headline)
-
-            Spacer(minLength: 24)
-
-            content
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-    }
-}
-
-private struct StorageFieldRow<Content: View>: View {
-    let systemImage: String
-    let title: String
-    var alignment: VerticalAlignment = .center
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        HStack(alignment: alignment, spacing: 12) {
-            Image(systemName: systemImage)
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .frame(width: 22)
-
-            Text(title)
-                .font(.callout.weight(.medium))
-                .lineLimit(1)
-                .frame(width: 142, alignment: .leading)
-
-            content
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-    }
-}
-
-private struct FolderFieldRow<Content: View>: View {
-    let systemImage: String
-    let title: String
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        HStack(spacing: 16) {
-            Image(systemName: systemImage)
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .frame(width: 26)
-
-            Text(title)
-                .font(.headline)
-                .frame(width: 160, alignment: .leading)
-
-            Spacer(minLength: 20)
-
-            content
-                .frame(minWidth: 0, alignment: .trailing)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-    }
-}
-
-private struct SettingsDivider: View {
-    var body: some View {
-        Divider()
-            .overlay(Theme.stroke)
-            .padding(.leading, 60)
-    }
 }
 
 private struct AppLogoView: View {
