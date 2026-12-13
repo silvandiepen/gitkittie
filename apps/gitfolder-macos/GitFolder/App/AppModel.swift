@@ -7,7 +7,22 @@ import Observation
 @Observable
 final class AppModel {
     var config: GitFolderConfig = .empty
-    var isSyncing = false
+    var isSyncing = false {
+        didSet {
+            guard isSyncing != oldValue else { return }
+            // While git works the app is never napped, quit to save memory, or ended at logout
+            // in the middle of a commit, merge or push (GITKIT-164).
+            if isSyncing {
+                syncActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled, .automaticTerminationDisabled],
+                    reason: "Syncing folders with Git")
+            } else if let syncActivity {
+                ProcessInfo.processInfo.endActivity(syncActivity)
+                self.syncActivity = nil
+            }
+        }
+    }
+    @ObservationIgnored private var syncActivity: NSObjectProtocol?
     var lastMessage = "Ready"
     var isShowingAddFolderSheet = false
     var focusedFolderID: UUID?
