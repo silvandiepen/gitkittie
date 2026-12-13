@@ -399,6 +399,28 @@ final class ConfigStoreTests: XCTestCase {
         }
     }
 
+    func testGitRunnerReturnsOutputLargerThanAPipeHolds() throws {
+        // Git blocks on a full pipe; a runner that reads only after exit waits out the whole limit.
+        let folder = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try runGit(["init", "-q"], in: folder)
+        let line = String(repeating: "x", count: 99) + "\n"
+        try String(repeating: line, count: 5_000).write(to: folder.appending(path: "big.txt"), atomically: true, encoding: .utf8)
+        try runGit(["add", "big.txt"], in: folder)
+
+        let started = Date()
+        let result = try GitRunner().run(["diff", "--cached"], in: folder, timeoutSeconds: 10)
+        XCTAssertTrue(result.succeeded, result.standardError)
+        XCTAssertGreaterThan(result.standardOutput.utf8.count, 500_000)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    func testGitRunnerLogsOnlyTheSubcommand() {
+        XCTAssertEqual(GitRunner.commandName(["-c", "http.extraheader=AUTHORIZATION: basic secret", "push", "-u", "origin", "main"]), "push")
+        XCTAssertEqual(GitRunner.commandName(["-C", "/tmp/x", "--no-pager", "status", "--porcelain"]), "status")
+        XCTAssertEqual(GitRunner.commandName(["--version"]), "?")
+    }
+
     func testKeychainServiceStoresReplacesAndDeletesToken() throws {
         let service = KeychainService(service: "app.hakobs.gitfolder.tests.\(UUID().uuidString)")
         defer { try? service.delete() }
