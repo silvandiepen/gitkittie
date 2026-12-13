@@ -391,6 +391,7 @@ struct TerminalBrowser: View {
     @State private var usage = TerminalUsageModel()
     @State private var usageBar = TerminalUsageBarController()
     @State private var showingUsage = false
+    @State private var showingCrews = false
     @State private var afterUsage: (() -> Void)?
     @State private var editingWakeRelay: TerminalHost?
     private enum WakePhase: String {
@@ -477,6 +478,38 @@ struct TerminalBrowser: View {
     }
 
     /// Connected hosts that have agents installed, whose subscription usage is worth asking for.
+    /// Every Claude Code and Codex session on the hosts that answer: who can be in a crew (Crews panel).
+    private var crewAgents: [CrewAgent] {
+        hosts.flatMap { host -> [CrewAgent] in
+            guard let state = states[host.id], state.problem == nil else { return [] }
+            return state.sessions
+                .filter { CrewRole.tools.contains($0.agent_name ?? "") && !$0.isLogin && !$0.isNativeITerm && $0.job_id == nil }
+                .map { CrewAgent(host: host, session: $0) }
+        }
+    }
+
+    /// Give an agent a crew role (or take it out), telling the crew's master about the new line-up.
+    private func changeCrew(_ agent: CrewAgent, role: String?, board: String) async throws {
+        let agents = crewAgents
+        if role != nil, let conflict = CrewPlanner.conflict(for: agent, board: board, among: agents) {
+            throw TerminalHostError.detail(conflict)
+        }
+        for instruction in CrewPlanner.instructions(for: agent, role: role, board: board, among: agents) {
+            let reply = try await TerminalHTTP.changeCrew(instruction.agent.session, on: instruction.agent.host,
+                                                          change: instruction.change)
+            let hostID = instruction.agent.host.id
+            inventoryRevision[hostID, default: 0] += 1
+            if let index = states[hostID]?.sessions.firstIndex(where: { $0.stableIdentity == reply.session.stableIdentity }) {
+                var updated = reply.session
+                // The reply reflects the host's record; a session Terminal did not start keeps its role only here.
+                if updated.crew == nil, case .join(let crew) = instruction.change { updated.crew = crew }
+                if case .leave = instruction.change { updated.crew = nil }
+                states[hostID]?.sessions[index] = updated
+            }
+        }
+        saveInventory()
+    }
+
     private var usageHosts: [TerminalHost] {
         hosts.filter { host in
             guard let state = states[host.id], state.problem == nil else { return false }
@@ -1268,6 +1301,11 @@ struct TerminalBrowser: View {
             TerminalFolderNameSheet(edit: edit, shared: states[edit.hostID]?.sidebarShared == true) { name in
                 saveFolder(edit, name: String(name.prefix(80)))
             }
+        }
+        .sheet(isPresented: $showingCrews) {
+            TerminalCrewsPanel(agents: crewAgents,
+                               change: { agent, role, board in try await changeCrew(agent, role: role, board: board) },
+                               open: { agent in select(agent.session, on: agent.host) })
         }
         .sheet(item: $renameTarget) { target in
             RenameTerminalSession(host: target.host, session: target.session) { updated in
@@ -2232,6 +2270,7 @@ struct TerminalBrowser: View {
                         .transition(.opacity)
                 }
                 if loading { TerminalRowSpinner() }
+                if let crew = target.crew { TerminalCrewBadge(crew: crew) }
                 if activity != nil { TerminalAgentModeBadge(session: target) }
                 if let queued = target.pending_account_switch {
                     Image(systemName: "clock.arrow.circlepath").font(.caption).foregroundStyle(.secondary)
@@ -2533,6 +2572,19 @@ struct TerminalBrowser: View {
                     select(session, on: host, requestInput: true)
                 }
                 .disabled(!state.canAttach(to: session) || !state.canOpen(session))
+            }
+
+            if CrewRole.tools.contains(session.agent_name ?? ""), !session.isNativeITerm, session.job_id == nil {
+                let agent = CrewAgent(host: host, session: session)
+                TerminalCrewMenu(agent: agent, boards: CrewPlanner.groups(crewAgents).map(\.board),
+                                 apply: { role, board in
+                    Task {
+                        do { try await changeCrew(agent, role: role, board: board) } catch {
+                            problem = error.localizedDescription
+                        }
+                    }
+                }, newCrew: { showingCrews = true })
+                Button("Show Crews…", systemImage: "person.3") { showingCrews = true }
             }
 
             if session.offersAccountSwitch(hostSupports: state.accountSwitch == true, reachable: state.canAttach(to: session)) {
@@ -4996,6 +5048,9 @@ extension TerminalBrowser {
             usageBar.expanded = false
             showingUsage = true
         })
+        commands.append(PaletteCommand(id: "crews", title: "Crews", subtitle: nil, icon: "person.3",
+                                       keywords: ["crew", "master", "slave", "agents", "board", "team"],
+                                       isAvailable: { !crewAgents.isEmpty }) { showingCrews = true })
         commands.append(PaletteCommand(id: "host.add", title: "Add Host", subtitle: nil, icon: "desktopcomputer",
                                        keywords: ["pair", "connect", "server", "device"]) { adding = true })
         #if os(macOS)

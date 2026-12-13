@@ -168,6 +168,9 @@ struct TerminalSession: Codable, Hashable {
     var account_switch: TerminalAccountSwitch?
     /// A switch the person queued while the agent was working; the host performs it when the task is done.
     var pending_account_switch: TerminalPendingAccountSwitch?
+    /// The agent's Tasks handle (`claude-pro`, `codex-vps`) and its crew role. Older hosts send none.
+    var agent_handle: String?
+    var crew: CrewRole?
 
     var isNativeITerm: Bool { kind == "iterm2" }
     var isLogin: Bool { kind == "login" }

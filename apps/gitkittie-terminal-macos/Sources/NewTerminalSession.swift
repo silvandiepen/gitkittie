@@ -71,9 +71,11 @@ struct AgentLaunch: Codable, Equatable {
 }
 
 /// A crew member's place: master or slave, on one board (GITKITTIE-203).
-struct CrewRole: Codable, Equatable {
+struct CrewRole: Codable, Hashable {
     var role: String
     var board: String
+    /// The rest of the crew, when Terminal names them to the agent (the Crews panel). Left out at New Session.
+    var members: [CrewMemberRef]? = nil
 
     static let roles = ["master", "slave"]
     /// The agents the host can start with the crew skill.
