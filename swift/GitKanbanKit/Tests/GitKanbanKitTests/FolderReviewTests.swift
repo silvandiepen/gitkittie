@@ -127,6 +127,46 @@ final class FolderReviewTests: XCTestCase {
         model.closeRepo()
     }
 
+    func testLastDecisionCompletesInboxWhileKeepingReviewHistory() async throws {
+        let model = AppModel()
+        let repo = entry()
+        model.addedRepos = [repo]
+        await model.loadReviewInbox()
+        XCTAssertEqual(model.pendingReviewTotal, 1)
+        let request = try XCTUnwrap(model.openReviewRequests.first)
+        let item = try XCTUnwrap(request.items.first)
+
+        await model.comment(request, item: item, text: "Looks promising.")
+        XCTAssertEqual(model.reviewInboxCompletion, 0)
+        await model.decide(request, item: item, status: .approved)
+
+        XCTAssertEqual(model.pendingReviewTotal, 0)
+        XCTAssertEqual(model.reviewInboxCompletion, 1)
+        XCTAssertEqual(model.reviewRequest(request.ref)?.items.first?.status, .approved)
+    }
+
+    func testImageMarkupCanBeTheOnlyExplanationForChanges() async throws {
+        let model = AppModel()
+        await model.openBoard(entry(), folder: "Tasks/Morrow")
+        let request = try XCTUnwrap(model.reviews.first)
+        let item = try XCTUnwrap(request.items.first)
+        let refused = await model.decide(request, item: item, status: .changesRequested)
+        XCTAssertFalse(refused)
+
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII="))
+        let sent = await model.decide(request, item: item, status: .changesRequested,
+                                      markup: ReviewMarkupAttachment(png: png))
+        XCTAssertTrue(sent, model.errorMessage ?? "")
+        let updated = try XCTUnwrap(model.reviews.first?.items.first)
+        let comment = try XCTUnwrap(updated.comments.last)
+        let file = try XCTUnwrap(comment.image)
+        XCTAssertEqual(updated.status, .changesRequested)
+        XCTAssertEqual(comment.text, "See the marked-up image.")
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Morrow/review/MORROW-1-dogs/" + file)), png)
+        XCTAssertTrue(try read("Morrow/review/MORROW-1-dogs/review.md").contains("agent_only: keep"))
+        model.closeRepo()
+    }
+
     func testAWholeRequestIsAnsweredCommentedLinkedAndRemoved() async throws {
         let model = AppModel()
         await model.openBoard(entry(), folder: "Tasks/Morrow")

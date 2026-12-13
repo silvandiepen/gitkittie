@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import GitKittieKit
 
 // Checking one browser check (ReviewSpec § 3.4, § 3.5): the size and appearance on screen, the

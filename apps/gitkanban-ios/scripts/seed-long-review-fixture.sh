@@ -37,7 +37,8 @@ printf -- '---\nconfig: project\nproject: Long\nlanes: []\n---\n' > "$FIX/Tasks/
 printf -- '---\nid: LONG-1\ntitle: Long review\nproject: Long\nstatus: todo\n---\n\n# Long review\n' > "$FIX/Tasks/Long/1. To do/LONG-1-long-review.md"
 
 python3 - "$REQ" <<'PY'
-import struct, sys, zlib
+import json, struct, sys, zlib
+from pathlib import Path
 folder = sys.argv[1]
 def png(path, rgb, size=96):
     raw = b"".join(b"\x00" + bytes(rgb) * size for _ in range(size))
@@ -52,13 +53,27 @@ for i in range(60):
     png(f"{folder}/{name}.png", ((i * 37) % 255, (i * 91) % 255, (i * 53) % 255))
     status = "approved" if i < 6 else "pending"
     group = ["trees", "rocks", "plants"][i // 20]
+    before = "\n    before: tile-06.png" if i == 7 else ""
     items.append(f"""  - id: {name}
-    file: {name}.png
+    file: {name}.png{before}
     group: {group}
     note: "Tile {i + 1}: made by `tools/tiles.py`, **original** colours."
     status: {status}
     comments: []""")
 png(f"{folder}/overview.png", (40, 120, 90), 160)
+updates = Path(folder).parents[1] / "updates" / "2026-11-29"
+images = updates / "review-layout"
+images.mkdir(parents=True, exist_ok=True)
+png(str(images / "image-1.png"), (40, 120, 90))
+(updates / "review-layout.json").write_text(json.dumps({
+    "timestamp": "2026-11-29T08:30:00Z", "agent": "codex", "kind": "progress",
+    "title": "Review layout", "text": "The new layout is ready.",
+    "detail": "Both platforms build.", "images": ["updates/2026-11-29/review-layout/image-1.png"]
+}))
+(updates / "release-notes.json").write_text(json.dumps({
+    "timestamp": "2026-11-29T08:31:00Z", "agent": "codex", "kind": "done",
+    "title": "Progres Update", "text": "Release notes are ready."
+}))
 with open(f"{folder}/review.md", "w") as handle:
     handle.write("""---
 config: review

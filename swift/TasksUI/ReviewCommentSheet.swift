@@ -84,14 +84,24 @@ struct ReviewCommentSheet: View {
                 if let subject = request.subject {
                     Text(subject).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
                 }
-                Text(request.purpose.prompt).font(.footnote).foregroundStyle(.secondary)
+                HStack(alignment: .center) {
+                    Text(request.purpose.prompt).font(.footnote).foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    WritingTools(text: $text, identifier: "changeComment", context: .reviewFeedback)
+                }
             }
             TextField(requiresText ? "What to change" : "Comment", text: $text, axis: .vertical)
+                // Plain: the rounded container below is the field. The system's own bezel and
+                // focus ring would draw a second, grey box inside it on the Mac.
+                .textFieldStyle(.plain)
                 .lineLimit(3...8)
                 .focused($focused)
                 .padding(10)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.stroke) }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(focused ? Color.accentColor : Theme.stroke, lineWidth: focused ? 1.5 : 1)
+                }
                 .accessibilityIdentifier("changeCommentField")
             if !request.suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {

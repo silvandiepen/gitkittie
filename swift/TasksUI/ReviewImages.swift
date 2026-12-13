@@ -123,3 +123,99 @@ struct ReviewImage: View {
         }
     }
 }
+
+/// Putting the picture being looked at on the pasteboard, or in a file, for the context menus of
+/// the viewers.
+enum ReviewImagePasteboard {
+    static func pngData(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
+    }
+
+    @discardableResult
+    static func copy(_ image: CGImage) -> Bool {
+        #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        var wrote = false
+        if let png = pngData(image) { wrote = pasteboard.setData(png, forType: .png) }
+        let picture = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        if let tiff = picture.tiffRepresentation { wrote = pasteboard.setData(tiff, forType: .tiff) || wrote }
+        return wrote
+        #else
+        UIPasteboard.general.image = UIImage(cgImage: image)
+        return true
+        #endif
+    }
+
+    #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+    /// Asks where to put the picture, then writes it as a PNG.
+    @MainActor static func save(_ image: CGImage, suggestedName: String) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = suggestedName.hasSuffix(".png") ? suggestedName : suggestedName + ".png"
+        guard panel.runModal() == .OK, let url = panel.url, let png = pngData(image) else { return }
+        try? png.write(to: url)
+    }
+    #endif
+}
+
+/// "Copy Image" (and Share / Save on the platforms that have them) for a picture in a viewer.
+struct ReviewImageMenu: View {
+    let image: CGImage
+    var title = "Copy Image"
+    var name = "Review image"
+
+    var body: some View {
+        Button(title, systemImage: "doc.on.doc") { ReviewImagePasteboard.copy(image) }
+        #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+        Button("Save Image…", systemImage: "square.and.arrow.down") { ReviewImagePasteboard.save(image, suggestedName: name) }
+        #else
+        ShareLink(item: Image(decorative: image, scale: 1), preview: SharePreview(name, image: Image(decorative: image, scale: 1))) {
+            Label("Share…", systemImage: "square.and.arrow.up")
+        }
+        #endif
+    }
+}
+
+/// Copy Link to File and Open in Browser for one file of a request, in the viewers' context menus.
+/// The link is found when the item is chosen: a file in the bucket links to the bucket.
+struct ReviewFileLinkButtons: View {
+    @Environment(AppModel.self) private var model
+    #if !(canImport(AppKit) && !targetEnvironment(macCatalyst))
+    @Environment(\.openURL) private var openURL
+    #endif
+    let request: ReviewRequest
+    let file: String
+
+    var body: some View {
+        Button("Copy Link to File", systemImage: "link") {
+            Task {
+                guard let link = await model.reviewFileLink(request, file: file) else { return missing() }
+                let text = link.isFileURL ? link.path : link.absoluteString
+                #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                #else
+                if link.isFileURL { UIPasteboard.general.string = text } else { UIPasteboard.general.url = link }
+                #endif
+            }
+        }
+        Button("Open in Browser", systemImage: "safari") {
+            Task {
+                guard let link = await model.reviewFileLink(request, file: file) else { return missing() }
+                #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+                if link.isFileURL { NSWorkspace.shared.activateFileViewerSelecting([link]) } else { NSWorkspace.shared.open(link) }
+                #else
+                openURL(link)
+                #endif
+            }
+        }
+    }
+
+    private func missing() {
+        model.errorMessage = "This file has no web link: it is in storage without a public address."
+    }
+}

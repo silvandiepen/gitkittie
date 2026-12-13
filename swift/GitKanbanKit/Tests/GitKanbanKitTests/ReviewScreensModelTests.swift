@@ -121,6 +121,81 @@ final class ReviewScreensModelTests: XCTestCase {
         try XCTUnwrap(model.reviews.first { $0.id == id })
     }
 
+    func testInboxRefreshReopensACompletedReviewWithTheNewEntries() async throws {
+        let path = "Pets/review/second-pass/review.md"
+        let root = """
+        ---
+        config: review
+        id: second-pass
+        title: Second pass
+        items:
+          - { id: first, file: first.png, status: approved }
+        """
+        try write(path, root + "\n---\n")
+        let model = await opened()
+        model.stopWatching()
+        await model.loadReviewInbox()
+        let complete = try request(model, "second-pass")
+        XCTAssertEqual(complete.summary.pending, 0)
+        let firstView = ReviewVisibility(request: complete, filter: .waiting)
+        XCTAssertEqual(firstView.visibleIDs, ["item:first"])
+
+        try write(path, root + """
+
+          - { id: second, file: second.png, status: pending }
+        checks:
+          - id: checkout
+            title: Check checkout
+            url: https://preview.example.com/checkout
+        ---
+
+        """)
+        // The inbox refresh is enough. This deliberately never changes the first decision.
+        await model.loadReviewInbox()
+        let reopened = try XCTUnwrap(model.reviewRequest(complete.ref))
+        XCTAssertEqual(reopened.summary.pending, 2)
+        XCTAssertEqual(try request(model, "second-pass"), reopened)
+        XCTAssertEqual(model.openReviewRequests.first { $0.ref == complete.ref }, reopened)
+        XCTAssertEqual(reopened.items.first?.status, .approved)
+        let visible = ReviewVisibility(request: reopened, filter: .waiting, previous: firstView)
+        XCTAssertEqual(visible.visibleIDs, ["item:second", "check:checkout"])
+        let all = ReviewVisibility(request: reopened, filter: .all, previous: firstView)
+        XCTAssertEqual(all.visibleIDs, ["item:first", "item:second", "check:checkout"])
+    }
+
+    func testReviewRefreshAddsItemsWithoutHidingTheItemJustDecided() {
+        let original = Review.parse("""
+        ---
+        config: review
+        id: live
+        title: Live review
+        items:
+          - { id: old, file: old.png, status: approved }
+          - { id: current, file: current.png, status: pending }
+          - { id: waiting, file: waiting.png, status: pending }
+        ---
+        """, folder: "Pets/review/live")
+        let initial = ReviewVisibility(request: original, filter: .waiting)
+        XCTAssertEqual(initial.visibleIDs, ["item:current", "item:waiting"])
+        var changed = original
+        changed.items[1].status = .approved
+        let newItems = Review.parse("""
+        ---
+        config: review
+        id: new
+        title: New entries
+        items:
+          - { id: added, file: added.png, status: pending }
+          - { id: already-done, file: already-done.png, status: approved }
+        ---
+        """, folder: "Pets/review/new").items
+        changed.items += newItems
+        let visible = ReviewVisibility(request: changed, filter: .waiting, previous: initial)
+        XCTAssertEqual(visible.visibleIDs, ["item:current", "item:waiting", "item:added"])
+        let answered = ReviewVisibility(request: changed, filter: .answered, previous: visible)
+        XCTAssertEqual(answered.visibleIDs, ["item:old", "item:current", "item:already-done"])
+    }
+
     // MARK: Actions in words
 
     func testWhenDecidedSaysWhatEachDecisionWillDo() async throws {

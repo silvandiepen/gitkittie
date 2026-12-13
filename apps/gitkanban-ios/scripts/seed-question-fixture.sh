@@ -74,6 +74,25 @@ questions:
 ---
 YAML
 
+# Keep the inbox open while the test expands and edits a fully answered request.
+mkdir -p "$FIX/Tasks/Pets/review/PETS-2-bed"
+cat > "$FIX/Tasks/Pets/review/PETS-2-bed/review.md" <<'YAML'
+---
+config: review
+id: PETS-2-bed
+title: Cat bed
+requested_at: 2026-11-23T10:00:00Z
+questions:
+  - id: bed
+    question: Where should the bed go?
+    options:
+      - id: window
+        label: By the window
+      - id: sofa
+        label: Beside the sofa
+---
+YAML
+
 # The same JSON `AddedRepo` encodes to, stored as Data under the key AppModel reads.
 python3 - "$PREFS" "$FIX" <<'PY'
 import json, plistlib, sys

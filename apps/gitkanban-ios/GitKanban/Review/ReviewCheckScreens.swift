@@ -26,9 +26,11 @@ struct ReviewDetailTags: View {
                 if let due = request.dueLabel() { ReviewDueTag(label: due) }
                 if request.isLaterRound { ReviewRoundTag() }
                 Spacer(minLength: 0)
-                Text("Reviewing as \(model.reviewingAs(request))")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    .accessibilityIdentifier("reviewingAs")
+                if !model.reviewingAs(request).isEmpty {
+                    Text("Reviewing as \(model.reviewingAs(request))")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        .accessibilityIdentifier("reviewingAs")
+                }
             }
             if let notice = model.readOnlyNotice(request) {
                 ReviewReadOnlyNotice(text: notice)
@@ -192,6 +194,7 @@ struct CheckSlide: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 8) {
+                    WritingTools(text: $draft, identifier: "reviewInlineComment", context: .reviewFeedback)
                     TextField("Comment", text: $draft, axis: .vertical)
                         .lineLimit(1...4)
                         .focused($composing)

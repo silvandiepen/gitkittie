@@ -45,6 +45,65 @@ final class ReviewFullScreenUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["reviewAnsweredCount"].waitForExistence(timeout: 10))
     }
 
+    func testUpdateOpensItsDetailAndLoadsItsImage() throws {
+        let app = XCUIApplication()
+        app.launch()
+        passPermissionPrompt()
+        let updates = app.buttons["homeUpdatesRow"]
+        guard updates.waitForExistence(timeout: 15) else { throw XCTSkip("Seed the long-review fixture first") }
+        updates.tap()
+        app.buttons["All"].tap()
+        let title = app.staticTexts["Review layout"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["The new layout is ready."].exists)
+        XCTAssertFalse(app.staticTexts["Both platforms build."].exists)
+        shot(app, "updates-feed")
+        title.tap()
+        XCTAssertTrue(app.staticTexts["Both platforms build."].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.images["Update attachment"].waitForExistence(timeout: 5))
+        shot(app, "update-detail")
+        app.buttons["All Updates"].tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Both platforms build."].exists)
+    }
+
+    func testUpdatesInboxMarksSeveralItemsAndFiltersBySeenStatus() throws {
+        let app = XCUIApplication()
+        app.launch()
+        passPermissionPrompt()
+        let updates = app.buttons["homeUpdatesRow"]
+        guard updates.waitForExistence(timeout: 15) else { throw XCTSkip("Seed the long-review fixture first") }
+        updates.tap()
+        XCTAssertTrue(app.buttons["Unseen"].isSelected)
+        app.buttons["All"].tap()
+        let layout = app.staticTexts["Review layout"]
+        let notes = app.staticTexts["Release notes are ready"]
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        XCTAssertTrue(layout.exists)
+        XCTAssertFalse(app.staticTexts["Progres Update"].exists)
+
+        app.buttons["updatesSelect"].tap()
+        app.buttons["Select All"].tap()
+        XCTAssertTrue(app.staticTexts["2 selected"].exists)
+        app.buttons["updatesSelectionActions"].tap()
+        app.buttons["Mark as Unseen"].tap()
+
+        app.buttons["Unseen"].tap()
+        layout.tap()
+        app.buttons["All Updates"].tap()
+        XCTAssertFalse(layout.exists)
+        XCTAssertTrue(notes.exists)
+
+        app.buttons["updatesSelect"].tap()
+        app.buttons["Select All"].tap()
+        app.buttons["updatesSelectionActions"].tap()
+        app.buttons["Mark as Seen"].tap()
+        XCTAssertTrue(app.staticTexts["No unseen updates"].waitForExistence(timeout: 5))
+        app.buttons["Seen"].tap()
+        XCTAssertTrue(layout.exists)
+        XCTAssertTrue(notes.exists)
+    }
+
     /// Choose a filter in the request's ⋯ menu, by the start of its title ("All (86)").
     private func show(_ option: String, in app: XCUIApplication) {
         app.buttons["reviewMoreMenu"].tap()
@@ -85,12 +144,17 @@ final class ReviewFullScreenUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["fullScreenTitle"].label, "tile-08")
         shot(app, "full-screen-swiped")
 
-        // Changes asks for a message before anything is sent; the send button waits for text.
+        // An image can use existing text feedback without adding a drawing.
         app.buttons["fullScreenChanges"].tap()
         let field = app.textViews["changeCommentField"].exists ? app.textViews["changeCommentField"] : app.textFields["changeCommentField"]
         XCTAssertTrue(field.waitForExistence(timeout: 5), "Changes opens the message sheet.\n\(app.debugDescription)")
+        XCTAssertTrue(app.buttons["changeCommentDictate"].exists)
+        let enhance = app.buttons["changeCommentEnhance"]
+        XCTAssertTrue(enhance.exists)
+        XCTAssertFalse(enhance.isEnabled)
         let send = app.buttons["changeCommentSend"]
         XCTAssertFalse(send.isEnabled, "Changes cannot be sent without a message")
+        field.tap()
         field.typeText("Make the background darker")
         XCTAssertTrue(send.isEnabled)
         shot(app, "change-needs-a-message")
@@ -115,6 +179,9 @@ final class ReviewFullScreenUITests: XCTestCase {
 
         // The message written on tile-08 is offered on the next Changes, and one tap fills it in.
         app.buttons["fullScreenChanges"].tap()
+        let suggestions = app.buttons.matching(identifier: "reviewCommentSuggestions")
+        let visibleSuggestions = try XCTUnwrap(suggestions.allElementsBoundByIndex.first(where: \.isHittable))
+        visibleSuggestions.tap()
         let suggestion = app.buttons["Make the background darker"]
         XCTAssertTrue(suggestion.waitForExistence(timeout: 5), "The earlier comment is offered.\n\(app.debugDescription)")
         shot(app, "suggestion-offered")
@@ -132,6 +199,89 @@ final class ReviewFullScreenUITests: XCTestCase {
         app.swipeDown()
         XCTAssertTrue(viewer.waitForNonExistence(timeout: 10), "Swiping down closes the viewer.\n\(app.debugDescription)")
         XCTAssertTrue(app.staticTexts["reviewAnsweredCount"].exists)
+    }
+
+    func testImageChangesCanBeSentWithDrawingAlone() throws {
+        let app = XCUIApplication()
+        app.launch()
+        try openReviews(app, skipMessage: "Seed the long review fixture before testing image markup")
+        openRequest("Long review, round 1", in: app)
+        app.buttons["reviewNextWaiting"].tap()
+        let picture = app.descendants(matching: .any)["reviewAssetImage"].firstMatch
+        XCTAssertTrue(picture.waitForExistence(timeout: 10))
+        picture.tap()
+        let markUp = app.buttons["openReviewMarkup"]
+        XCTAssertTrue(markUp.waitForExistence(timeout: 10))
+        markUp.tap()
+
+        let canvas = app.descendants(matching: .any)["reviewMarkupCanvas"].firstMatch
+        let send = app.buttons["changeCommentSend"]
+        let undoStroke = app.buttons["reviewMarkupUndo"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 10))
+        XCTAssertFalse(send.isEnabled)
+        let fit = app.buttons["reviewZoomFit"]
+        XCTAssertEqual(fit.value as? String, "Fit")
+        shot(app, "image-fitted")
+        fit.tap()
+        XCTAssertEqual(fit.value as? String, "100%")
+        shot(app, "image-at-100-percent")
+        fit.tap()
+        XCTAssertEqual(fit.value as? String, "Fit")
+        canvas.pinch(withScale: 1.8, velocity: 1)
+        XCTAssertNotEqual(fit.value as? String, "Fit")
+        XCTAssertFalse(send.isEnabled, "A pinch does not add a mark")
+        fit.tap()
+        XCTAssertEqual(fit.value as? String, "Fit")
+        let start = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.30, dy: 0.35))
+        let end = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.65))
+        start.press(forDuration: 0.06, thenDragTo: end)
+        XCTAssertTrue(send.isEnabled)
+        undoStroke.tap()
+        XCTAssertFalse(send.isEnabled)
+        start.press(forDuration: 0.06, thenDragTo: end)
+        let zoomIn = app.buttons["reviewZoomIn"]
+        zoomIn.tap()
+        XCTAssertNotEqual(fit.value as? String, "Fit")
+        fit.tap()
+
+        app.buttons["reviewToolShapes"].tap()
+        app.buttons["Rectangle"].tap()
+        start.press(forDuration: 0.06, thenDragTo: end)
+        app.buttons["reviewTool-text"].tap()
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.55)).tap()
+        let annotation = app.alerts["Add Text"]
+        XCTAssertTrue(annotation.waitForExistence(timeout: 5))
+        let text = annotation.textFields.firstMatch
+        text.tap()
+        text.typeText("Check spacing")
+        annotation.buttons["Place Text"].tap()
+        undoStroke.tap()
+        let redo = app.buttons["reviewMarkupRedo"]
+        XCTAssertTrue(redo.isEnabled)
+        redo.tap()
+        shot(app, "glyph-with-markup-tools")
+        send.tap()
+
+        XCTAssertTrue(app.buttons["fullScreenUndo"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["fullScreenTitle"].label, "tile-08")
+        app.buttons["openReviewComparison"].tap()
+        XCTAssertTrue(app.staticTexts["Before"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["After"].exists)
+        app.buttons["Toggle"].tap()
+        let current = app.staticTexts["reviewComparisonCurrent"]
+        let switchVersion = app.buttons["reviewComparisonToggle"]
+        XCTAssertEqual(current.label, "After")
+        XCTAssertEqual(switchVersion.label, "Show Before")
+        switchVersion.tap()
+        XCTAssertEqual(current.label, "Before")
+        XCTAssertEqual(switchVersion.label, "Show After")
+        switchVersion.tap()
+        XCTAssertEqual(current.label, "After")
+        app.buttons["Overlay"].tap()
+        XCTAssertTrue(app.sliders["After image opacity"].exists)
+        app.buttons["Wipe"].tap()
+        XCTAssertTrue(app.sliders["Wipe position"].exists)
+        app.buttons["Done"].tap()
     }
 
     func testCaptureRealRequests() throws {
