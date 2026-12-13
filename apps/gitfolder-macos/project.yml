@@ -57,7 +57,8 @@ targets:
     info:
       path: GitFolder/Info.plist
       properties:
-        CFBundleDisplayName: GitKittie Folder
+        CFBundleDisplayName: Folder
+        CFBundleName: Folder
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSApplicationCategoryType: public.app-category.developer-tools
