@@ -88,6 +88,7 @@ struct ActivitySheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private var waiting: [OutboxOperation] { model.syncItems.filter { $0.state != .failed } }
+    @State private var storage: StorageStatus?
 
     var body: some View {
         NavigationStack {
@@ -118,6 +119,14 @@ struct ActivitySheet: View {
                         }
                     }
                 }
+                if let storage {
+                    Section("Storage") {
+                        Text(storage.summary).font(.caption).foregroundStyle(.secondary)
+                        if let calls = storage.callsSummary {
+                            Text(calls).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 if !model.syncReceipts.isEmpty {
                     Section("Sent") {
                         ForEach(model.syncReceipts) { receipt in
@@ -144,7 +153,9 @@ struct ActivitySheet: View {
             .refreshable {
                 await model.refreshSyncItems()
                 await model.flushOutbox()
+                storage = await model.storageStatus()
             }
+            .task(id: model.syncItems.count) { storage = await model.storageStatus() }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
                 if !model.retryableFailedSyncItems.isEmpty {

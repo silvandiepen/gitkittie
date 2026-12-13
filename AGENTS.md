@@ -79,6 +79,17 @@ works on that host without a change here.
   `epic:` (`gitfolder`, `gitkanban-core`, `gitkit-swift`, `gitkanban-macos`, `gitkanban-ios`,
   `monorepo-setup`). Every board mutation is committed and pushed.
 
+## Area briefs
+
+One short contract per area (files, invariants, checks). Read the brief, not ten files.
+
+| Area | Brief |
+|---|---|
+| Review viewer and decisions | [`swift/TasksUI/CONTEXT-review.md`](swift/TasksUI/CONTEXT-review.md) |
+| Git-host calls and budget | [`swift/GitKanbanKit/CONTEXT-github-budget.md`](swift/GitKanbanKit/CONTEXT-github-budget.md) |
+| Notifications and push | [`swift/GitKanbanKit/CONTEXT-notifications.md`](swift/GitKanbanKit/CONTEXT-notifications.md) |
+| Mac sidebar and window chrome | [`swift/TasksUI/CONTEXT-sidebar.md`](swift/TasksUI/CONTEXT-sidebar.md) |
+
 ## Build, test, run
 
 ```bash

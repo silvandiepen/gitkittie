@@ -7,12 +7,15 @@ import SwiftUI
 struct TasksMark: View {
     var animated = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     private static let canvas = CGSize(width: 512, height: 470)
     private static let cycle: TimeInterval = 2.6
 
     var body: some View {
-        TimelineView(.animation(paused: !animated || reduceMotion)) { timeline in
+        // 30 frames a second is enough for a line sliding across, and half of what the display
+        // would ask for; and nothing is drawn while the window is not the one in use (GKT-018).
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animated || reduceMotion || scenePhase != .active)) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
             let phase = animated && !reduceMotion ? time.truncatingRemainder(dividingBy: Self.cycle) / Self.cycle : nil
             Canvas { context, size in

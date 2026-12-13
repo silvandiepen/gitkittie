@@ -21,6 +21,8 @@ struct RootView: View {
                 WorkspaceSplit()
             }
         }
+        // Thin, auto-hiding scroll bars on the sidebar, lanes, lists, Home, reviews and docs (GitKittieUI/ThinScrollers.swift).
+        .thinScrollers()
         .alert("Turn on instant review notifications?", isPresented: Binding(
             get: { model.shouldOfferReviewPushForAddedRepo },
             set: { if !$0 { model.dismissReviewPushOffer() } }
@@ -95,6 +97,43 @@ private struct TitleBarHider: NSViewRepresentable {
 }
 
 
+/// "N queued for sync" in the sidebar's bar, once a change has waited more than 30 seconds: changes are sent in
+/// batches a few seconds after the last edit, so a shorter wait is normal and showing it would only flicker.
+private extension View {
+    /// A control that floats over the sidebar on its own: material, a hairline and a soft
+    /// shadow, in `shape` (GITKITTIE-197).
+    func floatingControl<S: Shape>(_ shape: S) -> some View {
+        background {
+            ZStack {
+                shape.fill(.ultraThinMaterial)
+                shape.fill(Theme.bar.opacity(0.82))
+            }
+        }
+        .overlay(shape.stroke(Theme.stroke, lineWidth: 1))
+        .contentShape(shape)
+        .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+    }
+}
+
+private struct QueuedSyncLine: View {
+    @Environment(AppModel.self) private var model
+    private static let patience: TimeInterval = 30
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            let waiting = model.syncItems.filter { $0.state != .failed }
+            if let oldest = waiting.map(\.createdAt).min(), context.date.timeIntervalSince(oldest) > Self.patience {
+                Label(model.isSyncing ? "Sending queued changes…" : "\(waiting.count) queued for sync",
+                      systemImage: model.isSyncing ? "arrow.triangle.2.circlepath" : "clock")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 3)
+                    .accessibilityIdentifier("queuedForSync")
+            }
+        }
+    }
+}
+
 /// The connected working screen: a sidebar of added repos + their boards, and the
 /// selected board in the detail pane.
 private struct WorkspaceSplit: View {
@@ -121,6 +160,7 @@ private struct WorkspaceSplit: View {
 
     private var selectionKey: String? { model.activeRepo.map { "\($0.id)|\(model.activeBoardFolder ?? "")" } }
 
+    private let smartLists = AllTasksFilterState.shared
     private static let reviewsKey = "@reviews"
     private static let allKey = "@all"
     private static let updatesKey = "@updates"
@@ -134,16 +174,19 @@ private struct WorkspaceSplit: View {
         withAnimation(.snappy(duration: 0.25)) { foldedRepos = ids.joined(separator: "\n") }
     }
 
-    /// A top row of the sidebar: icon, name, count.
-    private func topRow(_ title: String, _ symbol: String, tint: Color, count: Int) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: symbol).font(.body).foregroundStyle(tint).frame(width: 20)
-            Text(title).font(.body.weight(.medium))
-            Spacer(minLength: 4)
-            if count > 0 { CountBadge(count: count) }
+    /// A top row of the sidebar: icon, name, count. A button like Terminal's rows, filled when it is the open screen.
+    private func topRow(_ title: String, _ symbol: String, tint: Color, count: Int, key: String) -> some View {
+        SidebarRow(selected: selectedKeys.contains(key), tint: tint, action: { select(key) }) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).foregroundStyle(tint).frame(width: 20)
+                // The name keeps its room: the count gives way, the name never shows an ellipsis at the standard width.
+                Text(title).font(.body.weight(.medium)).lineLimit(1).layoutPriority(1)
+                Spacer(minLength: 4)
+                if count > 0 { CountBadge(count: count) }
+            }
         }
-        .padding(.vertical, 3)
     }
+
     /// Parts of the open board, as rows under it: the board's key, this, and the part.
     private static let partMark = "\u{1F}"
 
@@ -164,62 +207,72 @@ private struct WorkspaceSplit: View {
     }
 
     @ViewBuilder private func partRow(_ title: String, _ symbol: String, key: String, part: String, count: Int = 0) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol).font(.caption2).foregroundStyle(.secondary).frame(width: 14)
-            Text(title).font(.callout)
-            Spacer(minLength: 4)
-            if count > 0 {
-                Text("\(count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6).padding(.vertical, 1)
-                    .background(Color.orange, in: Capsule())
-                    .accessibilityLabel("\(count) waiting")
+        let tag = key + Self.partMark + part
+        SidebarRow(selected: selectedKeys.contains(tag), tint: boardTint(key), indent: Self.childIndent, action: { select(tag) }) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20)
+                Text(title).font(.body).lineLimit(1).layoutPriority(1)
+                Spacer(minLength: 4)
+                if count > 0 {
+                    CountBadge(count: count, color: .orange).accessibilityLabel("\(count) waiting")
+                }
             }
         }
-        .padding(.leading, 30)
         .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
-        .tag(key + Self.partMark + part)
         .contextMenu { if let (repo, board) = board(for: key) { boardMenu(repo, board) } }
         .accessibilityIdentifier("sidebarPart-\(part)")
     }
 
+    /// Where a board's rows start, and where the rows under a board start: right of the board's icon, as Terminal's folder children.
+    private static let boardIndent: CGFloat = 0
+    private static let childIndent: CGFloat = 16
+    private static let grandchildIndent: CGFloat = 32
+
+    /// The colour a board's rows are filled with when selected: the board's own, else the accent.
+    private func boardTint(_ key: String) -> Color {
+        board(for: key).map { Color(boardColor: $0.1.color) } ?? Theme.accent
+    }
+
     /// A board's row and, once it shows its parts, the rows under it.
     @ViewBuilder private func boardRows(_ repo: AddedRepo, _ board: SelectedBoard) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: board.icon ?? BoardAppearance.defaultIcon)
-                .font(.body)
-                .foregroundStyle(Color(boardColor: board.color))
-                .frame(width: 20)
-            Text(board.name)
-                .font(.body)
-            Spacer(minLength: 4)
-            if model.isLoadingBoard, model.activeRepo?.id == repo.id, model.activeBoardFolder == board.folder {
-                ProgressView().controlSize(.small)
-            } else if let changed = model.boardSummary(repo, board.folder)?.changed, changed > 0 {
-                // Cards that are new or moved lane since this board was last opened.
-                CountBadge(count: changed, color: Color(boardColor: board.color))
-                    .accessibilityLabel("\(changed) updated")
+        let key = "\(repo.id)|\(board.folder)"
+        // With its parts showing, the part is the selection and the board keeps a lighter fill.
+        SidebarRow(selected: selectedKeys.contains(key), dimmed: hasParts(key), tint: Color(boardColor: board.color),
+                   indent: Self.boardIndent, action: { select(key) }) {
+            HStack(spacing: 10) {
+                Image(systemName: board.icon ?? BoardAppearance.defaultIcon)
+                    .foregroundStyle(Color(boardColor: board.color))
+                    .frame(width: 20)
+                Text(board.name)
+                    .font(.body)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if model.isLoadingBoard, model.activeRepo?.id == repo.id, model.activeBoardFolder == board.folder {
+                    ProgressView().controlSize(.small)
+                } else if let changed = model.boardSummary(repo, board.folder)?.changed, changed > 0 {
+                    // Cards that are new or moved lane since this board was last opened.
+                    CountBadge(count: changed, color: Color(boardColor: board.color))
+                        .accessibilityLabel("\(changed) updated")
+                }
             }
         }
-        .padding(.leading, 14).padding(.vertical, 2)
-        .tag("\(repo.id)|\(board.folder)")
         .contextMenu { boardMenu(repo, board) }
-        let key = "\(repo.id)|\(board.folder)"
         if hasParts(key) {
             partRow("Tasks", "rectangle.split.3x1", key: key, part: "tasks")
             // The board's products: each shows only its own tasks.
             ForEach(model.products) { product in
-                HStack(spacing: 8) {
-                    Image(systemName: product.icon ?? "shippingbox")
-                        .font(.caption2).foregroundStyle(Color(boardColor: product.color ?? board.color)).frame(width: 14)
-                    Text(product.name).font(.callout).lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("\(model.taskCount(of: product))").font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                let tag = key + Self.partMark + "product:" + product.id
+                SidebarRow(selected: selectedKeys.contains(tag), tint: Color(boardColor: product.color ?? board.color),
+                           indent: Self.grandchildIndent, action: { select(tag) }) {
+                    HStack(spacing: 10) {
+                        Image(systemName: product.icon ?? "shippingbox")
+                            .foregroundStyle(Color(boardColor: product.color ?? board.color)).frame(width: 20)
+                        Text(product.name).font(.body).lineLimit(1)
+                        Spacer(minLength: 4)
+                        CountBadge(count: model.taskCount(of: product))
+                    }
                 }
-                .padding(.leading, 46)
                 .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
-                .tag(key + Self.partMark + "product:" + product.id)
                 .accessibilityIdentifier("sidebarProduct-\(product.id)")
             }
             if let waiting = reviews(of: key) {
@@ -300,19 +353,6 @@ private struct WorkspaceSplit: View {
         return [board, board + Self.partMark + "tasks"]
     }
 
-    private var selection: Binding<Set<String>> {
-        Binding(
-            get: { selectedKeys },
-            set: { keys in
-                // The row that was clicked is the one that came in; clicking the open board,
-                // which is already in, leaves only it — that means "back to its tasks".
-                let current = selectedKeys
-                guard let key = keys.subtracting(current).first ?? (keys.count == 1 ? keys.first : nil) else { return }
-                select(key)
-            }
-        )
-    }
-
     private func select(_ key: String) {
         if key == Self.updatesKey { model.isShowingAgentUpdates = true; model.isShowingAllTasks = false; model.isShowingReviews = false; model.isShowingDocs = false; return }
         model.isShowingAgentUpdates = false
@@ -353,19 +393,16 @@ private struct WorkspaceSplit: View {
 
     /// A repository or folder as a row that folds its boards away.
     private func repoHeader(_ repo: AddedRepo) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: repo.symbolName).font(.callout).foregroundStyle(.secondary).frame(width: 20)
-            Text(repo.displayName).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 4)
-            Image(systemName: "chevron.down")
-                .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-                .rotationEffect(.degrees(isFolded(repo) ? -90 : 0))
+        SidebarRow(selected: false, action: { toggleFolded(repo) }) {
+            HStack(spacing: 10) {
+                Image(systemName: repo.symbolName).foregroundStyle(.secondary).frame(width: 20)
+                Text(repo.displayName).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isFolded(repo) ? -90 : 0))
+            }
         }
-        .padding(.vertical, 3)
-        .contentShape(Rectangle())
-        .onTapGesture { toggleFolded(repo) }
-        .selectionDisabled()
-        .accessibilityAddTraits(.isButton)
         .accessibilityLabel("\(repo.displayName), \(isFolded(repo) ? "folded" : "open")")
         .contextMenu {
             Button("Browse Boards…", systemImage: "square.grid.2x2") { browseRepo = repo }
@@ -408,11 +445,19 @@ private struct WorkspaceSplit: View {
                     }
                 }
             } label: {
-                Label("New Project", systemImage: "plus").font(.callout)
+                Label("New", systemImage: "plus")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.tint)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .floatingControl(Capsule())
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+            .help("New project, board, repository or folder")
+            .accessibilityLabel("New")
             .accessibilityIdentifier("sidebarNew")
             Spacer()
             Menu {
@@ -437,9 +482,13 @@ private struct WorkspaceSplit: View {
                     Button("Connect a Git Provider…") { showConnect = true }
                 }
             } label: {
-                Image(systemName: "gearshape").font(.callout)
+                Image(systemName: "gearshape").font(.callout.weight(.medium))
+                    .foregroundStyle(.tint)
+                    .frame(width: 30, height: 30)
+                    .floatingControl(Circle())
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Settings")
@@ -447,7 +496,53 @@ private struct WorkspaceSplit: View {
             .accessibilityIdentifier("sidebarSettings")
         }
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    /// A change the provider refused, and changes that have waited a while to be sent: lines in the sidebar's bar.
+    @ViewBuilder private var sidebarStatus: some View {
+        if let message = model.providerAPIWarning {
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption).foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 3)
+                .accessibilityIdentifier("providerAPIWarning")
+        }
+        QueuedSyncLine()
+    }
+
+    /// The rows in the order the sidebar shows them, for the arrow keys.
+    private var visibleKeys: [String] {
+        var keys = [Self.allKey, Self.updatesKey, Self.reviewsKey]
+        func add(_ repo: AddedRepo, _ board: SelectedBoard) {
+            let key = "\(repo.id)|\(board.folder)"
+            keys.append(key)
+            guard hasParts(key) else { return }
+            keys.append(key + Self.partMark + "tasks")
+            keys += model.products.map { key + Self.partMark + "product:" + $0.id }
+            if reviews(of: key) != nil { keys.append(key + Self.partMark + "reviews") }
+            keys.append(key + Self.partMark + "docs")
+        }
+        for favorite in model.favoriteBoards { add(favorite.repo, favorite.board) }
+        for repo in model.addedRepos where !isFolded(repo) {
+            for board in model.unpinnedBoards(of: repo) { add(repo, board) }
+        }
+        return keys
+    }
+
+    /// Up and down arrows step the open screen through the rows, as the list's own selection did.
+    private func moveSelection(_ direction: MoveCommandDirection) {
+        let step: Int
+        switch direction {
+        case .up: step = -1
+        case .down: step = 1
+        default: return
+        }
+        let keys = visibleKeys
+        let selected = selectedKeys
+        let current = keys.lastIndex { selected.contains($0) }
+        let next = current.map { $0 + step } ?? (step > 0 ? 0 : keys.count - 1)
+        guard keys.indices.contains(next) else { return }
+        select(keys[next])
     }
 
     /// The screen beside the sidebar.
@@ -458,6 +553,7 @@ private struct WorkspaceSplit: View {
             AgentUpdatesView()
         } else if model.isShowingReviews {
             ReviewsScreen()
+                .reviewCompletion { model.isShowingReviews = false }
         } else if model.isShowingDocs, model.activeRepo != nil {
             NavigationStack { DocsScreen() }
         } else if model.activeRepo != nil {
@@ -478,18 +574,34 @@ private struct WorkspaceSplit: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(selection: selection) {
+            // Rows are buttons that select themselves (see `SidebarRow`), so the list keeps no selection of
+            // its own: its grey highlight is what Terminal's sidebar avoids.
+            List {
                 Section {
-                    topRow("All Tasks", "tray.full", tint: .accentColor, count: model.allTasksCount)
-                        .tag(Self.allKey)
+                    topRow("All Tasks", "tray.full", tint: Theme.accent, count: model.allTasksCount, key: Self.allKey)
                         .accessibilityIdentifier("sidebarAllTasks")
-                    topRow("Updates", "bubble.left.and.bubble.right", tint: .accentColor, count: model.agentUpdates.count)
-                        .tag(Self.updatesKey)
+                    // Saved filters ("smart lists"), kept on this device.
+                    ForEach(smartLists.saved) { saved in
+                        SidebarRow(selected: model.isShowingAllTasks && smartLists.activeSaved?.id == saved.id, tint: Theme.accent,
+                                   indent: Self.childIndent, action: {
+                            smartLists.apply(saved)
+                            UserDefaults.standard.set("boards", forKey: "tasks.allTasks.mode")
+                            select(Self.allKey)
+                        }) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary).frame(width: 20)
+                                Text(saved.name).font(.body).lineLimit(1)
+                                Spacer(minLength: 4)
+                            }
+                        }
+                        .contextMenu { Button("Delete Smart List", role: .destructive) { smartLists.delete(saved.id) } }
+                        .accessibilityIdentifier("sidebarSmartList")
+                    }
+                    topRow("Updates", "bubble.left.and.bubble.right", tint: Theme.accent, count: model.unseenUpdateCount, key: Self.updatesKey)
                         .accessibilityIdentifier("sidebarUpdates")
                     // Every board's review requests in one place.
                     topRow("Reviews", model.pendingReviewTotal > 0 ? "checkmark.seal.fill" : "checkmark.seal",
-                           tint: .orange, count: model.pendingReviewTotal)
-                        .tag(Self.reviewsKey)
+                           tint: .orange, count: model.pendingReviewTotal, key: Self.reviewsKey)
                         .accessibilityIdentifier("sidebarReviews")
                 }
                 // Pinned boards, across every repository (GITKITTIE-153).
@@ -504,13 +616,11 @@ private struct WorkspaceSplit: View {
                         repoHeader(repo)
                         if isFolded(repo) {
                         } else if repo.boards.isEmpty {
-                            Button { browseRepo = repo } label: {
+                            SidebarRow(selected: false, indent: Self.boardIndent, action: { browseRepo = repo }) {
                                 Text("Browse boards…")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.leading, 14)
                         } else {
                             ForEach(model.unpinnedBoards(of: repo)) { board in boardRows(repo, board) }
                         }
@@ -518,11 +628,13 @@ private struct WorkspaceSplit: View {
                 }
             }
             .listStyle(.sidebar)
+            .thinScrollers()
             .scrollContentBackground(.hidden)
+            // Terminal's sidebar is its plain surface, with no tint of the open board.
             .background(Theme.sidebar.ignoresSafeArea())
+            .onMoveCommand(perform: moveSelection)
             // The rows under a board slide open and closed; they do not jump in.
             .animation(.snappy(duration: 0.28), value: openParts)
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240)
             .overlay {
                 if model.addedRepos.isEmpty {
                     VStack(spacing: 16) {
@@ -568,43 +680,44 @@ private struct WorkspaceSplit: View {
                     if updates.offer != nil {
                         UpdateAvailableNotice(updates: updates).padding(.horizontal, 10).padding(.bottom, 6)
                     }
-                    footer
-                }
-            }
-            .toolbar {
-                // The app's name sits where a window title would, above the sidebar. Only
-                // while the sidebar shows: a folded sidebar moves its toolbar items into an
-                // overflow button at the right of the window, which then offered a single
-                // disabled "Tasks" item (GITKITTIE-112).
-                if columnVisibility != .detailOnly {
-                    ToolbarItem(placement: .automatic) {
-                        HStack(spacing: 7) {
-                            TasksMark(animated: false).frame(width: 18, height: 18).foregroundStyle(.primary)
-                            Text("Tasks").font(.headline)
-                        }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Tasks")
+                    // What needs saying (no API budget, changes queued) and, under it, two buttons
+                    // floating on the sidebar: New on the left, the round settings button on the
+                    // right (GITKITTIE-197). The status rows take no room while they are empty.
+                    VStack(alignment: .leading, spacing: 0) {
+                        sidebarStatus
                     }
+                    .padding(.horizontal, 16)
+                    footer
+                        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
                 }
             }
+            .toolbar(removing: .sidebarToggle)
+            // As Terminal: the sidebar's top row holds only a small monochrome glyph beside the traffic lights.
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    TasksMark(animated: false).frame(width: 18, height: 18).foregroundStyle(.secondary)
+                        .accessibilityLabel("Tasks")
+                }
+                .tasksToolbarSurface()
+            }
+            // Last in the column: placed before the overlay, inset and toolbar above it, SwiftUI never
+            // applied it and the column stayed at its narrowest (176 pt), cutting "All Tasks" and "Reviews".
+            .navigationSplitViewColumnWidth(min: 196, ideal: 204)
         } detail: {
             detail
                 // A change that could not be sent shows under every screen, with what can be done about it.
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 0) {
-                        if let message = model.rateLimitBanner {
-                            Label(message, systemImage: "clock")
-                                .font(.callout).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 14).padding(.vertical, 10)
-                                .background(.regularMaterial)
-                        }
                         SyncFailuresBanner()
                     }
                 }
         }
         .navigationSplitViewStyle(.balanced)
-        .toolbarBackground(Theme.window, for: .windowToolbar)
+        // The toggle sits first in the detail's title row, followed by the screen's name (its navigationTitle).
+        .toolbar {
+            ToolbarItem(placement: .navigation) { sidebarToggle }
+                .tasksToolbarSurface()
+        }
         .checksForAppUpdates(updates)
         // Reviews on every board: on launch, whenever the app comes forward, and when a
         // board is added or removed.
@@ -619,19 +732,21 @@ private struct WorkspaceSplit: View {
             for _ in 0..<40 where model.card(withID: id) == nil { try? await Task.sleep(for: .milliseconds(250)) }
             openWindow(id: TaskPanel.windowID, value: id)
         }
-        .sheet(isPresented: $showAgentAccess) { AgentAccessSheet().environment(model) }
-        .sheet(isPresented: $showNotificationSettings) { NotificationSettingsSheet().environment(model) }
+        .sheet(isPresented: $showAgentAccess) { AgentAccessSheet().environment(model).thinScrollers() }
+        .sheet(isPresented: Binding(get: { model.isShowingCommandBar }, set: { model.isShowingCommandBar = $0 })) { CommandBarView().environment(model).thinScrollers() }
+        // Three-finger (or two-finger, as set in System Settings) swipe between boards.
+        .background(BoardSwipeMonitor { direction in
+            Task {
+                guard let next = model.neighbourBoard(direction) else { return }
+                await model.showBoard(next.repo, next.board)
+            }
+        })
+        .sheet(isPresented: $showNotificationSettings) { NotificationSettingsSheet().environment(model).thinScrollers() }
         // A tapped notification about reviews opens them.
         .onChange(of: model.wantsReviews, initial: true) { _, wants in
             if wants { model.wantsReviews = false; model.reviewsFocusBoard = nil; model.isShowingReviews = true }
         }
-        .task {
-            // While Tasks runs: look for new reviews every few minutes.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(240))
-                if model.wantsBackgroundChecks { await model.checkForNews() }
-            }
-        }
+        // The regular news check is the app delegate's single timer, which also runs with no window.
         // What changed on each board since it was last opened (the sidebar badges), and
         // each board's icon and colour: on launch, and again whenever the app comes forward.
         .task(id: scenePhase) {
@@ -641,10 +756,10 @@ private struct WorkspaceSplit: View {
             }
         }
         .sheet(isPresented: Binding(get: { model.isChoosingBoardForNewTask }, set: { model.isChoosingBoardForNewTask = $0 })) {
-            NewTaskBoardPicker().environment(model)
+            NewTaskBoardPicker().environment(model).thinScrollers()
         }
         .sheet(isPresented: $showAdd) { NavigationStack { AddRepoView() }.environment(model).frame(minWidth: 460, minHeight: 480) }
-        .sheet(isPresented: $showNewBoard) { NewBoardSheet().environment(model).frame(minWidth: 480, minHeight: 520) }
+        .sheet(isPresented: $showNewBoard) { NewBoardSheet().environment(model).frame(minWidth: 480, minHeight: 520).thinScrollers() }
         .sheet(item: $browseRepo) { repo in NavigationStack { BoardPickerView(repo: repo) }.environment(model).frame(minWidth: 460, minHeight: 480) }
         .sheet(item: $storageRepo) { repo in NavigationStack { StorageSettingsSheet(repo: repo) }.environment(model).frame(minWidth: 520, minHeight: 620) }
         .sheet(isPresented: $showConnect) {
@@ -687,6 +802,21 @@ private struct WorkspaceSplit: View {
             .padding(20)
             .frame(width: 420)
         }
+    }
+
+    private var sidebarToggle: some View {
+        let isHidden = columnVisibility == .detailOnly
+        let title = isHidden ? "Show sidebar" : "Hide sidebar"
+        return Button {
+            columnVisibility = isHidden ? .all : .detailOnly
+        } label: {
+            Image(systemName: "sidebar.left")
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
     }
 }
 

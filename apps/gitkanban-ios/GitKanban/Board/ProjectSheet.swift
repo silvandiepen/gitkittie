@@ -69,7 +69,12 @@ struct ProjectSheet: View {
                 Group {
                     Section("Project") {
                         TextField("Name", text: $name)
+                        WritingTools(text: $description, identifier: "boardDescription").frame(maxWidth: .infinity, alignment: .trailing)
                         TextField("Description (optional)", text: $description, axis: .vertical).lineLimit(1...4)
+                    }
+
+                    if isEditing, let key = model.activeBoardKey {
+                        Section("Theme") { BoardThemeEditor(boardKey: key, colorName: editing?.config.color) }
                     }
 
                     if isEditing {

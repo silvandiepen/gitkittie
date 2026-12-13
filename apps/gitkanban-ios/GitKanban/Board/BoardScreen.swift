@@ -46,7 +46,7 @@ struct BoardScreen: View {
                     }
                     // The switch floats over the tasks: they scroll under it, it takes no band of its own (GITKITTIE-148).
                     .safeAreaInset(edge: .top, spacing: 0) { modeBar }
-                    .background(Theme.window)
+                    .background(BoardThemeBackdrop())
                 }
             } else {
                 ContentUnavailableView("No board", systemImage: "square.stack.3d.up",
@@ -58,13 +58,14 @@ struct BoardScreen: View {
         .navigationBarBackButtonHidden()
         .overlay(alignment: .top) {
             VStack(spacing: 6) {
-                if let message = model.rateLimitBanner {
-                    Label(message, systemImage: "clock")
-                        .font(.footnote).foregroundStyle(.secondary)
+                if let message = model.providerAPIWarning {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote).foregroundStyle(.orange)
                         .padding(.horizontal, 14).padding(.vertical, 9)
                         .frame(maxWidth: .infinity)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                         .padding(.horizontal, 12).padding(.top, 6)
+                        .accessibilityIdentifier("providerAPIWarning")
                 }
                 savingBanner
             }
@@ -73,6 +74,7 @@ struct BoardScreen: View {
         .sheet(item: $model.selectedCard) { card in CardDetailSheet(card: card).environment(model) }
         .sheet(item: $model.newTaskLane) { lane in NewTaskSheet(lane: lane).environment(model) }
         .sheet(isPresented: $model.isShowingSearch) { SearchSheet().environment(model) }
+        .sheet(isPresented: $model.isShowingCommandBar) { CommandBarView().environment(model).presentationDetents([.medium, .large]) }
         .sheet(isPresented: $showReviews) { NavigationStack { ReviewListView() }.environment(model) }
         .sheet(isPresented: $model.showQuickCreate) { QuickCreateSheet().environment(model) }
         // Moving a card that carries this project's id prefix: keep the id, or take the
@@ -159,9 +161,10 @@ struct BoardScreen: View {
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: model.selectedProject?.config.icon ?? "folder")
+                        .font(.subheadline)
                         .foregroundStyle(Color(boardColor: model.selectedProject?.config.color))
                     Text(model.selectedProject?.name ?? model.activeRepo?.name ?? "Board")
-                        .font(.headline).lineLimit(1)
+                        .font(.headline).foregroundStyle(Color.primary).lineLimit(1)
                     if projects.count > 1 { Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary) }
                 }
                 .contentShape(Rectangle())
@@ -218,8 +221,14 @@ struct BoardScreen: View {
     private var overflowMenu: some View {
         @Bindable var model = model
         return Menu {
-            Button("Search…", systemImage: "magnifyingglass") { model.isShowingSearch = true }
+            Button("Search & Commands…", systemImage: "magnifyingglass") { model.isShowingCommandBar = true }
+                .keyboardShortcut("k")
             Button("Quick Create with AI…", systemImage: "sparkles") { model.openQuickCreate(in: firstLane) }
+            Menu("Backup", systemImage: "externaldrive") {
+                Button("Export Board as JSON…", systemImage: "square.and.arrow.up") { model.transferRequest = .exportOpenBoard }
+                Button("Export All Boards as JSON…", systemImage: "square.and.arrow.up.on.square") { model.transferRequest = .exportAll }
+                Button("Import from JSON…", systemImage: "square.and.arrow.down") { model.transferRequest = .importFile }
+            }
             Divider()
             Picker("Sort", selection: $model.cardSort) {
                 ForEach(model.cardSortOptions) { Text($0.title).tag($0) }

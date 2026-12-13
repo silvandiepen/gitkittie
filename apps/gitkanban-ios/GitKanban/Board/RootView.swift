@@ -277,7 +277,8 @@ private struct HomeView: View {
     }
 
     /// A row of the card at the top: icon, name, count.
-    private func topRow(_ title: String, _ symbol: String, tint: Color, count: Int, subtitle: String? = nil) -> some View {
+    private func topRow(_ title: String, _ symbol: String, tint: Color, count: Int, subtitle: String? = nil,
+                        loading: Bool = false) -> some View {
         HStack(spacing: 14) {
             Image(systemName: symbol).font(.title3).foregroundStyle(tint).frame(width: 28)
             VStack(alignment: .leading, spacing: 1) {
@@ -285,6 +286,7 @@ private struct HomeView: View {
                 if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             }
             Spacer(minLength: 8)
+            if loading { ProgressView().controlSize(.small) }
             if count > 0 { CountBadge(count: count) }
         }
         .padding(.horizontal, 16).padding(.vertical, 13)
@@ -370,20 +372,23 @@ private struct HomeView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("homeAllTasksRow")
                     Button { showAgentUpdates = true } label: {
-                        topRow("Updates", "bubble.left.and.bubble.right", tint: .accentColor, count: model.agentUpdates.count)
+                        topRow("Updates", "bubble.left.and.bubble.right", tint: .accentColor, count: model.unseenUpdateCount)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("homeUpdatesRow")
-                    if model.hasReviews {
-                        let waiting = model.pendingReviewTotal
-                        Divider().padding(.leading, 58)
-                        Button { showReviews = true } label: {
-                            topRow("Reviews", waiting > 0 ? "checkmark.seal.fill" : "checkmark.seal", tint: .orange, count: waiting,
-                                   subtitle: waiting > 0 ? nil : "Nothing is waiting for you")
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("homeReviewsRow")
+                    // Always there, also with nothing to review, and saying whether it is still
+                    // loading or up to date: no waiting for the row to appear.
+                    let waiting = model.pendingReviewTotal
+                    Divider().padding(.leading, 58)
+                    Button { showReviews = true } label: {
+                        topRow("Reviews", waiting > 0 ? "checkmark.seal.fill" : "checkmark.seal", tint: .orange, count: waiting,
+                               subtitle: AppModel.reviewRowStatus(loading: model.isLoadingReviewInbox, loaded: model.hasLoadedReviewInbox,
+                                                                  hasReviews: model.hasReviews, waiting: waiting,
+                                                                  checkedAt: model.reviewInboxCheckedAt),
+                               loading: model.isLoadingReviewInbox)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("homeReviewsRow")
                 }
                 .background(Theme.panel, in: RoundedRectangle(cornerRadius: 16))
 
@@ -516,9 +521,27 @@ private struct HomeView: View {
             }
         }
         .navigationTitle("Boards")
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let warning = model.providerAPIWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(.regularMaterial)
+                    .accessibilityIdentifier("providerAPIWarning")
+            }
+        }
         .toolbar(model.addedRepos.isEmpty ? .visible : .hidden, for: .navigationBar)
         .sheet(isPresented: $showAllTasks) {
             NavigationStack { AllTasksView(startSearching: searchAllTasks) }.environment(model)
+        }
+        // ⌘0 on a keyboard, and the command bar's "Open All Tasks".
+        .onChange(of: model.isShowingAllTasks) { _, wanted in
+            guard wanted else { return }
+            model.isShowingAllTasks = false
+            searchAllTasks = false
+            showAllTasks = true
         }
         .refreshable {
             await model.refreshBoardSummaries()
@@ -529,7 +552,11 @@ private struct HomeView: View {
         // board is added or removed.
         .task(id: "\(scenePhase == .active)\n\(model.reviewInboxKey)") { if scenePhase == .active { await model.loadReviewInbox() } }
         .sheet(isPresented: $showReviews, onDismiss: { reviewPath = [] }) {
-            NavigationStack(path: $reviewPath) { ReviewInboxView() }.environment(model)
+            NavigationStack(path: $reviewPath) { ReviewInboxView() }
+                // A request that was just finished shows its own "Next Review" / "All caught up": no banner or
+                // closing over it while one is open.
+                .reviewCompletion(showsBanner: reviewPath.isEmpty) { if reviewPath.isEmpty { showReviews = false } }
+                .environment(model)
         }
         .sheet(isPresented: $showAgentUpdates) { NavigationStack { AgentUpdatesView() }.environment(model) }
         .toolbar {

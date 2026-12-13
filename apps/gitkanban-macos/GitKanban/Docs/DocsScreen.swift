@@ -241,6 +241,10 @@ struct DocsScreen: View {
                     }
                     if page.isEditable {
                         MarkdownFormatBar(commands: commands)
+                        if page.isLoaded {
+                            WritingTools(text: $text, identifier: "documentText")
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
                         Divider()
                     }
                     if page.isLoaded {

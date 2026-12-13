@@ -6,6 +6,8 @@ struct GitKanbanApp: App {
     /// Owns the model, and takes the images dropped on the Dock icon (`AppDelegate.swift`).
     @NSApplicationDelegateAdaptor(TasksAppDelegate.self) private var appDelegate
     private var model: AppModel { appDelegate.model }
+    @AppStorage(AppearancePreference.key) private var appearance = AppearancePreference.defaultValue
+    private var scheme: ColorScheme { CaptureHooks.colorScheme ?? (appearance == "light" ? .light : .dark) }
 
     init() {
         // Thin overlay scrollbars that only show while scrolling, whatever System Settings says
@@ -17,12 +19,14 @@ struct GitKanbanApp: App {
     var body: some Scene {
         WindowGroup(id: TasksAppDelegate.mainWindowID) {
             RootView()
+                .boardTransfer()
                 .environment(model)
                 .modifier(RegistersMainWindowOpener(delegate: appDelegate))
                 .frame(minWidth: 900, minHeight: 600)
                 .background(SolidWindow())
-                .tint(Theme.accent)
-                .preferredColorScheme(CaptureHooks.colorScheme ?? .dark)
+                .modifier(TerminalWindowChrome())
+                .boardAccent(model, scheme: scheme)
+                .preferredColorScheme(scheme)
                 .onAppear { CaptureHooks.applyWindowSize() }
                 .task {
                     // Test hook: launch with GITKANBAN_DEMO=1 to open the offline demo.
@@ -60,6 +64,10 @@ struct GitKanbanApp: App {
                     }
                 }
         }
+        // Files and links opened in Tasks (an image dropped on the Dock icon, Open With, a
+        // gitkittie-tasks:// link) go to the app delegate, which shows them in the window that
+        // is open. Without this SwiftUI also opens a new window for each (GITKITTIE-196).
+        .handlesExternalEvents(matching: [])
         // No `.disabled(…)` on these items: a command reads the model once, when the menu is
         // built at launch — before `restore()` has loaded the sidebar and the board — and does
         // not follow the model after that. Disabled then, ⌘N, ⌘R and ⌘F stayed disabled for
@@ -70,9 +78,16 @@ struct GitKanbanApp: App {
                 Button("New Task…") { model.requestNewTask() }
                     .keyboardShortcut("n")
             }
+            CommandGroup(after: .importExport) {
+                Button("Export Board as JSON…") { model.transferRequest = .exportOpenBoard }
+                Button("Export All Boards as JSON…") { model.transferRequest = .exportAll }
+                Button("Import from JSON…") { model.transferRequest = .importFile }
+            }
             CommandGroup(after: .toolbar) {
                 Button("Refresh Board") {
                     Task {
+                        // On Reviews it looks for new review requests (GITKITTIE-196).
+                        if model.isShowingReviews { await model.loadReviewInbox(); return }
                         if let repo = model.activeRepo, let folder = model.activeBoardFolder {
                             await model.openBoard(repo, folder: folder)
                         }
@@ -82,6 +97,27 @@ struct GitKanbanApp: App {
 
                 Button("Find…") { if model.board != nil { model.isShowingSearch = true } }
                     .keyboardShortcut("f")
+                Button("Command Bar…") { model.isShowingCommandBar = true }
+                    .keyboardShortcut("k")
+                Button("Toggle Theme") { appearance = AppearancePreference.toggled(appearance) }
+            }
+            // Cards and boards from the keyboard (GKT-017). Each action checks the model itself.
+            CommandMenu("Card") {
+                Button("Move to Next Lane") { Task { await model.moveSelectedCard(.forward) } }
+                    .keyboardShortcut("]")
+                Button("Move to Previous Lane") { Task { await model.moveSelectedCard(.back) } }
+                    .keyboardShortcut("[")
+                Button("Move to Done") { Task { await model.moveSelectedCardToDone() } }
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+            CommandMenu("Boards") {
+                Button("Home") { model.showAllTasksHome() }
+                    .keyboardShortcut("0")
+                Divider()
+                ForEach(1...9, id: \.self) { number in
+                    Button("Board \(number)") { Task { await model.openBoardShortcut(number) } }
+                        .keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: .control)
+                }
             }
         }
 
@@ -92,10 +128,11 @@ struct GitKanbanApp: App {
                     .environment(model)
                     .background(SolidWindow())
                     .tint(Theme.accent)
-                    .preferredColorScheme(CaptureHooks.colorScheme ?? .dark)
+                    .preferredColorScheme(scheme)
             }
         }
         .defaultSize(width: 920, height: 760)
+        .handlesExternalEvents(matching: [])
 
         // Check in Browser (GITKITTIE-135): a check's page at the exact size of each of its
         // sizes, its checklist beside it. The window takes its content's size, so choosing
@@ -106,10 +143,11 @@ struct GitKanbanApp: App {
                     .environment(model)
                     .background(SolidWindow())
                     .tint(Theme.accent)
-                    .preferredColorScheme(CaptureHooks.colorScheme ?? .dark)
+                    .preferredColorScheme(scheme)
             }
         }
         .windowResizability(.contentSize)
+        .handlesExternalEvents(matching: [])
     }
 }
 
@@ -163,11 +201,17 @@ struct SolidWindow: NSViewRepresentable {
             guard let window else { return }
             window.backgroundColor = NSColor(Theme.window)
             window.isOpaque = true
-            if CaptureHooks.colorScheme == nil { NSApplication.shared.appearance = NSAppearance(named: .darkAqua) }
+            apply()
+        }
+        func apply() {
+            let light = UserDefaults.standard.string(forKey: AppearancePreference.key) == "light"
+            if CaptureHooks.colorScheme == nil { NSApplication.shared.appearance = NSAppearance(named: light ? .aqua : .darkAqua) }
+            window?.backgroundColor = NSColor(Theme.window)
         }
     }
+    @AppStorage(AppearancePreference.key) private var appearance = AppearancePreference.defaultValue
     func makeNSView(context: Context) -> Probe { Probe() }
-    func updateNSView(_ nsView: Probe, context: Context) {}
+    func updateNSView(_ nsView: Probe, context: Context) { _ = appearance; nsView.apply() }
 }
 
 /// Small AppKit helpers so the ported views can copy/open/save on macOS.
@@ -184,6 +228,20 @@ enum Platform {
         panel.nameFieldStringValue = suggestedName
         if panel.runModal() == .OK, let url = panel.url {
             try? data.write(to: url)
+        }
+    }
+}
+
+/// The window top as Terminal draws it: no toolbar band, the window's own surface behind the floating sidebar
+/// and the title row. `containerBackground` needs macOS 15; before it the toolbar takes the window colour.
+private struct TerminalWindowChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content
+                .containerBackground(Theme.window, for: .window)
+                .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        } else {
+            content.toolbarBackground(Theme.window, for: .windowToolbar)
         }
     }
 }

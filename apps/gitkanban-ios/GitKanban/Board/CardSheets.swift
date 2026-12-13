@@ -20,6 +20,12 @@ struct CardDetailSheet: View {
     @State private var showImporter = false
     @State private var showPhotoPicker = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
+    /// Files being added right now: they show as a progress row until they are listed (GITKITTIE-198).
+    @State private var addingCount = 0
+    /// Drives the notes editor from the bar above the keyboard.
+    @State private var editorKeys = RichEditorKeys()
+    /// Why files were not added, shown with the attachments: the sheet hides the app's error line.
+    @State private var attachProblem: String?
     @State private var shareItem: CardShareItem?
     @State private var showActivity = false
     @State private var showDue = false
@@ -106,10 +112,16 @@ struct CardDetailSheet: View {
         let name = url.lastPathComponent
         let prepared = TaskImage.from(data, keepOriginals: model.keepsOriginalImages)
         let payload = prepared.map { ($0.data, "\(url.deletingPathExtension().lastPathComponent).\($0.fileExtension)") }
+        addingCount += 1
+        attachProblem = nil
         Task {
-            if let payload {
-                if await model.attachFile(to: card, data: payload.0, filename: payload.1) { await loadAttachments() }
-            } else if await model.attachFile(to: card, data: data, filename: name) { await loadAttachments() }
+            defer { addingCount -= 1 }
+            let added = await model.attachFile(to: card, data: payload?.0 ?? data, filename: payload?.1 ?? name)
+            if added {
+                await loadAttachments()
+            } else {
+                attachProblem = "\(name) was not added: \(model.errorMessage ?? "it could not be saved.")"
+            }
         }
     }
 
@@ -117,15 +129,30 @@ struct CardDetailSheet: View {
     private func attachPhotos(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
         pickedPhotos = []
+        addingCount += items.count
+        attachProblem = nil
         Task {
             let stamp = Self.attachmentStamp.string(from: Date())
+            var failed = 0
             for (index, item) in items.enumerated() {
-                guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-                guard let image = TaskImage.from(data, keepOriginals: model.keepsOriginalImages) else { continue }
+                // Each photo shows in the list as soon as it is queued, not after the last one.
+                defer { addingCount -= 1 }
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                      let image = TaskImage.from(data, keepOriginals: model.keepsOriginalImages) else { failed += 1; continue }
                 let suffix = items.count > 1 ? "-\(index + 1)" : ""
-                await model.attachFile(to: card, data: image.data, filename: "photo-\(stamp)\(suffix).\(image.fileExtension)")
+                if await model.attachFile(to: card, data: image.data, filename: "photo-\(stamp)\(suffix).\(image.fileExtension)") {
+                    await loadAttachments()
+                } else {
+                    failed += 1
+                }
             }
-            await loadAttachments()
+            // Say so when a photo was not added, instead of leaving it out without a word.
+            if failed > 0 {
+                let reason = model.errorMessage.map { ": \($0)" } ?? ". It could not be read from Photos."
+                attachProblem = items.count == 1
+                    ? "The photo was not added\(reason)"
+                    : "\(failed) of \(items.count) photos were not added\(reason)"
+            }
         }
     }
 
@@ -213,7 +240,9 @@ struct CardDetailSheet: View {
                     details(card)
 
                     // The description: rendered, and edited where it is read.
-                    RichMarkdownEditor(text: $pageText, fontSize: 17, minHeight: 120, onEndEditing: savePage)
+                    WritingTools(text: $pageText, identifier: "taskNotes", onFinish: savePage)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    RichMarkdownEditor(text: $pageText, fontSize: 17, minHeight: 120, onEndEditing: savePage, keys: editorKeys)
                         .onAppear { pageText = notes; shownNotes = notes }
                         // The task changed underneath: show that, unless something is being typed here.
                         .onChange(of: current.body) { _, _ in
@@ -234,7 +263,7 @@ struct CardDetailSheet: View {
                         }
                     }
 
-                    if !attachments.isEmpty {
+                    if !attachments.isEmpty || addingCount > 0 || attachProblem != nil {
                         Divider()
                         attachmentsSection
                     }
@@ -245,7 +274,15 @@ struct CardDetailSheet: View {
             .background(Theme.window.ignoresSafeArea())
         }
         .background(Theme.window.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom) { actionBar(card) }
+        // While the notes are edited the keyboard's bar takes the action bar's place (GITKITTIE-200).
+        .safeAreaInset(edge: .bottom) {
+            if editorKeys.isEditing {
+                RichEditorKeyBar(keys: editorKeys)
+            } else {
+                actionBar(card)
+            }
+        }
+        .animation(.snappy(duration: 0.22), value: editorKeys.isEditing)
     }
 
     /// The title block of a task: priority, id, title, assignee and due date. It stays at the top
@@ -490,6 +527,21 @@ struct CardDetailSheet: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
             }
+            if addingCount > 0 {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(addingCount == 1 ? "Adding 1 file…" : "Adding \(addingCount) files…")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 60)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityIdentifier("attachmentsAdding")
+            }
+            if let attachProblem {
+                Label(attachProblem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.red)
+                    .accessibilityIdentifier("attachmentsProblem")
+            }
             // Screenshots and other images, large enough to judge the work.
             ForEach(imageAttachments, id: \.path) { entry in
                 AttachmentImage(entry: entry)
@@ -569,6 +621,7 @@ struct CardDetailSheet: View {
                     }
                 }
                 Section("Description") {
+                    WritingTools(text: $body_, identifier: "editTaskDescription").frame(maxWidth: .infinity, alignment: .trailing)
                     TextEditor(text: $body_).frame(minHeight: 160)
                         .font(.system(.body, design: .monospaced))
                 }
@@ -644,9 +697,11 @@ struct NewTaskSheet: View {
     /// The image open in the markup editor.
     @State private var annotating: SharedImage.ID?
     @State private var isDrafting = false
+    @State private var isCreating = false
     /// Why the last draft gave nothing, shown under the Enhance button.
     @State private var draftProblem: String?
     /// What the model suggests, waiting to be accepted or rejected one by one (GITKITTIE-152).
+    @AppStorage(WritingTools.showEnhance, store: WritingTools.settingsStore) private var showsEnhance = true
     @State private var suggestions = DraftSuggestionSet()
     @State private var recognizedText: [SharedImage.ID: String] = [:]
 
@@ -672,15 +727,17 @@ struct NewTaskSheet: View {
                             ForEach(lanes) { Text($0.name).tag($0.id) }
                         }
                         if ImageTaskDrafter.provider(model) != nil {
-                            Button { Task { await enhance() } } label: {
-                                HStack {
-                                    Label("Enhance", systemImage: "wand.and.stars")
-                                    if isDrafting { Spacer(); ProgressView() }
+                            if showsEnhance {
+                                Button { Task { await enhance() } } label: {
+                                    HStack {
+                                        Label("Enhance", systemImage: "wand.and.stars")
+                                        if isDrafting { Spacer(); ProgressView() }
+                                    }
                                 }
+                                .disabled(isDrafting || (title.trimmingCharacters(in: .whitespaces).isEmpty
+                                                         && body_.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty))
+                                .accessibilityIdentifier("newTaskEnhanceButton")
                             }
-                            .disabled(isDrafting || (title.trimmingCharacters(in: .whitespaces).isEmpty
-                                                     && body_.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty))
-                            .accessibilityIdentifier("newTaskEnhanceButton")
                             Button { Task { await suggestSplit() } } label: {
                                 Label("Split into tasks", systemImage: "square.split.2x1")
                             }
@@ -693,7 +750,7 @@ struct NewTaskSheet: View {
                     } footer: {
                         if let draftProblem {
                             Text(draftProblem).foregroundStyle(.red)
-                        } else if ImageTaskDrafter.provider(model) != nil {
+                        } else if showsEnhance && ImageTaskDrafter.provider(model) != nil {
                             Text("Type a rough note, then Enhance suggests a title and description. Nothing is written until you accept it.")
                         }
                     }
@@ -731,7 +788,7 @@ struct NewTaskSheet: View {
                     Section {
                         TextEditor(text: $body_).frame(minHeight: 120)
                     } header: {
-                        HStack { Text("Description"); Spacer(); DictationButton(text: $body_, identifier: "dictateDescription") }
+                        HStack { Text("Description"); Spacer(); WritingTools(text: $body_, identifier: "taskDescription") }
                     }
                     Section {
                         if !images.isEmpty {
@@ -844,33 +901,39 @@ struct NewTaskSheet: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isCreating) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") {
-                        // Close at once: the task is saved locally and sent in the
-                        // background (see the indicator in the corner).
-                        // The card, then each image in its attachments folder (the
-                        // marks listed in the description), as the share sheet and the Mac do.
-                        let model = model, lane = targetLane, images = images.taskImages
-                        let (title, notes, priority, type, assignee, epic) = (title, body_, priority, type, assignee, epic)
-                        dismiss()
-                        Task {
-                            await model.createTask(
-                                fromImages: images, title: title, lane: lane,
-                                priority: priority.isEmpty ? nil : priority,
-                                type: type.isEmpty ? nil : type,
-                                assignee: assignee.isEmpty ? nil : assignee,
-                                epic: epic.isEmpty ? nil : epic,
-                                notes: notes
-                            )
-                        }
+                    Button { Task { await create() } } label: {
+                        if isCreating { ProgressView("Saving…").controlSize(.small) }
+                        else { Text("Create") }
                     }
-                    // With an image a title is written if none is given. While it is being
-                    // written, creating would save the task without it.
-                    .disabled(isDrafting || (title.trimmingCharacters(in: .whitespaces).isEmpty && images.isEmpty))
+                    .disabled(isCreating || isDrafting || (title.trimmingCharacters(in: .whitespaces).isEmpty && images.isEmpty))
                 }
             }
         }
+        .interactiveDismissDisabled(isCreating)
+    }
+
+    private func create() async {
+        guard !isCreating else { return }
+        isCreating = true
+        defer { isCreating = false }
+        let images = images.taskImages
+        guard let result = await model.createTask(
+            fromImages: images, title: title, lane: targetLane,
+            priority: priority.isEmpty ? nil : priority,
+            type: type.isEmpty ? nil : type,
+            assignee: assignee.isEmpty ? nil : assignee,
+            epic: epic.isEmpty ? nil : epic,
+            notes: body_
+        ) else {
+            draftProblem = model.errorMessage ?? "The task could not be saved."
+            return
+        }
+        if result.failed > 0 {
+            model.errorMessage = "\(result.cardID) is saved, but \(result.failed) of \(images.count) image(s) could not be attached. Add them from the task."
+        }
+        dismiss()
     }
 
     /// The binding to the image being marked up, for the editor sheet.
@@ -1011,7 +1074,7 @@ struct QuickCreateSheet: View {
                         Text("Describe what you need")
                             .font(.headline)
                         Spacer()
-                        DictationButton(text: $input, identifier: "quickCreateDictate")
+                        WritingTools(text: $input, identifier: "quickCreate")
                     }
                     TextEditor(text: $input)
                         .font(.body)
@@ -1297,6 +1360,7 @@ struct AISettingsSheet: View {
         @Bindable var model = model
         NavigationStack {
             Form {
+                WritingToolsSettings()
                 Group {
                     Section("Provider") {
                         Picker("AI Provider", selection: $model.aiProvider) {
@@ -1472,6 +1536,7 @@ struct TaskActivityView: View {
     let cardID: String
     @State private var comment = ""
     @State private var isSending = false
+    @State private var showsHistory = false
     @FocusState private var focused: Bool
 
     private var card: Card? { model.card(withID: cardID) }
@@ -1479,10 +1544,13 @@ struct TaskActivityView: View {
     var body: some View {
         let entries = card.map { CardActivity.entries(in: $0.body) } ?? []
         List {
-            if entries.isEmpty {
+            if showsHistory, let card {
+                CardHistoryView(card: card).themedRows()
+            }
+            if !showsHistory, entries.isEmpty {
                 Text("Nothing yet. A comment starts the log.").font(.callout).foregroundStyle(.secondary)
             }
-            ForEach(entries.reversed()) { entry in
+            ForEach(showsHistory ? [] : entries.reversed()) { entry in
                 HStack(alignment: .top, spacing: 10) {
                     Avatar(name: entry.author, size: 28)
                     VStack(alignment: .leading, spacing: 3) {
@@ -1500,12 +1568,24 @@ struct TaskActivityView: View {
         }
         .listStyle(.plain)
         .themedList()
-        .navigationTitle("Activity")
+        .navigationTitle(showsHistory ? "History" : "Activity")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Picker("Show", selection: $showsHistory) {
+                    Text("Activity").tag(false)
+                    Text("History").tag(true)
+                }
+                .pickerStyle(.segmented).frame(width: 190)
+                .accessibilityIdentifier("taskActivityHistoryPicker")
+            }
+            ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+        }
         .safeAreaInset(edge: .bottom) {
+            if !showsHistory {
             HStack(spacing: 10) {
                 Avatar(name: model.reviewerID, size: 28)
+                WritingTools(text: $comment, identifier: "taskComment")
                 TextField("Add a comment…", text: $comment, axis: .vertical)
                     .lineLimit(1...5)
                     .focused($focused)
@@ -1520,6 +1600,7 @@ struct TaskActivityView: View {
             .padding(.horizontal, 14).padding(.vertical, 10)
             .themedBar(in: RoundedRectangle(cornerRadius: 22))
             .padding(.horizontal, 12).padding(.bottom, 6)
+            }
         }
     }
 

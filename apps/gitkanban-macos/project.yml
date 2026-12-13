@@ -88,6 +88,9 @@ targets:
         # Agent access: the app listens on 127.0.0.1 for agents on this Mac (MCPServer.swift).
         com.apple.security.network.server: true
         com.apple.security.files.user-selected.read-write: true
+        # The `tasks` launcher written into the folder the person picks (CommandLineTool):
+        # without this, a script a sandboxed app writes is quarantined and will not run.
+        com.apple.security.files.user-selected.executable: true
         com.apple.security.files.bookmarks.app-scope: true
         # The mic button next to a task's text (GITKITTIE-140).
         com.apple.security.device.audio-input: true
@@ -107,8 +110,8 @@ targets:
           - _gitkanban._tcp
         # The mic button next to a task's text (GITKITTIE-140). Recognition is on the Mac when the
         # language supports it; nothing is recorded or kept.
-        NSSpeechRecognitionUsageDescription: Tasks turns what you say into the text of a task. Recognition happens on your Mac when your language supports it.
-        NSMicrophoneUsageDescription: Tasks listens while you dictate a task. The audio is not recorded or kept.
+        NSSpeechRecognitionUsageDescription: Tasks turns what you say into draft text. Recognition happens on your Mac when your language supports it.
+        NSMicrophoneUsageDescription: Tasks listens while you dictate text. The audio is not recorded or kept.
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSApplicationCategoryType: public.app-category.developer-tools
@@ -192,6 +195,10 @@ targets:
           - TasksCLI.entitlements
       - path: ../../swift/TasksUI
       - path: ../../swift/GitKittieUI
+      # The data the snapshot scenes draw (GKT-022); its Fixtures folder holds PNGs read from disk.
+      - path: ../../swift/TasksSnapshots
+        excludes:
+          - Fixtures
       - path: Tests
     dependencies:
       - package: GitKittieKit

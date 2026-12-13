@@ -79,8 +79,11 @@ struct CalendarBoardView: View {
         .onAppear { if topWeek == nil { topWeek = span.topWeek(forMonthOf: Date()) } }
         .onChange(of: selectedDay) { _, day in if let week = span.week(of: day) { topWeek = week } }
         .sheet(isPresented: Binding(get: { createForDay != nil }, set: { if !$0 { createForDay = nil } })) {
-            if let day = createForDay, let lane = model.board?.columns.first(where: { !$0.lane.folder.isEmpty })?.lane {
-                NewTaskSheet(lane: lane, initialDueDate: day).environment(model)
+            if let day = createForDay {
+                let lanes = model.board?.config.lanes.filter { !$0.folder.isEmpty } ?? []
+                if let lane = lanes.first(where: { !$0.isBacklog && $0.terminal != true }) ?? lanes.first {
+                    NewTaskSheet(lane: lane, initialDueDate: day).environment(model)
+                }
             }
         }
     }
