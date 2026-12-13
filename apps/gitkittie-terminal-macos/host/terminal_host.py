@@ -812,6 +812,7 @@ class Host:
                                   "may_setup_agents": self.new_sessions is not None and self.may_edit_appearance(request, device),
                                    "device_stats": self.device_stats(),
                                   "host_name": appearance["title"] if appearance is not None else self.name,
+                                  "device": agent_launch.device_name(self.new_sessions.home) if self.new_sessions else None,
                                   "appearance": appearance,
                                   "sidebar": self.sidebar_payload(device) if self.sidebar is not None else None,
                                   "may_edit_appearance": self.may_edit_appearance(request, device),
@@ -858,9 +859,14 @@ class Host:
 
     def fill_launch_choices(self, payload):
         """Fall back to what the session was started (or last switched) with when its screen shows no mode."""
+        handle = agent_launch.agent_handle(payload.get("agent_name"), self.new_sessions.home)
+        if handle is not None:
+            payload["agent_handle"] = handle
         record = self.new_sessions.agent_choice(payload["backend_name"])
         if record is None or record.get("tool") != payload.get("agent_name"):
             return
+        if isinstance(record.get("crew"), dict):
+            payload["crew"] = record["crew"]
         permission = record.get("permissions")
         if payload.get("agent_permission") is None and permission in agent_mode.permissions_for(record["tool"]):
             payload["agent_permission"], payload["agent_permission_source"] = permission, "launch"
@@ -1194,6 +1200,62 @@ class Host:
         if self.new_sessions:
             self.fill_launch_choices(target)
         return web.json_response({"session": target, "changed": done}, headers={"Cache-Control": "no-store"})
+
+    async def change_crew(self, request):
+        """Make a running Claude Code or Codex session a crew master or slave on a board, or take it out of its crew.
+
+        The host types the crew skill's command into the agent (who it is, its role, the other members), so it
+        catches up, writes or rereads the board's crew page and listens; leaving tells it to stop. A session started
+        by Terminal also keeps the role for its restore. Any device that may control sessions can do this, unless
+        another device holds the session's input."""
+        device = self.authenticate(request)
+        if not device.control:
+            raise web.HTTPForbidden(text="This device may only watch sessions.")
+        key = tuple(request.query.get(field, "") for field in ("socket", "id", "generation"))
+        controller = self.controllers.get(key)
+        if controller is not None and controller.device_name != device.name and not controller.socket.closed:
+            raise web.HTTPConflict(text=f"{controller.device_name} has input on this session.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid crew request.")
+        if not isinstance(body, dict) or set(body) - {"crew", "leave"} or ("crew" in body) == ("leave" in body):
+            raise web.HTTPBadRequest(text="Give the session a crew role, or the board it leaves.")
+        if key[0] == "iterm2":
+            raise web.HTTPConflict(text="Native iTerm2 panes can't join a crew from here.")
+        session = await self.tmux.resolve(*key, read_activity=True)
+        if session.kind != "tmux" or session.job_id is not None or not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session can't join a crew.")
+        agent = session.agent_name
+        if agent not in agent_launch.CREW_TOOLS:
+            raise web.HTTPConflict(text="Neither Claude Code nor Codex is running in this session.")
+        home = self.new_sessions.home if self.new_sessions else Path.home()
+        if "crew" in body:
+            crew = agent_launch.crew_choice(agent, body["crew"])
+            message = agent_launch.crew_prompt(agent, crew, home)
+        else:
+            board = body["leave"].strip() if isinstance(body["leave"], str) else ""
+            if not board or len(board) > 80 or not board.isprintable():
+                raise web.HTTPBadRequest(text="Name the board the session leaves.")
+            crew, message = None, agent_launch.crew_leave_prompt(board)
+        if self.restarts is not None and key in self.restarts.active_sessions:
+            raise web.HTTPConflict(text="This session is restarting.")
+        lock = self.mode_locks.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            raise web.HTTPConflict(text="A change is already in progress for this session.")
+        async with lock:
+            pane = agent_mode.TmuxPane(self.tmux, session.socket, session.id)
+            try:
+                await pane.text(message)
+                await asyncio.sleep(0.15)
+                await pane.keys("Enter")
+            except agent_mode.ModeError as error:
+                raise error.http()
+        remembered = bool(self.new_sessions) and self.new_sessions.remember_crew(session.backend_name, agent, crew)
+        target = (await self.tmux.resolve(*key, read_activity=True)).payload()
+        if self.new_sessions:
+            self.fill_launch_choices(target)
+        return web.json_response({"session": target, "remembered": remembered}, headers={"Cache-Control": "no-store"})
 
     async def answer_approval(self, request):
         """Approve or decline the permission request an agent is showing, with the agent's own keys.
@@ -1880,6 +1942,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     app.router.add_post("/v1/session-name", host.rename_session)
     app.router.add_post("/v1/session-close", host.close_session)
     app.router.add_post("/v1/session-agent-mode", host.change_agent_mode)
+    app.router.add_post("/v1/session-crew", host.change_crew)
     app.router.add_post("/v1/session-approval", host.answer_approval)
     app.router.add_post("/v1/session-questions", host.answer_questions)
     app.router.add_post("/v1/session-account", host.continue_on_account)

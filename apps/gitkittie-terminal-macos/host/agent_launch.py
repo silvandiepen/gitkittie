@@ -183,27 +183,74 @@ def options(search_path, home):
 
 CREW_ROLES = ("master", "slave")
 CREW_TOOLS = ("claude", "codex")
+CREW_HANDLE = re.compile(r"(claude|codex)-[a-z0-9][a-z0-9-]{0,23}")
+DEVICE = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
+CREW_MEMBERS_MAX = 12
+
+
+def device_name(home):
+    """This machine's short name in agent handles (`pro`, `air`, `vps`): ~/.config/gitkittie/device, else the host name."""
+    try:
+        named = (Path(home) / ".config" / "gitkittie" / "device").read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        named = ""
+    if DEVICE.fullmatch(named):
+        return named
+    label = re.sub(r"[^a-z0-9-]+", "-", os.uname().nodename.split(".")[0].lower()).strip("-")[:24]
+    return label if DEVICE.fullmatch(label) else "host"
+
+
+def agent_handle(tool, home):
+    """The Tasks handle of an agent on this machine (crew and board-listen skills): `<tool>-<device>`."""
+    return f"{tool}-{device_name(home)}" if tool in CREW_TOOLS else None
 
 
 def crew_choice(tool, crew):
-    """Validate a crew role: {"role": "master" | "slave", "board": board name}. Return it canonical, or None."""
+    """Validate a crew role: {"role": "master" | "slave", "board": board name, optional "members"}.
+
+    `members` names the rest of the crew as Sil set it in Terminal ([{"handle", "role"}]), so the
+    member learns about the others. Return it canonical, or None."""
     if crew is None:
         return None
     if tool not in CREW_TOOLS:
         raise web.HTTPBadRequest(text="Only Claude Code and Codex can join a crew.")
-    if not isinstance(crew, dict) or set(crew) != {"role", "board"} or crew["role"] not in CREW_ROLES:
+    if not isinstance(crew, dict) or not {"role", "board"} <= set(crew) <= {"role", "board", "members"} \
+            or crew["role"] not in CREW_ROLES:
         raise web.HTTPBadRequest(text="A crew role is master or slave, on a board.")
     board = crew["board"].strip() if isinstance(crew["board"], str) else ""
     if not board or len(board) > 80 or not board.isprintable() or board.startswith("-"):
         raise web.HTTPBadRequest(text="Enter the crew's board name (up to 80 printable characters).")
-    return {"role": crew["role"], "board": board}
+    canonical = {"role": crew["role"], "board": board}
+    members = crew.get("members")
+    if members is not None:
+        if not isinstance(members, list) or len(members) > CREW_MEMBERS_MAX or not all(
+                isinstance(member, dict) and set(member) == {"handle", "role"} and isinstance(member["handle"], str)
+                and CREW_HANDLE.fullmatch(member["handle"]) and member["role"] in CREW_ROLES for member in members):
+            raise web.HTTPBadRequest(text="Crew members are agent handles (claude-pro, codex-vps, …), each master or slave.")
+        if crew["role"] == "master" and any(member["role"] == "master" for member in members):
+            raise web.HTTPBadRequest(text="A crew has one master.")
+        unique = {member["handle"]: member["role"] for member in members}
+        if unique:
+            canonical["members"] = [{"handle": handle, "role": role} for handle, role in sorted(unique.items())]
+    return canonical
 
 
-def crew_prompt(tool, crew):
-    """The first message of a crew member, new or restored: the crew skill (Agents/skills/crew) catches up and listens."""
+def crew_prompt(tool, crew, home):
+    """The first message of a crew member, new or restored: the crew skill (Agents/skills/crew) catches up and listens.
+
+    It carries the member's own handle and, when Terminal named them, the other members."""
+    handle = agent_handle(tool, home)
+    others = ", ".join(f"{member['handle']} {member['role']}" for member in crew.get("members", ()) if member["handle"] != handle)
     if tool == "claude":
-        return f"/crew {crew['role']} {crew['board']}"
-    return f"Use the crew skill: you are the crew {crew['role']} on the {crew['board']} board. Catch up, then listen."
+        return f"/crew {crew['role']} {crew['board']} as {handle}" + (f" with {others}" if others else "")
+    return (f"Use the crew skill: you are the crew {crew['role']} on the {crew['board']} board, as {handle}."
+            + (f" The other members: {others}." if others else "") + " Catch up, then listen.")
+
+
+def crew_leave_prompt(board):
+    """Tells a member it left the crew: it stops listening and takes no more crew cards."""
+    return (f"Leave the crew on the {board} board: stop listening to it and take no more crew cards. "
+            "Finish or hand back the card you hold.")
 
 
 def launch_command(choice, search_path, home):
@@ -236,7 +283,7 @@ def launch_command(choice, search_path, home):
     words += agent.permissions.get(permissions, ())
     record = {"tool": tool, "model": model, "permissions": permissions, "account": account}
     if crew:
-        words.append(crew_prompt(tool, crew))
+        words.append(crew_prompt(tool, crew, home))
         record["crew"] = crew
     return json.dumps(record, sort_keys=True), shell_command(words)
 
@@ -265,5 +312,5 @@ def claude_resume_command(session_id, account, model, permissions, home, crew=No
     # A crew member resumes on duty: the same first message catches up and starts listening again.
     crew = crew_choice("claude", crew) if crew else None
     if crew:
-        words.append(crew_prompt("claude", crew))
+        words.append(crew_prompt("claude", crew, home))
     return shell_command(words)

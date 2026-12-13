@@ -207,23 +207,53 @@ class AgentLaunchTests(unittest.TestCase):
 
 
     def test_a_crew_member_starts_and_resumes_on_duty(self):
+        (self.home / ".config" / "gitkittie").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config" / "gitkittie" / "device").write_text("pro\n")
         record, command = agent_launch.launch_command(
             {"tool": "claude", "crew": {"role": "slave", "board": " Bronto Bay "}}, str(self.tools), self.home)
         self.assertEqual(json.loads(record)["crew"], {"role": "slave", "board": "Bronto Bay"})
-        self.assertEqual(command[4], "claude '/crew slave Bronto Bay'; exec /bin/zsh -l")
+        self.assertEqual(command[4], "claude '/crew slave Bronto Bay as claude-pro'; exec /bin/zsh -l")
         # An ordinary agent's record keeps its old shape.
         self.assertNotIn("crew", json.loads(agent_launch.launch_command({"tool": "claude"}, str(self.tools), self.home)[0]))
         self.account(".claude", {"oauthAccount": {}}, beside=True)
         resumed = agent_launch.claude_resume_command("0123abcd-0123-4567-89ab-0123456789ab", ".claude", None, "auto",
                                                      self.home, {"role": "master", "board": "Bronto Bay"})
         self.assertTrue(resumed[4].startswith("env -u CLAUDE_CONFIG_DIR claude --resume 0123abcd-0123-4567-89ab-0123456789ab "
-                                              "--permission-mode auto '/crew master Bronto Bay';"), resumed[4])
-        self.assertIn("crew slave on the Arvik board", agent_launch.crew_prompt("codex", {"role": "slave", "board": "Arvik"}))
+                                              "--permission-mode auto '/crew master Bronto Bay as claude-pro';"), resumed[4])
+        self.assertEqual(agent_launch.crew_prompt("codex", {"role": "slave", "board": "Arvik"}, self.home),
+                         "Use the crew skill: you are the crew slave on the Arvik board, as codex-pro. Catch up, then listen.")
         for crew in ({"role": "boss", "board": "X"}, {"role": "slave"}, {"role": "slave", "board": ""},
                      {"role": "slave", "board": "-x"}, {"role": "slave", "board": "a\nb"},
-                     {"role": "slave", "board": "B", "extra": 1}, "slave"):
+                     {"role": "slave", "board": "B", "extra": 1}, "slave",
+                     {"role": "slave", "board": "B", "members": [{"handle": "sh -c x", "role": "slave"}]},
+                     {"role": "slave", "board": "B", "members": [{"handle": "codex-vps", "role": "boss"}]},
+                     {"role": "master", "board": "B", "members": [{"handle": "codex-vps", "role": "master"}]},
+                     {"role": "slave", "board": "B", "members": "codex-vps"}):
             with self.subTest(crew), self.assertRaises(web.HTTPBadRequest):
                 self.command(crew=crew)
+
+    def test_a_crew_member_is_told_who_else_is_in_the_crew(self):
+        (self.home / ".config" / "gitkittie").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config" / "gitkittie" / "device").write_text("pro")
+        crew = agent_launch.crew_choice("claude", {"role": "master", "board": "Bronto", "members": [
+            {"handle": "codex-vps", "role": "slave"}, {"handle": "claude-air", "role": "slave"},
+            {"handle": "claude-pro", "role": "slave"}]})
+        self.assertEqual(crew["members"][0], {"handle": "claude-air", "role": "slave"})
+        # Its own handle is left out of "with".
+        self.assertEqual(agent_launch.crew_prompt("claude", crew, self.home),
+                         "/crew master Bronto as claude-pro with claude-air slave, codex-vps slave")
+        self.assertIn("The other members: claude-air slave, claude-pro slave, codex-vps slave.",
+                      agent_launch.crew_prompt("codex", crew, self.home))
+
+    def test_the_device_name_comes_from_its_file_or_the_host_name(self):
+        self.assertTrue(agent_launch.DEVICE.fullmatch(agent_launch.device_name(self.home)))
+        (self.home / ".config" / "gitkittie").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config" / "gitkittie" / "device").write_text("VPS\n")
+        self.assertEqual(agent_launch.device_name(self.home), "vps")
+        self.assertEqual(agent_launch.agent_handle("codex", self.home), "codex-vps")
+        self.assertIsNone(agent_launch.agent_handle("aider", self.home))
+        (self.home / ".config" / "gitkittie" / "device").write_text("../etc")
+        self.assertNotEqual(agent_launch.device_name(self.home), "../etc")
 
 
 class ClaudeSubagentReportTests(unittest.TestCase):
@@ -1418,6 +1448,46 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
                 bypass = await self.client.post(route, params=key, headers=self.headers("a"), json={"permission": "bypass"})
                 self.assertEqual(bypass.status, 409)
                 self.assertIn("not part of this session's Shift+Tab cycle", await bypass.text())
+
+    async def test_a_running_agent_joins_and_leaves_a_crew(self):
+        self.tmux("new-session", "-d", "-x", "160", "-y", "20", "-s", "crew agent", "cat")
+        for _ in range(100):
+            command = self.tmux("display-message", "-p", "-t", "crew agent", "#{pane_current_command}")
+            if command == "cat":
+                break
+            await asyncio.sleep(0.05)
+        route = "/v1/session-crew"
+        with patch.dict("terminal_host.AGENT_COMMANDS", {command: "claude"}), \
+                patch("agent_launch.device_name", return_value="pro"):
+            listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
+            target = next(item for item in listing["sessions"] if item["name"] == "crew agent")
+            key = {name: target[name] for name in ("socket", "id", "generation")}
+            crew = {"role": "master", "board": "Bronto", "members": [{"handle": "codex-vps", "role": "slave"}]}
+            for invalid in ({}, {"crew": crew, "leave": "Bronto"}, {"crew": {"role": "boss", "board": "B"}},
+                            {"leave": ""}, {"crew": crew, "extra": 1}):
+                refused = await self.client.post(route, params=key, headers=self.headers("a"), json=invalid)
+                self.assertEqual(refused.status, 400, (invalid, await refused.text()))
+            joined = await self.client.post(route, params=key, headers=self.headers("a"), json={"crew": crew})
+            self.assertEqual(joined.status, 200, await joined.text())
+            for _ in range(50):
+                if "/crew master Bronto as claude-pro with codex-vps slave" in self.tmux("capture-pane", "-p", "-t", "crew agent"):
+                    break
+                await asyncio.sleep(0.05)
+            self.assertIn("/crew master Bronto as claude-pro with codex-vps slave",
+                          self.tmux("capture-pane", "-p", "-t", "crew agent"))
+            # Another device holding input keeps the session to itself.
+            async with self.client.ws_connect("/v1/attach", params=key, headers=self.headers("b")) as peer:
+                await peer.send_json({"type": "take_control"})
+                await self.controller(peer, "iPhone")
+                busy = await self.client.post(route, params=key, headers=self.headers("a"), json={"leave": "Bronto"})
+                self.assertEqual(busy.status, 409, await busy.text())
+            left = await self.client.post(route, params=key, headers=self.headers("a"), json={"leave": "Bronto"})
+            self.assertEqual(left.status, 200, await left.text())
+            for _ in range(50):
+                if "Leave the crew on the Bronto board" in self.tmux("capture-pane", "-p", "-t", "crew agent"):
+                    break
+                await asyncio.sleep(0.05)
+            self.assertIn("Leave the crew on the Bronto board", self.tmux("capture-pane", "-p", "-t", "crew agent"))
 
     async def test_approval_answers_need_input_control_and_the_same_request_on_screen(self):
         import agent_approval

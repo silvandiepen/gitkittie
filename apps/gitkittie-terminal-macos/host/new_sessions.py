@@ -558,7 +558,7 @@ class NewSessions:
                 # A crew member resumes on duty (crew skill): its first message catches up and listens again.
                 crew = (json.loads(saved_agent).get("crew") if saved_agent else None)
                 if crew:
-                    words = [*words, agent_launch.crew_prompt("codex", agent_launch.crew_choice("codex", crew))]
+                    words = [*words, agent_launch.crew_prompt("codex", agent_launch.crew_choice("codex", crew), self.home)]
                 if words:
                     agent = saved_agent
                     command = ["/bin/sh", "-c", CODEX_MOVE_SCRIPT, "resume-codex", tmux_arguments.literal(path),
@@ -688,6 +688,20 @@ class NewSessions:
         with self.db:
             self.db.execute("UPDATE new_sessions SET agent = ? WHERE id = ? AND login IS NULL",
                             (json.dumps(record, sort_keys=True), backend_name.removeprefix("gitkittie-")))
+
+    def remember_crew(self, backend_name, tool, crew):
+        """Record (or with None, drop) a managed session's crew role, so a restore resumes it on duty or not at all."""
+        record = self.agent_choice(backend_name)
+        if record is None or record.get("tool") != tool:
+            return False
+        if crew is None:
+            record.pop("crew", None)
+        else:
+            record["crew"] = crew
+        with self.db:
+            self.db.execute("UPDATE new_sessions SET agent = ? WHERE id = ? AND login IS NULL",
+                            (json.dumps(record, sort_keys=True), backend_name.removeprefix("gitkittie-")))
+        return True
 
     @staticmethod
     def codex_words(agent):
