@@ -1,3 +1,4 @@
+#if canImport(Network)
 import Foundation
 import Network
 import Observation
@@ -112,3 +113,4 @@ public final class FolderServerBrowser {
         return byName.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 }
+#endif

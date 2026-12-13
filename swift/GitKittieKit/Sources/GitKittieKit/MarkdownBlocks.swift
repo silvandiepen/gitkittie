@@ -234,8 +234,13 @@ public enum MarkdownBlocks {
     /// Inline Markdown (bold, emphasis, code, links) parsed as the views draw it. Falls back
     /// to the text itself when it is not valid Markdown.
     public static func inline(_ text: String) -> AttributedString {
+        #if canImport(Darwin)
         (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(text)
+        #else
+        // Foundation on Linux has no Markdown parser: the text as it is.
+        AttributedString(text)
+        #endif
     }
 
     /// The words a reader sees for these blocks, one block per line: what is left of the

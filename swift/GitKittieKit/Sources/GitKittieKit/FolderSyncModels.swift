@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 // Git-free folder sync model types, shared by GitFolder (and reusable elsewhere).
 //

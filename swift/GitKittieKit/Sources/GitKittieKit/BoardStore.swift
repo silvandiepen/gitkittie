@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
 import CoreFoundation
+#endif
 import Yams
 
 /// Parsing board configuration and cards from markdown/YAML, and assembling a

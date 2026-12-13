@@ -1,3 +1,4 @@
+#if canImport(AuthenticationServices)
 import AuthenticationServices
 import Foundation
 #if os(macOS)
@@ -37,3 +38,4 @@ public final class WebSignInSession: NSObject, ASWebAuthenticationPresentationCo
         #endif
     }
 }
+#endif

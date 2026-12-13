@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// A newer version this device can install, and where to get it.
 public struct UpdateOffer: Equatable, Sendable {

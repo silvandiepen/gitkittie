@@ -233,6 +233,17 @@ extension GitPontFileSource: BatchWritable {
         return true
     }
 
+    /// Writes and deletes in one commit: the outbox's batches.
+    func commitChanges(writes: [String: Data], deletes: [String], message: String) async throws -> Bool {
+        guard provider.capabilities.contains(.batchCommit), !writes.isEmpty || !deletes.isEmpty else { return false }
+        let operations: [GitFileOperation] = writes.sorted { $0.key < $1.key }.map { .write(full($0.key), $0.value) }
+            + deletes.sorted().map { .delete(full($0)) }
+        let commit = GitMultiFileCommit(repository: repository, branch: ref, message: message, operations: operations)
+        _ = try await described("\(operations.count) files", "save") { try await provider.commitFiles(commit, context: context) }
+        await didWrite(Array(writes.keys) + deletes)
+        return true
+    }
+
     func deleteFiles(_ paths: [String], message: String) async throws -> Bool {
         guard provider.capabilities.contains(.batchCommit), !paths.isEmpty else { return false }
         let commit = GitMultiFileCommit(
@@ -256,7 +267,7 @@ extension GitPontFileSource {
     /// "GitPontError error 7". Say what failed and on which file instead.
     static func readable(_ error: Error, path: String, action: String) -> Error {
         // Keep the provider error typed: the outbox and read cache use its reset time.
-        if let providerError = error as? GitPontError, case .rateLimited = providerError { return error }
+        if let providerError = error as? GitPontError, Outbox.isConnectivity(providerError) { return error }
         guard let error = error as? GitPontError else { return error }
         let what = "Could not \(action) \(path.isEmpty ? "the repository root" : path)"
         let why: String
@@ -281,15 +292,18 @@ extension GitPontFileSource {
             why = "\(error)"
         }
         if case .conflict = error { return BoardSourceError(message: "\(what): \(why)", isConflict: true) }
-        return BoardSourceError(message: "\(what): \(why)")
+        if case .notFound = error { return BoardSourceError(message: "\(what): \(why)", isNotFound: true) }
+        return BoardSourceError(message: "\(what): \(why)", haltsBoardLoad: error.haltsBoardLoad)
     }
 }
 
 /// A board-source failure with text a person can act on.
-struct BoardSourceError: LocalizedError {
+struct BoardSourceError: LocalizedError, BoardLoadHaltingError {
     let message: String
     /// The file changed on the server between reading it and writing it.
     var isConflict = false
+    var isNotFound = false
+    var haltsBoardLoad = false
     var errorDescription: String? { message }
 }
 
@@ -297,7 +311,14 @@ struct BoardSourceError: LocalizedError {
 /// other git-pont error while listing still reads as an empty folder.
 extension GitPontError: @retroactive BoardLoadHaltingError {
     public var haltsBoardLoad: Bool {
-        if case .rateLimited = self { return true }
-        return false
+        switch self {
+        case .rateLimited, .providerUnavailable, .authenticationRequired, .authenticationFailed, .permissionDenied:
+            return true
+        default: return false
+        }
     }
+}
+
+extension URLError: @retroactive BoardLoadHaltingError {
+    public var haltsBoardLoad: Bool { Outbox.isConnectivity(self) }
 }

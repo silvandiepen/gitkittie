@@ -28,9 +28,30 @@ struct NotificationSettingsSheet: View {
                     SettingsDivider()
                     SettingsToggleRow(icon: "arrow.left.arrow.right", tint: .blue, title: "New and moved tasks",
                                       detail: "Changes on a board since you last opened it.", isOn: $model.notifiesBoardChanges)
-                    SettingsDivider()
-                    SettingsToggleRow(icon: "app.badge.fill", tint: .red, title: "Count on the Dock icon",
-                                      detail: "How many items are waiting for your review.", isOn: $model.badgesReviews)
+                }
+                .disabled(model.notificationsAllowed == false)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Dock icon").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                SettingsPanel {
+                    SettingsRow(icon: "app.badge.fill", tint: .red, title: "Count on the Dock icon", detail: badgeDetail) {
+                        Picker("Count on the Dock icon", selection: $model.iconBadge) {
+                            ForEach(IconBadge.allCases) { Text($0.title).tag($0) }
+                        }
+                        .labelsHidden().fixedSize()
+                        .accessibilityIdentifier("iconBadgePicker")
+                    }
+                    if model.iconBadge == .status {
+                        SettingsDivider()
+                        SettingsRow(icon: "square.stack.3d.up.fill", tint: .purple, title: "Status",
+                                    detail: "On every board that has a lane with this name.") {
+                            Picker("Status", selection: $model.iconBadgeStatus) {
+                                ForEach(model.iconBadgeStatuses, id: \.self) { Text($0).tag(Optional($0)) }
+                            }
+                            .labelsHidden().fixedSize()
+                        }
+                    }
                 }
                 .disabled(model.notificationsAllowed == false)
             }
@@ -58,6 +79,16 @@ struct NotificationSettingsSheet: View {
         .task(id: scenePhase) {
             await model.refreshNotificationPermission()
             await model.registerForReviewPushes()
+        }
+    }
+
+    private var badgeDetail: String {
+        switch model.iconBadge {
+        case .reviews: return "Review requests waiting for you."
+        case .reviewItems: return "Files, questions and pages waiting for your review."
+        case .changedTasks: return "Tasks new or moved since you last opened their board."
+        case .status: return "Tasks in one status."
+        case .off: return "No number on the icon."
         }
     }
 

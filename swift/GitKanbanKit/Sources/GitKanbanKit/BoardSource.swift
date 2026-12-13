@@ -17,6 +17,13 @@ protocol WebLinkingSource: BoardFileSource {
     func webURL(forPath path: String) -> URL?
 }
 
+/// A source whose link to a file can depend on what the file is: a file offloaded to a bucket
+/// is not at the host's page for its path (only a small pointer is), so its link is the
+/// bucket's address.
+protocol ResolvingWebLinkingSource: WebLinkingSource {
+    func resolvedWebURL(forPath path: String) async -> URL?
+}
+
 /// A source that can change several files in one commit. A change that touches many
 /// tasks at once (merging members) is then one entry in the history, not one per task.
 protocol BatchWritable: BoardWritable {
@@ -28,11 +35,20 @@ protocol BatchWritable: BoardWritable {
     func writeFiles(_ files: [String: Data], message: String) async throws -> Bool
     /// Delete every path in one commit. Returns false without deleting when unsupported.
     func deleteFiles(_ paths: [String], message: String) async throws -> Bool
+    /// Write and delete files together in one commit (the outbox's batches). Returns false
+    /// without changing anything when this source cannot do that here.
+    func commitChanges(writes: [String: Data], deletes: [String], message: String) async throws -> Bool
 }
 
 extension BatchWritable {
     func writeFiles(_ files: [String: Data], message: String) async throws -> Bool { false }
     func deleteFiles(_ paths: [String], message: String) async throws -> Bool { false }
+    /// Sources that only batch one kind of change: writes alone, or deletes alone.
+    func commitChanges(writes: [String: Data], deletes: [String], message: String) async throws -> Bool {
+        if deletes.isEmpty { return try await writeFiles(writes, message: message) }
+        if writes.isEmpty { return try await deleteFiles(deletes, message: message) }
+        return false
+    }
 }
 
 extension GitPontFileSource: BoardWritable {}

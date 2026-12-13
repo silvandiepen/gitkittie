@@ -187,8 +187,8 @@ public enum RemoteBoardStore {
         // The root board config lives in the project's parent directory (e.g.
         // `Tasks/README.md` for a `Tasks/<project>` board), so a project that leaves
         // `lanes: []` inherits the parent board's lanes. Fall back to the repo root.
-        let rootConfig = await resolveRootConfig(source: source, projectFolder: folder)
-        let projectConfig = (try? await loadProjectConfig(source: source, dir: folder)) ?? ProjectConfig()
+        let rootConfig = try await resolveRootConfig(source: source, projectFolder: folder)
+        let projectConfig = try await configIfPresent { try await loadProjectConfig(source: source, dir: folder) } ?? ProjectConfig()
         let fallback = folder.split(separator: "/").last.map(String.init) ?? "Board"
         let name = projectConfig.project?.isEmpty == false ? projectConfig.project! : fallback
         let project = BoardProject(id: folder, name: name, folder: folder, config: projectConfig)
@@ -211,15 +211,15 @@ public enum RemoteBoardStore {
     /// Which card files sit in which lane, from directory listings alone (no card file is
     /// read). Cheap enough to run for every board on the home screen.
     public static func listing(source: BoardFileSource, folder: String) async throws -> BoardListing {
-        let rootConfig = await resolveRootConfig(source: source, projectFolder: folder)
+        let rootConfig = try await resolveRootConfig(source: source, projectFolder: folder)
         // nil when the README could not be read (offline, rate-limited, a slow host): then
         // the listing does not know the board's name, icon or colour, and says so.
-        let readConfig: ProjectConfig? = await {
-            guard let text = try? await source.readText(join(folder, "README.md")) else { return nil }
+        let readConfig: ProjectConfig? = try await configIfPresent {
+            let text = try await source.readText(join(folder, "README.md"))
             let (frontmatter, _) = BoardMarkdown.splitFrontmatter(text)
             guard let frontmatter else { return ProjectConfig() }
             return try? BoardStore.parseProjectConfig(yaml: frontmatter)
-        }()
+        }
         let projectConfig = readConfig ?? ProjectConfig()
         let lanes = resolveEffectiveConfig(rootConfig, projectConfig).lanes.filter { !$0.folder.isEmpty }
         var result = try await listing(source: source, folder: folder, lanes: lanes)
@@ -233,7 +233,7 @@ public enum RemoteBoardStore {
     /// A board's effective config (its own README over the root it inherits from) and
     /// name, read from the two READMEs alone.
     public static func loadEffectiveConfig(source: BoardFileSource, folder: String) async -> (name: String, config: EffectiveConfig) {
-        let rootConfig = await resolveRootConfig(source: source, projectFolder: folder)
+        let rootConfig = (try? await resolveRootConfig(source: source, projectFolder: folder)) ?? BoardConfig()
         let projectConfig = (try? await loadProjectConfig(source: source, dir: folder)) ?? ProjectConfig()
         let fallback = folder.split(separator: "/").last.map(String.init) ?? "Board"
         let name = projectConfig.project?.isEmpty == false ? projectConfig.project! : fallback
@@ -246,8 +246,8 @@ public enum RemoteBoardStore {
     public static func loadBoardShell(
         source: BoardFileSource, folder: String
     ) async throws -> (project: BoardProject, rootConfig: BoardConfig, board: LoadedBoard, listing: BoardListing) {
-        let rootConfig = await resolveRootConfig(source: source, projectFolder: folder)
-        let projectConfig = (try? await loadProjectConfig(source: source, dir: folder)) ?? ProjectConfig()
+        let rootConfig = try await resolveRootConfig(source: source, projectFolder: folder)
+        let projectConfig = try await configIfPresent { try await loadProjectConfig(source: source, dir: folder) } ?? ProjectConfig()
         let fallback = folder.split(separator: "/").last.map(String.init) ?? "Board"
         let name = projectConfig.project?.isEmpty == false ? projectConfig.project! : fallback
         let project = BoardProject(id: folder, name: name, folder: folder, config: projectConfig)
@@ -339,25 +339,24 @@ public enum RemoteBoardStore {
     /// none do, fall back to the immediate parent (then repo root). This lets a
     /// `Tasks/<project>` board inherit the lanes defined in `Tasks/README.md`, and a
     /// project at the repo root inherit the root README.
-    private static func resolveRootConfig(source: BoardFileSource, projectFolder: String) async -> BoardConfig {
+    private static func resolveRootConfig(source: BoardFileSource, projectFolder: String) async throws -> BoardConfig {
         var dir = parentDir(projectFolder)
+        var fallback: BoardConfig?
         while true {
-            if let config = try? await loadBoardConfig(source: source, dir: dir), !config.lanes.isEmpty {
-                return config
+            if let config = try await configIfPresent({ try await loadBoardConfig(source: source, dir: dir) }) {
+                if !config.lanes.isEmpty { return config }
+                if dir == parentDir(projectFolder) || (dir.isEmpty && fallback == nil) { fallback = config }
             }
             if dir.isEmpty { break }
             dir = parentDir(dir)
         }
-        // No ancestor defined lanes — use the immediate parent's config (vocab may still
-        // be inherited), falling back to the repo root.
-        let parent = parentDir(projectFolder)
-        if let config = try? await loadBoardConfig(source: source, dir: parent) {
-            return config
-        }
-        if let root = try? await loadBoardConfig(source: source, dir: "") {
-            return root
-        }
-        return BoardConfig()
+        return fallback ?? BoardConfig()
+    }
+
+    private static func configIfPresent<Config>(_ read: () async throws -> Config?) async throws -> Config? {
+        do { return try await read() }
+        catch let error as BoardLoadHaltingError where error.haltsBoardLoad { throw error }
+        catch { return nil }
     }
 
     /// The parent directory of a repo-relative path ("" for a top-level entry).
@@ -367,14 +366,14 @@ public enum RemoteBoardStore {
     }
 
     private static func loadBoardConfig(source: BoardFileSource, dir: String) async throws -> BoardConfig {
-        guard let text = try? await source.readText(join(dir, "README.md")) else { return BoardConfig() }
+        let text = try await source.readText(join(dir, "README.md"))
         let (frontmatter, _) = BoardMarkdown.splitFrontmatter(text)
         guard let frontmatter else { return BoardConfig() }
         return try BoardStore.parseBoardConfig(yaml: frontmatter)
     }
 
     private static func loadProjectConfig(source: BoardFileSource, dir: String) async throws -> ProjectConfig {
-        guard let text = try? await source.readText(join(dir, "README.md")) else { return ProjectConfig() }
+        let text = try await source.readText(join(dir, "README.md"))
         let (frontmatter, _) = BoardMarkdown.splitFrontmatter(text)
         guard let frontmatter else { return ProjectConfig() }
         return try BoardStore.parseProjectConfig(yaml: frontmatter)

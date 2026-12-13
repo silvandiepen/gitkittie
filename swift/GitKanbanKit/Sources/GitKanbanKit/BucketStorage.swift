@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import GitKittieKit
 
 /// What a repository says about where its big files go: an S3-compatible bucket (Cloudflare
@@ -150,7 +153,7 @@ actor BucketConfigCache {
 /// - A repository without storage settings, or a device without the bucket's keys, writes
 ///   files to the repository as before. Nothing is lost; it just is not offloaded.
 /// - Reading tries the repository first, so files from before the bucket still open.
-struct BucketSource: BatchWritable, BulkTextSource, WebLinkingSource, TreeListingSource {
+struct BucketSource: BatchWritable, BulkTextSource, ResolvingWebLinkingSource, TreeListingSource {
     let base: any BoardWritable
     let repoKey: String
     /// The keys this device holds for a bucket, nil when it has none.
@@ -284,6 +287,16 @@ struct BucketSource: BatchWritable, BulkTextSource, WebLinkingSource, TreeListin
 
     func webURL(forPath path: String) -> URL? { (base as? any WebLinkingSource)?.webURL(forPath: path) }
 
+    /// The link to a file: for one that went to the bucket, its public address (the host
+    /// only has the pointer, which names the object but has no page of its own). A file
+    /// without a public address has no link to give.
+    func resolvedWebURL(forPath path: String) async -> URL? {
+        guard Self.offloads(path), let text = try? await base.readText(path + BucketPointer.suffix),
+              let pointer = BucketPointer.decode(text) else { return webURL(forPath: path) }
+        if let url = pointer.url.flatMap(URL.init(string:)) { return url }
+        return await config()?.publicURL(forKey: pointer.key)
+    }
+
     // MARK: Writing
 
     func write(path: String, text: String, message: String) async throws {
@@ -299,6 +312,12 @@ struct BucketSource: BatchWritable, BulkTextSource, WebLinkingSource, TreeListin
         guard files.keys.allSatisfy({ !Self.offloads($0) }) else { return false }
         guard let batch = base as? any BatchWritable else { return false }
         return try await batch.writeFiles(files, message: message)
+    }
+
+    func commitChanges(writes: [String: Data], deletes: [String], message: String) async throws -> Bool {
+        guard writes.keys.allSatisfy({ !Self.offloads($0) }), deletes.allSatisfy({ !Self.offloads($0) }) else { return false }
+        guard let batch = base as? any BatchWritable else { return false }
+        return try await batch.commitChanges(writes: writes, deletes: deletes, message: message)
     }
 
     func deleteFiles(_ paths: [String], message: String) async throws -> Bool {

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import GitKittieKit
 #if canImport(CoreServices)
 import CoreServices
@@ -359,6 +362,10 @@ struct ServerFolderSource: VersionedBoardSource, AssetLinkingSource, ChangeObser
 
     /// Server-sent `change` events, reconnecting with backoff until the consumer stops.
     func changes() -> AsyncStream<[String]> {
+        #if !canImport(Darwin)
+        // Foundation on Linux cannot stream a response: no live changes, reads stay on demand.
+        return AsyncStream { $0.finish() }
+        #else
         let url = endpoint("events")
         let session = self.session
         return AsyncStream { continuation in
@@ -395,5 +402,6 @@ struct ServerFolderSource: VersionedBoardSource, AssetLinkingSource, ChangeObser
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+        #endif
     }
 }

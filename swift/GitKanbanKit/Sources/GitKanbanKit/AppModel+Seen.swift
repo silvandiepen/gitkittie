@@ -109,6 +109,7 @@ extension AppModel {
     func loadSeenState() {
         if let raw = defaults.string(forKey: "gitkanban.cardSort"), let sort = CardSort(rawValue: raw) { cardSort = sort }
         seenCards = Self.decodeDates(defaults.data(forKey: seenCardsKey))
+        seenUpdateIDs = Set(defaults.stringArray(forKey: Self.seenUpdatesKey) ?? [])
         seenBaselines = Self.decodeDates(defaults.data(forKey: seenBaselinesKey))
         if let data = defaults.data(forKey: boardSnapshotsKey),
            let saved = try? JSONDecoder().decode([String: [String: String]].self, from: data) {

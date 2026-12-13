@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import GitKittieKit
 
 // Live updates through the GitKanban relay (`apps/gitkanban-relay`).

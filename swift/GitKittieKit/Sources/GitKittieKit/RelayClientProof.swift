@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 /// How a GitKittie client (Tasks, GitFolder, ...) shows the live-updates relay

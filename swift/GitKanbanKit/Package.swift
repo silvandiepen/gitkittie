@@ -23,28 +23,45 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../GitKittieKit"),
-        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "master")
+        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "master"),
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"5.0.0")
     ],
     targets: [
         // The agent guide's prose is compiled into the binary (`PackageResources.AgentGuide_md`):
         // the `tasks` tool ships alone in Contents/Helpers, with no resource bundle beside it.
         .target(name: "TasksAgentTools", resources: [.embedInCode("AgentGuide.md")]),
+        // SQLite on Linux, where there is no SQLite3 module (the `tasks` tool on a server).
+        .systemLibrary(name: "CSQLite", path: "Sources/CSQLite", providers: [.apt(["libsqlite3-dev"])]),
         .target(name: "TasksCLIKit", dependencies: ["TasksAgentTools"]),
-        .executableTarget(name: "TasksCLI", dependencies: ["TasksCLIKit"]),
+        // On Linux there is no app to talk to: the tool links the app layer and runs the tools itself.
+        .executableTarget(name: "TasksCLI", dependencies: [
+            "TasksCLIKit",
+            .target(name: "GitKanbanKit", condition: .when(platforms: [.linux]))
+        ]),
         .target(
             name: "GitKanbanKit",
             dependencies: [
                 "GitKittieKit",
                 "TasksAgentTools",
+                .target(name: "CSQLite", condition: .when(platforms: [.linux])),
                 .product(name: "GitPontCore", package: "git-pont"),
                 .product(name: "GitPontKeychain", package: "git-pont"),
                 .product(name: "GitPontGitHub", package: "git-pont"),
-                .product(name: "GitPontGitLab", package: "git-pont")
+                .product(name: "GitPontGitLab", package: "git-pont"),
+                .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux]))
             ]
         ),
         .testTarget(
             name: "GitKanbanKitTests",
-            dependencies: ["GitKanbanKit", "GitKittieKit", "TasksAgentTools", "TasksCLIKit", .product(name: "GitPontCore", package: "git-pont"), .product(name: "GitPontGitHub", package: "git-pont")]
+            dependencies: [
+                "GitKanbanKit",
+                "GitKittieKit",
+                "TasksAgentTools",
+                "TasksCLIKit",
+                .product(name: "GitPontCore", package: "git-pont"),
+                .product(name: "GitPontGitHub", package: "git-pont"),
+                .product(name: "GitPontGitLab", package: "git-pont")
+            ]
         )
     ]
 )

@@ -213,7 +213,7 @@ extension AppModel {
     /// was announced, then looks: the inbox and the badge catch up, and nothing is told twice.
     public func didReceiveRemoteNotification(_ userInfo: [AnyHashable: Any]) async {
         if let review = PushedReview(userInfo: userInfo) { notePushAnnounced(review) }
-        await checkForNews()
+        await checkForNews(force: true)
     }
 
     /// A notification about one request was tapped: open that request.

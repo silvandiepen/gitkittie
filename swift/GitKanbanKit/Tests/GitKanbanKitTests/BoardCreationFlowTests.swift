@@ -74,6 +74,25 @@ private actor BoardCreationHTTPClient: HTTPClient {
         if request.method == "PATCH" && path.hasSuffix("/git/refs/heads/main") {
             return json(200, #"{"ref":"refs/heads/main","object":{"sha":"new-commit","type":"commit"}}"#)
         }
+        // The repository in one answer, and a file by the id that answer gave it.
+        if request.method == "GET" && path.contains("/git/trees/") {
+            var entries: [[String: Any]] = []
+            var folders = Set<String>()
+            for (file, text) in files.sorted(by: { $0.key < $1.key }) {
+                var parts = file.split(separator: "/").map(String.init)
+                parts.removeLast()
+                for end in parts.indices where folders.insert(parts[0...end].joined(separator: "/")).inserted {
+                    entries.append(["path": parts[0...end].joined(separator: "/"), "mode": "040000", "type": "tree", "sha": "tree-\(parts[0...end].joined(separator: "/"))"])
+                }
+                entries.append(["path": file, "mode": "100644", "type": "blob", "sha": "blob-\(file)", "size": text.utf8.count])
+            }
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: ["sha": "new-tree", "tree": entries, "truncated": false]))
+        }
+        if request.method == "GET" && path.contains("/git/blobs/") {
+            let id = String(path.split(separator: "/git/blobs/", maxSplits: 1).last ?? "")
+            guard let content = files.first(where: { "blob-\($0.key)" == id })?.value else { return json(404, "{}") }
+            return HTTPResponse(statusCode: 200, body: Data(content.utf8))
+        }
         if request.method == "GET" && path.contains("/contents/") {
             let relative = String(path.split(separator: "/contents/", maxSplits: 1).last ?? "")
             guard let content = files[relative] else { return json(200, "[]") }

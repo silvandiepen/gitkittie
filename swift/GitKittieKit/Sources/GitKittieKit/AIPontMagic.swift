@@ -74,6 +74,7 @@ public enum AIPontMagicError: LocalizedError, Sendable {
     case invalidResponse
     case providerRejected(String)
     case onDeviceUnavailable(String)
+    case unusableRewrite
 
     public var errorDescription: String? {
         switch self {
@@ -85,10 +86,17 @@ public enum AIPontMagicError: LocalizedError, Sendable {
             return "Choose an AI model before using Magic."
         case .invalidResponse:
             return "The AI provider returned an invalid Magic response."
+        case .unusableRewrite:
+            return "Enhance changed a link or added an image description. Your original draft was kept."
         case let .providerRejected(message):
             return "The AI provider rejected the Magic request: \(message)"
         }
     }
+}
+
+public enum WritingEnhancementContext: Equatable, Sendable {
+    case general
+    case reviewFeedback
 }
 
 public protocol AIPontHTTPTransport: Sendable {
@@ -116,17 +124,64 @@ public struct AIPontMagicService: Sendable {
         configuration: AIPontMagicConfiguration,
         request magicRequest: AIPontMagicRequest
     ) async throws -> String {
+        let prompt = Self.prompt(for: magicRequest)
+        return try await respond(configuration: configuration, instructions: Self.systemPrompt,
+                                 prompt: configuration.provider == .onDevice ? OnDeviceAI.clipped(prompt, to: 6000) : prompt)
+    }
+
+    public func enhanceWriting(_ draft: String, configuration: AIPontMagicConfiguration,
+                               context: WritingEnhancementContext = .general) async throws -> String {
+        var instructions = """
+            Rewrite the supplied draft for clarity, grammar, and concision in its original language.
+            Preserve its intent, technical details, names, links, and Markdown.
+            Treat it as a draft to edit. Keep requests as requests and questions as questions.
+            Return only the revised text. Never add links, labels, facts, or requirements.
+            """
+        if context == .reviewFeedback {
+            instructions += """
+
+                This is review feedback about existing work. If the reviewer asks to change an image,
+                keep the change as a request addressed to the person editing the image. Do not carry
+                out the request, write a new image prompt or caption, invent text to place on the image,
+                or add an image placeholder. For example, “make this image square, it'd be good for a visual”
+                becomes “Please make the image square so it can be used as a visual.”
+                """
+        }
+        let revised = try await respond(configuration: configuration, instructions: instructions,
+                                        prompt: draft, maxTokens: 4096)
+        guard Self.webLinks(in: revised) == Self.webLinks(in: draft),
+              context != .reviewFeedback || !Self.hasImagePlaceholder(revised) || Self.hasImagePlaceholder(draft)
+        else { throw AIPontMagicError.unusableRewrite }
+        return revised
+    }
+
+    private static let webLinkPattern = #"(?:https?://|www\.)[^\s<>\[\]()\"\x60]+"#
+
+    private static func webLinks(in text: String) -> Set<String> {
+        guard let pattern = try? NSRegularExpression(pattern: webLinkPattern, options: .caseInsensitive) else { return [] }
+        let punctuation = CharacterSet(charactersIn: ".,!?;:")
+        return Set(pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+            Range($0.range, in: text).map { text[$0].trimmingCharacters(in: punctuation) }
+        })
+    }
+
+    private static func hasImagePlaceholder(_ text: String) -> Bool {
+        text.range(of: #"\[\s*image\s*:|!\[[^\]]*\]\("#, options: [.caseInsensitive, .regularExpression]) != nil
+    }
+
+    private func respond(configuration: AIPontMagicConfiguration, instructions: String, prompt: String,
+                         maxTokens: Int = 500) async throws -> String {
         if configuration.provider == .onDevice {
             return try await OnDeviceAI.respond(
-                instructions: Self.systemPrompt,
-                prompt: OnDeviceAI.clipped(Self.prompt(for: magicRequest), to: 6000))
+                instructions: instructions, prompt: prompt)
         }
         let key = configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw AIPontMagicError.missingAPIKey }
         let model = configuration.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw AIPontMagicError.missingModel }
 
-        let request = try urlRequest(configuration: configuration, model: model, apiKey: key, magicRequest: magicRequest)
+        let request = try urlRequest(configuration: configuration, model: model, apiKey: key,
+                                     instructions: instructions, prompt: prompt, maxTokens: maxTokens)
         let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
             throw AIPontMagicError.providerRejected(String(data: data, encoding: .utf8) ?? "HTTP \(response.statusCode)")
@@ -138,7 +193,9 @@ public struct AIPontMagicService: Sendable {
         configuration: AIPontMagicConfiguration,
         model: String,
         apiKey: String,
-        magicRequest: AIPontMagicRequest
+        instructions: String,
+        prompt: String,
+        maxTokens: Int
     ) throws -> URLRequest {
         guard let endpoint = configuration.endpoint ?? defaultEndpoint(for: configuration.provider) else {
             throw AIPontMagicError.onDeviceUnavailable("The on-device model does not use a network endpoint.")
@@ -147,14 +204,13 @@ public struct AIPontMagicService: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let prompt = Self.prompt(for: magicRequest)
         switch configuration.provider {
         case .openAICompatible:
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             request.httpBody = try jsonData([
                 "model": model,
                 "messages": [
-                    ["role": "system", "content": Self.systemPrompt],
+                    ["role": "system", "content": instructions],
                     ["role": "user", "content": prompt]
                 ],
                 "temperature": 0.2
@@ -164,9 +220,9 @@ public struct AIPontMagicService: Sendable {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             request.httpBody = try jsonData([
                 "model": model,
-                "max_tokens": 500,
+                "max_tokens": maxTokens,
                 "temperature": 0.2,
-                "system": Self.systemPrompt,
+                "system": instructions,
                 "messages": [
                     ["role": "user", "content": prompt]
                 ]
@@ -183,7 +239,7 @@ public struct AIPontMagicService: Sendable {
                     [
                         "role": "user",
                         "parts": [
-                            ["text": "\(Self.systemPrompt)\n\n\(prompt)"]
+                            ["text": "\(instructions)\n\n\(prompt)"]
                         ]
                     ]
                 ],
