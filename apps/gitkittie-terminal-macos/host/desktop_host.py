@@ -16,6 +16,7 @@ import time
 
 import psutil
 
+from claude_usage import main as record_claude_usage
 from report_codex_activity import main as report_activity
 from terminal_host import main as run_host
 from terminal_pairing import PairingStore, SessionAccess, certificate_pin
@@ -178,6 +179,8 @@ def main():
         entry = [sys.executable] if runtime else [sys.executable, str(Path(__file__).resolve())]
         tmux = str(Path(runtime) / "bin" / "tmux") if runtime else "tmux"
         return report_activity(sys.argv[2:], entry_point=[*entry, "agent-activity"], tmux=tmux)
+    if sys.argv[1:2] == ["claude-statusline"]:
+        return record_claude_usage(sys.argv[2:])
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)

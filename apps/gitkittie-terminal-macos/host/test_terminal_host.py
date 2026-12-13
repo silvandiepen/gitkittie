@@ -24,9 +24,12 @@ from aiohttp import ClientSession, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 
 import agent_launch
+import agent_mode
 import job_sandbox
 from codex_runtime_activity import CodexLifecycle, reader_for
 import agent_setup
+import claude_usage
+import host_version
 import report_codex_activity
 from new_sessions import Project
 from report_codex_activity import update
@@ -201,6 +204,26 @@ class AgentLaunchTests(unittest.TestCase):
                 self.command(**choice)
         with self.assertRaises(web.HTTPConflict):
             agent_launch.launch_command({"tool": "codex"}, str(self.tools), self.home)
+
+
+    def test_a_crew_member_starts_and_resumes_on_duty(self):
+        record, command = agent_launch.launch_command(
+            {"tool": "claude", "crew": {"role": "slave", "board": " Bronto Bay "}}, str(self.tools), self.home)
+        self.assertEqual(json.loads(record)["crew"], {"role": "slave", "board": "Bronto Bay"})
+        self.assertEqual(command[4], "claude '/crew slave Bronto Bay'; exec /bin/zsh -l")
+        # An ordinary agent's record keeps its old shape.
+        self.assertNotIn("crew", json.loads(agent_launch.launch_command({"tool": "claude"}, str(self.tools), self.home)[0]))
+        self.account(".claude", {"oauthAccount": {}}, beside=True)
+        resumed = agent_launch.claude_resume_command("0123abcd-0123-4567-89ab-0123456789ab", ".claude", None, "auto",
+                                                     self.home, {"role": "master", "board": "Bronto Bay"})
+        self.assertTrue(resumed[4].startswith("env -u CLAUDE_CONFIG_DIR claude --resume 0123abcd-0123-4567-89ab-0123456789ab "
+                                              "--permission-mode auto '/crew master Bronto Bay';"), resumed[4])
+        self.assertIn("crew slave on the Arvik board", agent_launch.crew_prompt("codex", {"role": "slave", "board": "Arvik"}))
+        for crew in ({"role": "boss", "board": "X"}, {"role": "slave"}, {"role": "slave", "board": ""},
+                     {"role": "slave", "board": "-x"}, {"role": "slave", "board": "a\nb"},
+                     {"role": "slave", "board": "B", "extra": 1}, "slave"):
+            with self.subTest(crew), self.assertRaises(web.HTTPBadRequest):
+                self.command(crew=crew)
 
 
 class ClaudeSubagentReportTests(unittest.TestCase):
@@ -469,7 +492,7 @@ class AgentSetupTests(unittest.TestCase):
         setup = agent_setup.AgentSetup()
         agents, info = setup.snapshot(str(tools), self.home)
         self.assertEqual(agents[0]["accounts"], [{"id": ".claude-work", "name": "Work (Work)",
-                                                  "hooks": False, "instructions": False}])
+                                                  "hooks": False, "instructions": False, "usage": False}])
         (self.folder / "CLAUDE.md").write_text("~/Projects/Agents")
         self.assertIs(setup.snapshot(str(tools), self.home)[0], agents)
         refreshed, _ = setup.apply("claude", ".claude-work", "hooks", str(tools), self.home, "/bin/tmux")
@@ -494,6 +517,8 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         prompt = "gitkittie-ready$"
         self.tmux("new-session", "-d", "-e", f"PS1={prompt}", "-s", "before pairing", "/bin/sh", "-i")
         self.addCleanup(self.tmux, "kill-server")
+        # Tests that start a session through the host leave a server on the project socket.
+        self.addCleanup(subprocess.run, ["tmux", "-S", str(self.project_socket), "kill-server"], capture_output=True)
         for _ in range(100):
             if self.tmux("capture-pane", "-p", "-t", "before pairing").rstrip().endswith(prompt):
                 break
@@ -685,6 +710,28 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(page["more"])
             async with await fetch(after=str(page["end"])) as response:
                 self.assertEqual((await response.json())["messages"], [])
+            async with await fetch(live="1") as response:  # the live state rides along when asked for
+                live = (await response.json())["live"]
+            self.assertEqual((live["turn_open"], live["calls"]), (True, []))
+            async with await fetch() as response:
+                self.assertNotIn("live", await response.json())
+            started = time.monotonic()
+            async with await fetch(after=str(page["end"]), wait="1") as response:  # nothing new: held, then empty
+                self.assertEqual((await response.json())["messages"], [])
+            self.assertGreaterEqual(time.monotonic() - started, 0.9)
+
+            async def append_soon():
+                await asyncio.sleep(0.3)
+                with open(transcript, "a") as stream:
+                    stream.write(json.dumps({"type": "assistant", "uuid": "late",
+                                             "message": {"content": [{"type": "text", "text": "arrived"}]}}) + "\n")
+            writer = asyncio.ensure_future(append_soon())
+            started = time.monotonic()
+            async with await fetch(after=str(page["end"]), wait="20") as response:  # answered as the line lands
+                self.assertEqual([m["text"] for m in (await response.json())["messages"]], ["arrived"])
+            await writer
+            self.assertLess(time.monotonic() - started, 5)
+            transcript.write_text("\n".join(lines) + "\n")
             async with await fetch(limit="2") as response:
                 small = await response.json()
             self.assertEqual(len(small["messages"]), 2)
@@ -1017,6 +1064,32 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inventory["may_edit_appearance"], allowed)
             self.assertEqual(inventory["sessions"][0]["name"], "before pairing")
 
+    async def test_sidebar_layout_is_shared_between_devices_and_only_controllers_arrange_it(self):
+        route = "/v1/sidebar-layout"
+        async with self.client.get("/v1/sessions", headers=self.headers("a")) as response:
+            empty = (await response.json())["sidebar"]
+        self.assertEqual((empty["revision"], empty["folders"], empty["may_edit"]), (0, [], True))
+        folder = {"id": "F1", "name": "Work", "color": "teal"}
+        body = {"base_revision": 0, "folders": [folder], "membership": {"restore:x": "F1"}, "order": [["folder", "F1"]]}
+        self.assertEqual((await self.client.put(route, headers=self.headers("c"), json=body)).status, 403)
+        saved = await self.client.put(route, headers=self.headers("a"), json=body)
+        self.assertEqual(saved.status, 200, await saved.text())
+        self.assertEqual((await saved.json())["revision"], 1)
+        stale = await self.client.put(route, headers=self.headers("b"), json={**body, "folders": []})
+        self.assertEqual(stale.status, 409)
+        self.assertEqual((await stale.json())["folders"], [folder])
+        self.assertEqual((await self.client.put(route, headers=self.headers("b"),
+                                                json={**body, "base_revision": 1, "folders": [{"id": "x", "name": ""}]})).status, 400)
+        await self.client.close()
+        await self.start_host()
+        for token, may_edit in (("b", True), ("c", False)):
+            async with self.client.get("/v1/sessions", headers=self.headers(token)) as response:
+                sidebar = (await response.json())["sidebar"]
+            self.assertEqual((sidebar["revision"], sidebar["folders"], sidebar["membership"], sidebar["may_edit"]),
+                             (1, [folder], {"restore:x": "F1"}, may_edit))
+            got = await self.client.get(route, headers=self.headers(token))
+            self.assertEqual((await got.json())["revision"], 1)
+
     async def test_agent_setup_is_for_administrators_and_updates_only_the_chosen_account(self):
         home = self.root / "home"
         work, other = home / ".claude-work", home / ".claude-other"
@@ -1052,7 +1125,8 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.post(route, headers=self.headers("d"), json=request) as response:
             self.assertEqual(response.status, 200, await response.text())
             account = (await response.json())["agents"][0]["accounts"][1]
-        self.assertEqual(account, {"id": ".claude-work", "name": "Work (work)", "hooks": True, "instructions": False})
+        self.assertEqual(account, {"id": ".claude-work", "name": "Work (work)", "hooks": True, "instructions": False,
+                                   "usage": False})
         async with self.client.post(route, headers=self.headers("d"), json={**request, "action": "instructions"}) as response:
             self.assertEqual(response.status, 200, await response.text())
             body = await response.json()
@@ -1306,7 +1380,155 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         self.assertFalse(path.exists())
 
+    async def test_agent_mode_change_needs_input_control_and_reports_the_confirmed_state(self):
+        from test_agent_mode import FAKE_AGENT
+        script = self.root / "fake-claude.py"
+        script.write_text(FAKE_AGENT)
+        self.tmux("new-session", "-d", "-x", "100", "-y", "20", "-s", "fake claude", sys.executable, str(script))
+        listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
+        target = next(item for item in listing["sessions"] if item["name"] == "fake claude")
+        key = {name: target[name] for name in ("socket", "id", "generation")}
+        command = self.tmux("display-message", "-p", "-t", "fake claude", "#{pane_current_command}")
+        route = "/v1/session-agent-mode"
+        self.host.mode_timing = agent_mode.Timing(settle=0.05, redraw=3, poll=0.02)
+        with patch.dict("terminal_host.AGENT_COMMANDS", {command: "claude"}):
+            for _ in range(100):
+                if "manual mode" in self.tmux("capture-pane", "-p", "-t", "fake claude"):
+                    break
+                await asyncio.sleep(0.05)
+            denied = await self.client.post(route, params=key, headers=self.headers("a"), json={"permission": "plan"})
+            self.assertEqual(denied.status, 403)
+            async with self.client.ws_connect("/v1/attach", params=key, headers=self.headers("a")) as peer:
+                await peer.send_json({"type": "take_control"})
+                self.assertTrue((await self.controller(peer, "Mac"))["you_control"])
+                other = await self.client.post(route, params=key, headers=self.headers("b"), json={"permission": "plan"})
+                self.assertEqual(other.status, 403)
+                for invalid in ({}, {"permission": "yolo"}, {"permission": "plan", "extra": 1}, {"model": "no such model"}):
+                    refused = await self.client.post(route, params=key, headers=self.headers("a"), json=invalid)
+                    self.assertEqual(refused.status, 400, invalid)
+                changed = await self.client.post(route, params=key, headers=self.headers("a"), json={"permission": "plan"})
+                self.assertEqual(changed.status, 200, await changed.text())
+                body = await changed.json()
+                self.assertEqual(body["changed"], {"permission": "plan"})
+                self.assertEqual((body["session"]["agent_permission"], body["session"]["agent_permission_source"]),
+                                 ("plan", "screen"))
+                self.assertEqual(body["session"]["agent_model_label"], "Opus 5.5")
+                self.assertIn("plan mode on", self.tmux("capture-pane", "-p", "-t", "fake claude"))
+                # The bypass mode is not in this agent's cycle: the host says so and leaves the mode as it was.
+                bypass = await self.client.post(route, params=key, headers=self.headers("a"), json={"permission": "bypass"})
+                self.assertEqual(bypass.status, 409)
+                self.assertIn("not part of this session's Shift+Tab cycle", await bypass.text())
+
+    async def test_approval_answers_need_input_control_and_the_same_request_on_screen(self):
+        import agent_approval
+        from test_agent_approval import FAKE_CLAUDE, FIXTURES
+        script = self.root / "fake-approval.py"
+        script.write_text(FAKE_CLAUDE)
+        self.tmux("new-session", "-d", "-x", "120", "-y", "40", "-s", "fake approval",
+                  sys.executable, str(script), str(FIXTURES / "claude-bash.txt"))
+        # Attaching a viewer must not re-wrap the fake agent's fixed screen; real agents redraw themselves.
+        self.tmux("set-option", "-w", "-t", "fake approval", "window-size", "manual")
+        command = self.tmux("display-message", "-p", "-t", "fake approval", "#{pane_current_command}")
+        route = "/v1/session-approval"
+        self.host.mode_timing = agent_mode.Timing(settle=0.05, redraw=3, poll=0.02)
+        with patch.dict("terminal_host.AGENT_COMMANDS", {command: "claude"}):
+            for _ in range(100):
+                if "Do you want" in self.tmux("capture-pane", "-p", "-t", "fake approval"):
+                    break
+                await asyncio.sleep(0.05)
+            listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
+            target = next(item for item in listing["sessions"] if item["name"] == "fake approval")
+            key = {name: target[name] for name in ("socket", "id", "generation")}
+            request = target["pending_approval"]
+            self.assertEqual((request["agent"], request["tool"]), ("claude", "Bash"))
+            self.assertEqual(request["detail"], "mkdir -p out && echo hello > out/a.txt")
+            self.assertEqual([choice["kind"] for choice in request["choices"]], ["allow", "allow_always", "deny"])
+            answer = {"approval_id": request["id"], "choice": "1"}
+            denied = await self.client.post(route, params=key, headers=self.headers("a"), json=answer)
+            self.assertEqual(denied.status, 403)
+            async with self.client.ws_connect("/v1/attach", params=key, headers=self.headers("a")) as peer:
+                await peer.send_json({"type": "take_control"})
+                self.assertTrue((await self.controller(peer, "Mac"))["you_control"])
+                other = await self.client.post(route, params=key, headers=self.headers("b"), json=answer)
+                self.assertEqual(other.status, 403)
+                for invalid in ({}, {"approval_id": request["id"]}, {**answer, "extra": 1}, {**answer, "choice": "0"},
+                                {**answer, "approval_id": "not-an-id"}, {**answer, "choice": 1}):
+                    refused = await self.client.post(route, params=key, headers=self.headers("a"), json=invalid)
+                    self.assertEqual(refused.status, 400, invalid)
+                # A note belongs to a denial only.
+                refused = await self.client.post(route, params=key, headers=self.headers("a"), json={**answer, "note": "hi"})
+                self.assertEqual(refused.status, 400, await refused.text())
+                # A request the user did not see is refused, and the dialog is untouched.
+                stale = await self.client.post(route, params=key, headers=self.headers("a"),
+                                               json={**answer, "approval_id": "0" * 16})
+                self.assertEqual(stale.status, 409)
+                self.assertIn("no longer on the screen", await stale.text())
+                self.assertIn("Do you want", self.tmux("capture-pane", "-p", "-t", "fake approval"))
+                unoffered = await self.client.post(route, params=key, headers=self.headers("a"), json={**answer, "choice": "3"})
+                self.assertEqual(unoffered.status, 400)
+                done = await self.client.post(route, params=key, headers=self.headers("a"),
+                                              json={"approval_id": request["id"], "choice": "4", "note": "use ls instead"})
+                self.assertEqual(done.status, 200, await done.text())
+                body = await done.json()
+                self.assertIsNone(body["session"]["pending_approval"])
+                self.assertIn("answered with note: use ls instead", self.tmux("capture-pane", "-p", "-t", "fake approval"))
+                again = await self.client.post(route, params=key, headers=self.headers("a"), json=answer)
+                self.assertEqual(again.status, 409)
+
+    async def test_question_answers_open_the_panel_and_need_input_control(self):
+        import agent_question
+        from test_agent_question import FAKE_CODEX, FIXTURES
+        script = self.root / "fake-codex.py"
+        script.write_text(FAKE_CODEX)
+        self.tmux("new-session", "-d", "-x", "120", "-y", "40", "-s", "fake questions",
+                  sys.executable, str(script), str(FIXTURES))
+        self.tmux("set-option", "-w", "-t", "fake questions", "window-size", "manual")
+        command = self.tmux("display-message", "-p", "-t", "fake questions", "#{pane_current_command}")
+        route = "/v1/session-questions"
+        self.host.mode_timing = agent_mode.Timing(settle=0.05, redraw=3, poll=0.02)
+        with patch.dict("terminal_host.AGENT_COMMANDS", {command: "codex"}):
+            for _ in range(100):
+                if "to answer" in self.tmux("capture-pane", "-p", "-t", "fake questions"):
+                    break
+                await asyncio.sleep(0.05)
+            async def listed():
+                listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
+                return next(item for item in listing["sessions"] if item["name"] == "fake questions")
+            target = await listed()
+            key = {name: target[name] for name in ("socket", "id", "generation")}
+            pending = target["pending_questions"]
+            self.assertEqual((pending["agent"], pending["panel"], pending["count"]), ("codex", "closed", 2))
+            body = {"pending_id": pending["id"], "action": "open"}
+            self.assertEqual((await self.client.post(route, params=key, headers=self.headers("a"), json=body)).status, 403)
+            async with self.client.ws_connect("/v1/attach", params=key, headers=self.headers("a")) as peer:
+                await peer.send_json({"type": "take_control"})
+                self.assertTrue((await self.controller(peer, "Mac"))["you_control"])
+                self.assertEqual((await self.client.post(route, params=key, headers=self.headers("b"), json=body)).status, 403)
+                for invalid in ({}, {"pending_id": pending["id"]}, {**body, "extra": 1}, {**body, "action": "nope"},
+                                {**body, "pending_id": "bad"}, {**body, "choice": 1}, {"pending_id": pending["id"], "action": "answer", "choice": "1"}):
+                    refused = await self.client.post(route, params=key, headers=self.headers("a"), json=invalid)
+                    self.assertEqual(refused.status, 400, invalid)
+                stale = await self.client.post(route, params=key, headers=self.headers("a"), json={**body, "pending_id": "0" * 16})
+                self.assertEqual(stale.status, 409)
+                self.assertIn("no longer on the screen", await stale.text())
+                self.assertIn("to answer", self.tmux("capture-pane", "-p", "-t", "fake questions"))
+                opened = await self.client.post(route, params=key, headers=self.headers("a"), json=body)
+                self.assertEqual(opened.status, 200, await opened.text())
+                panel = (await opened.json())["session"]["pending_questions"]
+                self.assertEqual((panel["panel"], panel["position"], panel["questions"][0]["text"]), ("open", 1, "Pick a colour"))
+                self.assertEqual(panel["questions"][0]["options"], ["Red", "Green", "Blue"])
+                answered = await self.client.post(route, params=key, headers=self.headers("a"),
+                                                  json={"pending_id": panel["id"], "action": "answer", "choice": 2})
+                self.assertEqual(answered.status, 200, await answered.text())
+                second = (await answered.json())["session"]["pending_questions"]
+                self.assertEqual(second["questions"][0]["text"], "Your name?")
+                done = await self.client.post(route, params=key, headers=self.headers("a"),
+                                              json={"pending_id": second["id"], "action": "answer", "text": "Bob"})
+                self.assertEqual(done.status, 200, await done.text())
+                self.assertIsNone((await done.json())["session"]["pending_questions"])
+
     async def test_device_stats_require_pairing(self):
+
         response = await self.client.get("/v1/sessions")
         self.assertEqual(response.status, 401)
         response = await self.client.get("/v1/sessions", headers=self.headers("c"))
@@ -1317,6 +1539,8 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(stats["load_one_minute"], 0)
         self.assertGreater(stats["memory_bytes"], 0)
         self.assertLessEqual(stats["memory_available_bytes"], stats["memory_bytes"])
+        self.assertEqual(stats["terminal_host"]["protocol"], host_version.PROTOCOL)
+        self.assertEqual(stats["terminal_host"]["build"], host_version.project_versions()["build"])
 
     async def test_attach_claims_input_only_when_free_and_authorized(self):
         target = await self.context()
@@ -1452,6 +1676,32 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
                                     headers=self.headers("a")) as response:
             self.assertEqual(response.status, 409)
 
+    async def test_agent_usage_is_served_to_devices_that_may_see_agents(self):
+        home = self.root / "home"
+        work = home / ".claude-work"
+        work.mkdir(parents=True)
+        (work / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "me@example.com",
+                                                                        "planDisplayName": "Max 5x"}}))
+        now = int(time.time())
+        claude_usage.record(work, {"rate_limits": {"five_hour": {"used_percentage": 30, "resets_at": now + 3600}}}, now)
+        tools = self.root / "tools"
+        tools.mkdir()
+        change = patch("new_sessions.tool_search_path", return_value=str(tools))
+        change.start()
+        self.addCleanup(change.stop)
+        self.host.new_sessions.home = home
+        async with self.client.get("/v1/agent-usage") as response:
+            self.assertEqual(response.status, 401)
+        async with self.client.get("/v1/agent-usage", headers=self.headers("a")) as response:
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+        self.assertEqual([(entry["title"], entry["state"], entry["plan"], entry["windows"][0]["used_percent"])
+                          for entry in body["accounts"]], [("Claude Work", "ok", "Max 5x", 30)])
+        self.assertEqual(body["accounts"][0]["email"], "me@example.com")
+        self.assertNotIn("organizationName", json.dumps(body))
+        async with self.client.get("/v1/agent-usage", headers=self.headers("c")) as response:
+            self.assertEqual((await response.json())["accounts"], [])
+
     async def test_agent_starts_with_the_chosen_settings_and_leaves_its_shell(self):
         home = self.root / "home"
         (home / ".fake-work").mkdir(parents=True)
@@ -1475,7 +1725,7 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(subprocess.run, ["tmux", "-S", str(self.project_socket), "kill-server"], capture_output=True)
 
         for token, expected in [("a", [{"id": "test", "models": ["small"], "permissions": ["plan"],
-                                        "accounts": [{"id": ".fake-work", "name": "Work", "hooks": None, "instructions": None}]}]),
+                                        "accounts": [{"id": ".fake-work", "name": "Work", "hooks": None, "instructions": None, "usage": None}]}]),
                                ("c", [])]:
             async with self.client.get("/v1/sessions", headers=self.headers(token)) as response:
                 self.assertEqual((await response.json())["agents"], expected)

@@ -7,24 +7,50 @@ import re
 import shlex
 import shutil
 import tomllib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from aiohttp import web
 
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,63}")
+CLAUDE_SESSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LARGEST_CONFIG = 32 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    """What Terminal can do for an agent beyond starting its real TUI. A flag is true only when it is implemented and
+    tested for that agent; the clients hide every feature whose flag is false."""
+    state: bool = False          # working / idle / waiting, from hooks, journals or the screen
+    approvals: bool = False      # permission requests answered from the Approval card
+    mode: bool = False           # permission mode and model switched in the running TUI
+    chat: bool = False           # Chat view read from the agent's transcript
+    usage: bool = False          # subscription limits
+    move: bool = False           # session moved to another host
+    instructions: bool = False   # global instructions linked from the account's own file
+    hooks: bool = False          # Agent Setup installs the activity hooks
 
 
 @dataclass(frozen=True)
 class Agent:
     command: str
     # An account is a configuration folder in the host user's home, selected through this variable.
+    # An agent whose configuration cannot be redirected by one variable has none ("").
     account_variable: str
     account_folder: str
     models: tuple[str, ...]
     permissions: dict[str, tuple[str, ...]]
+    label: str = ""
+    # The flag that carries the chosen model.
+    model_flag: str = "--model"
+    # Words every launch carries, before the model and permission words.
+    launch_words: tuple[str, ...] = ()
+    # Models added from the "model" key of each account's config.toml.
+    models_from_config: bool = False
+    capabilities: Capabilities = field(default_factory=Capabilities)
 
+
+CLAUDE_AND_CODEX = Capabilities(state=True, approvals=True, mode=True, chat=True, usage=True, move=True, instructions=True)
 
 AGENTS = {
     "claude": Agent("claude", "CLAUDE_CONFIG_DIR", ".claude", ("fable", "opus", "sonnet", "haiku"), {
@@ -33,13 +59,40 @@ AGENTS = {
         "accept-edits": ("--permission-mode", "acceptEdits"),
         "auto": ("--permission-mode", "auto"),
         "bypass": ("--dangerously-skip-permissions",),
-    }),
+    }, label="Claude Code", capabilities=Capabilities(**{**asdict(CLAUDE_AND_CODEX), "hooks": True})),
     "codex": Agent("codex", "CODEX_HOME", ".codex", (), {
         "read-only": ("--sandbox", "read-only"),
         "ask": ("--sandbox", "workspace-write", "--ask-for-approval", "on-request"),
         "auto": ("--sandbox", "workspace-write", "--ask-for-approval", "never"),
         "bypass": ("--dangerously-bypass-approvals-and-sandbox",),
-    }),
+    }, label="Codex", launch_words=("--no-alt-screen",), models_from_config=True, capabilities=CLAUDE_AND_CODEX),
+    # The agents below run their real TUI in tmux like the two above. Their flags come from each CLI's own documentation
+    # or --help. None of them has state, approvals, mode switching, Chat, usage or move implemented here, so every
+    # capability stays false and the clients show only the terminal.
+    #
+    # OpenCode 1.18 (tested here): `opencode --model provider/model`, `--agent plan`, `--auto`. Its credentials live in
+    # the XDG data folder, which no single variable relocates, so it has no accounts.
+    "opencode": Agent("opencode", "", "", (), {
+        "plan": ("--agent", "plan"),
+        "bypass": ("--auto",),
+    }, label="OpenCode"),
+    # Gemini CLI, from its CLI reference (not installed here, untested live): `--model` with the aliases auto, pro,
+    # flash and flash-lite, and `--approval-mode default|auto_edit|yolo|plan`. No documented config-folder variable.
+    "gemini": Agent("gemini", "", "", ("auto", "pro", "flash", "flash-lite"), {
+        "plan": ("--approval-mode", "plan"),
+        "manual": ("--approval-mode", "default"),
+        "accept-edits": ("--approval-mode", "auto_edit"),
+        "bypass": ("--approval-mode", "yolo"),
+    }, label="Gemini CLI"),
+    # Grok Build 0.2 (tested here with --help and `grok models`): `--model`, `--permission-mode`, and GROK_HOME to move
+    # its configuration folder, which keeps the sign-in in auth.json.
+    "grok": Agent("grok", "GROK_HOME", ".grok", ("grok-build",), {
+        "plan": ("--permission-mode", "plan"),
+        "manual": ("--permission-mode", "default"),
+        "accept-edits": ("--permission-mode", "acceptEdits"),
+        "auto": ("--permission-mode", "auto"),
+        "bypass": ("--permission-mode", "bypassPermissions"),
+    }, label="Grok"),
 }
 
 
@@ -52,6 +105,8 @@ def login_shell():
 
 
 def account_folders(agent, home):
+    if not agent.account_variable or not agent.account_folder:
+        return []
     try:
         folders = sorted(home.glob(agent.account_folder + "*"))
     except OSError:
@@ -103,7 +158,7 @@ def accounts(tool, home):
 def models(tool, home):
     agent = AGENTS[tool]
     found = list(agent.models)
-    if tool == "codex":
+    if agent.models_from_config:
         for folder in account_folders(agent, home):
             try:
                 model = tomllib.loads((folder / "config.toml").read_text()).get("model")
@@ -114,15 +169,46 @@ def models(tool, home):
     return found
 
 
+def info(search_path, home):
+    """Each installed agent's name and capability flags, for the clients to gate their features on."""
+    return {tool: {"label": agent.label or tool, "capabilities": asdict(agent.capabilities)}
+            for tool, agent in AGENTS.items() if shutil.which(agent.command, path=search_path)}
+
+
 def options(search_path, home):
     return [{"id": tool, "models": models(tool, home), "permissions": list(agent.permissions),
              "accounts": accounts(tool, home)}
             for tool, agent in AGENTS.items() if shutil.which(agent.command, path=search_path)]
 
 
+CREW_ROLES = ("master", "slave")
+CREW_TOOLS = ("claude", "codex")
+
+
+def crew_choice(tool, crew):
+    """Validate a crew role: {"role": "master" | "slave", "board": board name}. Return it canonical, or None."""
+    if crew is None:
+        return None
+    if tool not in CREW_TOOLS:
+        raise web.HTTPBadRequest(text="Only Claude Code and Codex can join a crew.")
+    if not isinstance(crew, dict) or set(crew) != {"role", "board"} or crew["role"] not in CREW_ROLES:
+        raise web.HTTPBadRequest(text="A crew role is master or slave, on a board.")
+    board = crew["board"].strip() if isinstance(crew["board"], str) else ""
+    if not board or len(board) > 80 or not board.isprintable() or board.startswith("-"):
+        raise web.HTTPBadRequest(text="Enter the crew's board name (up to 80 printable characters).")
+    return {"role": crew["role"], "board": board}
+
+
+def crew_prompt(tool, crew):
+    """The first message of a crew member, new or restored: the crew skill (Agents/skills/crew) catches up and listens."""
+    if tool == "claude":
+        return f"/crew {crew['role']} {crew['board']}"
+    return f"Use the crew skill: you are the crew {crew['role']} on the {crew['board']} board. Catch up, then listen."
+
+
 def launch_command(choice, search_path, home):
     """Validate a client's choice. Return its canonical record and the argument list for tmux."""
-    if not isinstance(choice, dict) or set(choice) - {"tool", "model", "permissions", "account"}:
+    if not isinstance(choice, dict) or set(choice) - {"tool", "model", "permissions", "account", "crew"}:
         raise web.HTTPBadRequest(text="Invalid agent choice.")
     tool, model, permissions, account = (choice.get(key) for key in ("tool", "model", "permissions", "account"))
     agent = AGENTS.get(tool) if isinstance(tool, str) else None
@@ -137,19 +223,47 @@ def launch_command(choice, search_path, home):
     if account is not None and (not isinstance(account, str)
                                 or account not in {item["id"] for item in accounts(tool, home)}):
         raise web.HTTPBadRequest(text="That account is unavailable on this host.")
+    crew = crew_choice(tool, choice.get("crew"))
     words = [agent.command]
     if account is not None:
         # env runs the installed program, so a shell function or alias that picks an account cannot override the choice.
         selection = ["-u", agent.account_variable] if account == agent.account_folder \
             else [f"{agent.account_variable}={home / account}"]
         words = ["env", *selection, agent.command]
-    if tool == "codex":
-        words.append("--no-alt-screen")
+    words += agent.launch_words
+    if model is not None:
+        words += [agent.model_flag, model]
+    words += agent.permissions.get(permissions, ())
+    record = {"tool": tool, "model": model, "permissions": permissions, "account": account}
+    if crew:
+        words.append(crew_prompt(tool, crew))
+        record["crew"] = crew
+    return json.dumps(record, sort_keys=True), shell_command(words)
+
+
+def shell_command(words):
+    """Run words in the user's interactive login shell, which stays when the program exits."""
+    shell = login_shell()
+    return [shell, "-l", "-i", "-c", f"{shlex.join(words)}; exec {shlex.quote(shell)} -l"]
+
+
+def claude_resume_command(session_id, account, model, permissions, home, crew=None):
+    """The argument list that resumes one Claude Code conversation, built only from values the host stored."""
+    agent = AGENTS["claude"]
+    if not CLAUDE_SESSION.fullmatch(session_id or "") or account not in {folder.name for folder in account_folders(agent, home)}:
+        raise web.HTTPConflict(text="The saved Claude Code conversation could not be verified.")
+    if model is not None and (not isinstance(model, str) or not MODEL.fullmatch(model)):
+        raise web.HTTPConflict(text="The saved Claude Code model could not be verified.")
+    if permissions is not None and permissions not in agent.permissions:
+        raise web.HTTPConflict(text="The saved Claude Code permission level could not be verified.")
+    selection = ["-u", agent.account_variable] if account == agent.account_folder \
+        else [f"{agent.account_variable}={home / account}"]
+    words = ["env", *selection, agent.command, "--resume", session_id]
     if model is not None:
         words += ["--model", model]
     words += agent.permissions.get(permissions, ())
-    shell = login_shell()
-    # The agent runs in the user's interactive shell, and the shell stays when the agent exits.
-    script = f"{shlex.join(words)}; exec {shlex.quote(shell)} -l"
-    record = {"tool": tool, "model": model, "permissions": permissions, "account": account}
-    return json.dumps(record, sort_keys=True), [shell, "-l", "-i", "-c", script]
+    # A crew member resumes on duty: the same first message catches up and starts listening again.
+    crew = crew_choice("claude", crew) if crew else None
+    if crew:
+        words.append(crew_prompt("claude", crew))
+    return shell_command(words)

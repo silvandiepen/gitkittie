@@ -27,33 +27,54 @@ from contextlib import aclosing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 import psutil
-from codex_runtime_activity import RESUME_ID, codex_home, resumed_codex_state, resumed_conversation
+from codex_runtime_activity import RESUME_ID, codex_home, rollout_path as codex_rollout_path, resumed_codex_state, resumed_conversation
 import job_sandbox
+import limit_switch
+import limit_switch_host
 import tmux_arguments
+import agent_launch
+import agent_approval
+import agent_question
+import agent_mode
+import host_version
 from agent_launch import MODEL
 from native_restart import NativeRestarts
-from new_sessions import HOME_DESTINATION, LOGIN_PREFIX, NewSessions, PROJECT_ID, load_projects
+from new_sessions import HOME_DESTINATION, LOGIN_PREFIX, NewSessions, PROJECT_ID, load_projects, tool_search_path
+from unattended_restart import UnattendedRestart
 from pane_restart import PaneRestarts
 from project_jobs import JOB_PREFIX, MAX_PATCH, MAX_TASK, ProjectJobs, load_job_profiles
 import conversations
+import preview
+import session_git
+import session_move_host
+import sidebar_layout
+from sidebar_layout import SidebarLayout
+from session_git import quick_branch
 from report_codex_activity import PROCESS_COMMANDS, agent_on_terminal, process_details
 from terminal_pairing import DEVICE_PREFIX, SECRET, PairingStore, SessionAccess, certificate_pin, host_name
 
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_IMAGE_CACHE = 64 * 1024 * 1024
+# How long a located Claude Code conversation is trusted before the file system is asked again.
+CLAUDE_RECHECK_SECONDS = 60
+# A permission request can wait for a person for a long time; the hook's facts stay usable that long.
+APPROVAL_HOOK_SECONDS = 6 * 3600
 
 SESSION_ID = re.compile(r"\$[0-9]+")
+# The close reason clients look for: the session continues as a new one, so look for it instead of retrying.
+REPLACED_REASON = "session-replaced"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 AGENT_REPORT = re.compile(
     r"([0-9]{1,12}):(running|waiting-for-input|needs-attention|done|idle)"
-    r"(?::(claude|codex|gemini|opencode)(?::([0-9]{1,3}):([0-9]{1,3}))?)?"
+    r"(?::(claude|codex|gemini|opencode|grok)(?::([0-9]{1,3}):([0-9]{1,3}))?)?"
 )
 AGENT_COMMANDS = {
     **{command: agent for agent, commands in PROCESS_COMMANDS.items() for command in commands},
-    "gemini": "gemini", "opencode": "opencode",
+    "gemini": "gemini", "opencode": "opencode", "grok": "grok",
 }
 # The format's substitutions remove delimiters from the display name before tmux
 # writes its records. Actions use the ids and generation fields, never the name.
@@ -64,6 +85,7 @@ FORMAT = "\t".join((
     "#{s/[\x01-\x1f\x7f]/ /g:@gitkittie_agent_state}",
     "#{s/[\x01-\x1f\x7f]/ /g:pane_current_command}",
     "#{pane_tty}", "#{pane_pid}", "#{pane_id}", "#{session_activity}",
+    "#{s/[\x01-\x1f\x7f]/ /g:pane_current_path}",
 ))
 
 
@@ -128,9 +150,14 @@ def agent_roster(report, detected, terminal="", *, allow_bound_age=False):
         if isinstance(parent, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", parent):
             entry["parent"] = parent
         roster.append(entry)
+    hooked = agent_mode.hook_permission(body.get("permission_mode"))
+    request = body.get("approval")
+    fresh = isinstance(request, dict) and type(request.get("timestamp")) is int and 0 <= time.time() - request["timestamp"] < APPROVAL_HOOK_SECONDS
     return {
+        **({"hook_approval": request} if fresh and name == "claude" else {}),
         "agent_name": name,
         "agent_state": state,
+        **({"agent_permission": hooked, "agent_permission_source": "hook"} if hooked else {}),
         "subagents_working": sum(row["state"] == "running" for row in roster),
         "subagents_done": sum(row["state"] == "done" for row in roster),
         "subagent_roster": roster,
@@ -184,7 +211,8 @@ def claude_screen_state(output: bytes) -> str | None:
             footer = " ".join(lines[index + 1:])
             if re.search(r"(?:^|·\s+)esc to interrupt(?:\s*·|$)", footer):
                 return "running"
-            if "? for shortcuts" in footer or (footer.startswith("⏵") and "shift+tab" in footer):
+            if ("? for shortcuts" in footer or (footer.startswith("⏵") and "shift+tab" in footer)
+                    or any(label in footer for label, _ in agent_mode.CLAUDE_LABELS)):
                 return "idle"
             break
     return None
@@ -226,12 +254,34 @@ class Session:
     subagents_working: int | None = None
     subagents_done: int | None = None
     subagent_roster: list[dict[str, str | int]] | None = None
+    # The agent's permission mode and model, with where the mode was learned: screen, hook or launch.
+    agent_permission: str | None = None
+    agent_permission_source: str | None = None
+    agent_model: str | None = None
+    agent_model_label: str | None = None
+    # A permission request the agent is showing right now: its tool, command or path, and the choices it offers.
+    pending_approval: dict | None = None
+    # Questions Codex asked while it keeps working: how many wait, whether the panel is open, and the question texts.
+    pending_questions: dict | None = None
+    # The agent's own limit-reached message at the bottom of its screen, before it is matched with the usage readings.
+    limit_hit: dict | None = None
     last_used_at: int | None = None
     codex_conversation: tuple[str, Path] | None = None
+    # Where the session's active pane is, and the git branch there (read from HEAD, no subprocess).
+    directory: str = ""
+    branch: str | None = None
+    worktree: bool | None = None
+    # The active pane's id and process, for finding the dev servers the session started. Never sent.
+    pane: str = ""
+    pane_pid: int | None = None
 
     def payload(self):
         body = asdict(self)
-        del body["codex_conversation"]
+        del body["codex_conversation"], body["directory"], body["pane"], body["pane_pid"]
+        if self.branch is None:
+            del body["branch"], body["worktree"]
+        if self.limit_hit is None:
+            del body["limit_hit"]
         if self.kind == "tmux" and self.agent_name in conversations.AGENTS:
             body["conversation"] = True
         return body
@@ -310,10 +360,10 @@ class Tmux:
         result = []
         for line in out.decode("utf-8", errors="replace").rstrip("\n").split("\n") if out else []:
             fields = line.split("\t")
-            if len(fields) != 15:
+            if len(fields) != 16:
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
             (identity, pid, started, created, windows, clients, backend_name, label, project,
-             report, foreground, terminal, pane_pid, pane, last_activity) = fields
+             report, foreground, terminal, pane_pid, pane, last_activity, directory) = fields
             if not SESSION_ID.fullmatch(identity) or not all(s.isascii() and s.isdecimal() for s in fields[1:6]):
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
             job = backend_name.removeprefix(JOB_PREFIX) if backend_name.startswith(JOB_PREFIX) else None
@@ -326,8 +376,10 @@ class Tmux:
                 activity = await asyncio.to_thread(agent_activity, report, foreground, terminal)
             else:
                 activity = agent_activity(report, foreground)
+            hook_approval = activity.pop("hook_approval", None)
             screen_state = {"codex": codex_screen_state, "claude": claude_screen_state}.get(AGENT_COMMANDS.get(foreground))
             conversation = None
+            tracked = None
             if read_activity and ordinary_pane and screen_state:
                 runtime = None
                 if foreground == "codex" and pane_pid.isdecimal():
@@ -343,21 +395,39 @@ class Tmux:
                                 if (home := await asyncio.to_thread(codex_home, process["pid"])) is not None:
                                     conversation = thread, home
                     reconcile_codex_activity(activity, runtime, report)
-                if activity.get("agent_state") is None and re.fullmatch(r"%[0-9]+", pane):
+                if re.fullmatch(r"%[0-9]+", pane):
                     try:
-                        code, screen, _ = await self.run(socket, "capture-pane", "-p", "-t", pane)
+                        code, screen, _ = await self.run(socket, "capture-pane", "-p", "-e", "-t", pane)
                     except web.HTTPServiceUnavailable:
                         code, screen = 1, b""
-                    if code == 0 and (state := screen_state(screen)) is not None:
-                        if state != "idle" or runtime is None:
-                            activity["agent_state"] = state
+                    if code == 0:
+                        text = screen.decode("utf-8", errors="replace")
+                        activity.update(agent_mode.agent_mode_fields(AGENT_COMMANDS.get(foreground), text))
+                        approval = agent_approval.with_hook(agent_approval.detect(AGENT_COMMANDS.get(foreground), text),
+                                                            hook_approval)
+                        if approval is not None:
+                            activity["pending_approval"] = approval.payload()
+                        if (asked := agent_question.detect(AGENT_COMMANDS.get(foreground), text)) is not None:
+                            if asked.panel == "closed" and tracked is not None:
+                                rollout = await asyncio.to_thread(codex_rollout_path, tracked[1], tracked[0])
+                                asked = await asyncio.to_thread(agent_question.with_rollout, asked, rollout)
+                            activity["pending_questions"] = asked.payload()
+                        if (limit := limit_switch.detect(AGENT_COMMANDS.get(foreground), text)) is not None:
+                            activity["limit_hit"] = limit
+                        if (activity.get("agent_state") is None
+                                and (state := screen_state(agent_mode.plain(text).encode())) is not None):
+                            if state != "idle" or runtime is None:
+                                activity["agent_state"] = state
             if activity.get("subagents_working") and activity.get("agent_state") not in {"waiting-for-input", "needs-attention"}:
                 activity["agent_state"] = "running"
+            found = quick_branch(directory) if directory and ordinary_pane else None
+            branch = {"branch": found[0], "worktree": found[1]} if found else {}
             result.append(Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
                                   int(windows), int(clients), kind="login" if backend_name.startswith(LOGIN_PREFIX) else "tmux",
                                   project=project, backend_name=backend_name,
                                   job_id=job, last_used_at=int(last_activity) if last_activity.isdecimal() else None,
-                                  codex_conversation=conversation, **activity))
+                                  codex_conversation=conversation, directory=directory, pane=pane,
+                                  pane_pid=int(pane_pid) if pane_pid.isdecimal() else None, **branch, **activity))
         return result
 
     async def resolve(self, socket: str, identity: str, generation: str, *, read_activity: bool = False) -> Session:
@@ -387,22 +457,193 @@ class Host:
                         title TEXT, color TEXT NOT NULL, icon TEXT NOT NULL
                     )
                 """)
+                self.restarts.db.execute("""
+                    CREATE TABLE IF NOT EXISTS host_settings (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        auto_restore INTEGER NOT NULL DEFAULT 0, auto_restore_boot TEXT
+                    )
+                """)
+                if "worktree_root" not in {column[1] for column in self.restarts.db.execute("PRAGMA table_info(host_settings)")}:
+                    self.restarts.db.execute("ALTER TABLE host_settings ADD COLUMN worktree_root TEXT")
+        self.sidebar = SidebarLayout(self.restarts.db) if self.restarts is not None else None
         self.new_sessions = NewSessions(tmux, projects or {}, self.restarts.db, boot_id, agent_instructions) if may_launch and self.restarts else None
         self.jobs = ProjectJobs(tmux, projects, job_profiles, self.restarts.db, job_root) if job_profiles else None
         self.native_input = asyncio.Lock()
         self.native_restarts = NativeRestarts(native, self.restarts.db, self.native_input) if native and self.restarts else None
         self.viewers: dict[SessionKey, set[Viewer]] = {}
+        self.mode_locks: dict[SessionKey, asyncio.Lock] = {}
+        self.mode_timing = agent_mode.Timing()
         self.controllers: dict[SessionKey, Viewer] = {}
         self.control_revision = 0
         self.image_directory = None
         self.image_bytes = 0
         self.boot_time = psutil.boot_time()
+        self.boot_id = boot_id
+        self.unattended = UnattendedRestart()
+        self.auto_restore_lock = asyncio.Lock()
+        self.claude_checked: dict[tuple[str, str], float] = {}
+        self.git_locks: dict[str, asyncio.Lock] = {}
+        self.previews = preview.Previews()
+        self.moves = session_move_host.SessionMoves(self) if self.new_sessions is not None and self.restarts is not None else None
+        self.limit_switching = limit_switch_host.LimitSwitching(self) \
+            if self.new_sessions is not None and self.restarts is not None else None
+
+    def auto_restore_enabled(self):
+        row = self.restarts.db.execute("SELECT auto_restore FROM host_settings WHERE singleton = 1").fetchone() \
+            if self.restarts is not None else None
+        return bool(row and row[0])
+
+    def worktree_setting(self):
+        row = self.restarts.db.execute("SELECT worktree_root FROM host_settings WHERE singleton = 1").fetchone() \
+            if self.restarts is not None else None
+        return (row[0] if row else None) or ""
+
+    async def edit_host_settings(self, request):
+        device = self.authenticate(request)
+        if not self.may_edit_appearance(request, device):
+            raise web.HTTPForbidden(text="This device cannot change the host settings.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid host settings.")
+        if not isinstance(body, dict) or not body or not set(body) <= {"auto_restore", "worktree_root", "account_fallbacks", "account_fallback"} \
+                or ("auto_restore" in body and not isinstance(body["auto_restore"], bool)) \
+                or ("account_fallbacks" in body and "account_fallback" in body) \
+                or (({"account_fallbacks", "account_fallback"} & set(body)) and self.limit_switching is None):
+            raise web.HTTPBadRequest(text="Invalid host settings.")
+        home = self.new_sessions.home if self.new_sessions else Path.home()
+        fallbacks = None
+        if "account_fallbacks" in body or "account_fallback" in body:
+            wanted = body.get("account_fallbacks")
+            if "account_fallback" in body:
+                # One account's setting changes; the others stay. Mode "off" removes it.
+                change = body["account_fallback"]
+                if not isinstance(change, dict) or not isinstance(change.get("key"), str):
+                    raise web.HTTPBadRequest(text="Invalid host settings.")
+                wanted = {**self.limit_switching.store.settings(),
+                          change["key"]: {name: value for name, value in change.items() if name != "key"}}
+            try:
+                fallbacks = await asyncio.to_thread(limit_switch.validate, wanted, home)
+            except ValueError as error:
+                raise web.HTTPBadRequest(text=str(error))
+        root = await asyncio.to_thread(session_git.check_root, body["worktree_root"], home) if "worktree_root" in body else None
+        with self.restarts.db:
+            self.restarts.db.execute("INSERT OR IGNORE INTO host_settings(singleton) VALUES (1)")
+            if "auto_restore" in body:
+                self.restarts.db.execute("UPDATE host_settings SET auto_restore = ? WHERE singleton = 1", (int(body["auto_restore"]),))
+            if root is not None:
+                self.restarts.db.execute("UPDATE host_settings SET worktree_root = ? WHERE singleton = 1", (root or None,))
+        if fallbacks is not None:
+            self.limit_switching.store.replace(fallbacks)
+        return web.json_response({"auto_restore": self.auto_restore_enabled(), **self.worktree_fields(),
+                                  **self.fallback_fields()},
+                                 headers={"Cache-Control": "no-store"})
+
+    def fallback_fields(self):
+        return {"account_fallbacks": self.limit_switching.store.settings()} if self.limit_switching is not None else {}
+
+    def worktree_fields(self):
+        home = self.new_sessions.home if self.new_sessions else Path.home()
+        return {"worktree_root": str(session_git.effective_root(self.worktree_setting(), home)),
+                "worktree_root_custom": bool(self.worktree_setting()),
+                "worktree_root_default": str(session_git.effective_root("", home))}
+
+    async def restore_all(self, request):
+        device = self.authenticate(request)
+        results = await self.new_sessions.restore_interrupted(device)
+        return web.json_response({"sessions": results}, headers={"Cache-Control": "no-store"})
+
+    async def automatic_restore(self, failed_sockets=None):
+        """On the first complete look at the sockets in a new boot, restore the sessions the last boot lost, once.
+
+        Returns True when this boot has been looked at (restored or not), False when the sockets could not be read yet.
+        """
+        if self.new_sessions is None or self.restarts is None or not self.boot_id:
+            return True
+        async with self.auto_restore_lock:
+            db = self.restarts.db
+            row = db.execute("SELECT auto_restore_boot FROM host_settings WHERE singleton = 1").fetchone()
+            if row and row[0] == self.boot_id:
+                return True
+            if failed_sockets is None:
+                results = await asyncio.gather(*(self.tmux.sessions(socket) for socket in self.tmux.sockets),
+                                               return_exceptions=True)
+                failed_sockets = [result for result in results if isinstance(result, BaseException)]
+            if failed_sockets:
+                return False
+            enabled = self.auto_restore_enabled()
+            # The boot counts as handled before anything starts, so a crash or a later change never repeats it.
+            with db:
+                db.execute("""
+                    INSERT INTO host_settings(singleton, auto_restore_boot) VALUES (1, ?)
+                    ON CONFLICT(singleton) DO UPDATE SET auto_restore_boot = excluded.auto_restore_boot
+                """, (self.boot_id,))
+            if enabled:
+                await self.new_sessions.restore_interrupted(
+                    Device("GitKittie Terminal (automatic restore)", True, shell=True,
+                           projects=frozenset(self.new_sessions.projects)))
+            return True
+
+    async def remember_claude_conversations(self, sessions):
+        """Remember which Claude Code conversation each live managed session runs. The file lookup is throttled."""
+        now = time.monotonic()
+        for session in sessions:
+            key = session.socket, session.backend_name
+            if (session.kind != "tmux" or session.agent_name != "claude"
+                    or not re.fullmatch(r"gitkittie-[0-9a-f]{32}", session.backend_name)
+                    or now - self.claude_checked.get(key, -CLAUDE_RECHECK_SECONDS) < CLAUDE_RECHECK_SECONDS):
+                continue
+            self.claude_checked[key] = now
+            try:
+                observed_at = time.time_ns()
+                status, data, _ = await self.tmux.run(
+                    session.socket, "display-message", "-p", "-t", session.id,
+                    "#{pane_pid}\t#{pane_tty}\t#{@gitkittie_agent_state}\t#{pane_current_path}")
+                fields = data.decode("utf-8", errors="replace").rstrip("\n").split("\t", 3) if status == 0 else []
+                if len(fields) != 4:
+                    continue
+                path = await asyncio.to_thread(self.conversation_file, session, *fields)
+                found = await asyncio.to_thread(conversations.claude_identity, path, Path.home()) if path else None
+            except web.HTTPException:
+                continue
+            if found:
+                self.new_sessions.remember_claude(session.socket, session.backend_name, *found, observed_at)
 
     def may_edit_appearance(self, request, device):
         return self.restarts is not None and (device.manage_host or (
             device.control and device.paired_id is None and device.name == "This Mac"
             and request.remote == "127.0.0.1" and not request.secure
         ))
+
+    def sidebar_payload(self, device):
+        return {**self.sidebar.read(), "may_edit": device.control}
+
+    async def sidebar_layout(self, request):
+        device = self.authenticate(request)
+        if self.sidebar is None:
+            raise web.HTTPNotFound(text="This host keeps no sidebar layout.")
+        return web.json_response(self.sidebar_payload(device), headers={"Cache-Control": "no-store"})
+
+    async def edit_sidebar_layout(self, request):
+        device = self.authenticate(request)
+        if self.sidebar is None:
+            raise web.HTTPNotFound(text="This host keeps no sidebar layout.")
+        if not device.control:
+            raise web.HTTPForbidden(text="This device cannot arrange the shared sidebar.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid sidebar layout.")
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(text="Invalid sidebar layout.")
+        try:
+            self.sidebar.write(body.get("base_revision"), body)
+        except sidebar_layout.Invalid as error:
+            raise web.HTTPBadRequest(text=str(error))
+        except sidebar_layout.Conflict as conflict:
+            return web.json_response({**conflict.current, "may_edit": True}, status=409,
+                                    headers={"Cache-Control": "no-store"})
+        return web.json_response(self.sidebar_payload(device), headers={"Cache-Control": "no-store"})
 
     def appearance(self):
         row = self.restarts.db.execute(
@@ -423,6 +664,22 @@ class Host:
         result = await asyncio.to_thread(self.new_sessions.set_up_agent, body["tool"], body["account"], body["action"],
                                          self.tmux.executable)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def agent_usage(self, request):
+        device = self.authenticate(request)
+        if self.new_sessions is None:
+            return web.json_response({"accounts": []}, headers={"Cache-Control": "no-store"})
+        hidden = [item for item in request.query.get("hidden", "").split(",") if item][:64]
+        accounts = await asyncio.to_thread(self.new_sessions.agent_usage, device, hidden)
+        if self.limit_switching is not None:
+            settings = self.limit_switching.store.settings()
+            for account in accounts:
+                setting = settings.get(f"{account['agent']}/{account['account']}")
+                if setting:
+                    account["fallback"] = {**setting, "to_titles": [limit_switch_host.title_of(account["agent"], name)
+                                                                    for name in setting["to"]]}
+        return web.json_response({"accounts": accounts, "generated_at": int(time.time())},
+                                 headers={"Cache-Control": "no-store"})
 
     async def edit_appearance(self, request):
         device = self.authenticate(request)
@@ -456,6 +713,7 @@ class Host:
             "logical_cpus": psutil.cpu_count(),
             "memory_bytes": memory.total,
             "memory_available_bytes": memory.available,
+            "terminal_host": host_version.running(),
         }
         try:
             disk = psutil.disk_usage(Path.home())
@@ -504,7 +762,7 @@ class Host:
         if self.native is not None:
             sources["iterm2"] = self.native_sessions()
         results = await asyncio.gather(*sources.values(), return_exceptions=True)
-        sessions, errors, active = [], {}, {}
+        sessions, errors, active, live, previewable = [], {}, {}, [], []
         for socket, result in zip(sources, results):
             if isinstance(result, BaseException):
                 if not isinstance(result, web.HTTPException):
@@ -512,9 +770,32 @@ class Host:
                 errors[socket] = result.text
             else:
                 active[socket] = {session.backend_name: (session.last_used_at, session.codex_conversation) for session in result}
-                sessions.extend(session.payload() for session in result if self.can_view(device, session))
+                visible = [session for session in result if self.can_view(device, session)]
+                sessions.extend(session.payload() for session in visible)
+                previewable.extend(visible)
+                live.extend(result)
+        await self.attach_previews(previewable, sessions)
         if self.new_sessions:
             self.new_sessions.remember_inventory(previously_live, active, observed_at)
+            await self.remember_claude_conversations(live)
+            remembered = self.new_sessions.claude_accounts()
+            lineages = self.new_sessions.lineages(payload["backend_name"] for payload in sessions)
+            for payload in sessions:
+                if payload["backend_name"] in lineages:
+                    payload["lineage"] = lineages[payload["backend_name"]]
+                if payload["backend_name"] in remembered:
+                    payload["account"] = remembered[payload["backend_name"]]
+                self.fill_launch_choices(payload)
+            if self.limit_switching is not None:
+                await self.limit_switching.annotate(live, sessions)
+            if self.moves is not None:
+                moved = self.moves.moved([payload["backend_name"] for payload in sessions if payload.get("backend_name")])
+                for payload in sessions:
+                    if payload.get("backend_name") in moved:
+                        payload["moved_to"] = moved[payload["backend_name"]]
+            await self.automatic_restore(failed_sockets=list(errors))
+        if self.sidebar is not None and not errors:
+            self.sidebar.observe(sessions)
         projects = self.new_sessions.list_projects(device.session_destinations) if self.new_sessions else []
         recovery = self.new_sessions.recoverable(device.session_destinations, active) if self.new_sessions else []
         appearance = self.appearance() if self.restarts is not None else None
@@ -526,15 +807,66 @@ class Host:
                                   "folder_browser": self.new_sessions is not None and device.control and bool(projects),
                                   "recent_folders": self.new_sessions.recent_folders(device) if self.new_sessions else [],
                                   "agents": agents,
+                                  "agent_info": self.new_sessions.agent_info(device) if self.new_sessions else {},
                                   "agent_instructions": agent_instructions,
                                   "may_setup_agents": self.new_sessions is not None and self.may_edit_appearance(request, device),
                                    "device_stats": self.device_stats(),
                                   "host_name": appearance["title"] if appearance is not None else self.name,
                                   "appearance": appearance,
+                                  "sidebar": self.sidebar_payload(device) if self.sidebar is not None else None,
                                   "may_edit_appearance": self.may_edit_appearance(request, device),
+                                  "auto_restore": self.auto_restore_enabled(),
+                                  **self.worktree_fields(),
+                                  **self.fallback_fields(),
+                                  "git_sessions": device.control and self.new_sessions is not None,
+                                  "session_move": device.control and self.moves is not None,
+                                  "account_switch": device.control and self.limit_switching is not None,
+                                  "may_edit_host_settings": self.may_edit_appearance(request, device),
+                                  "unattended_restart": await asyncio.to_thread(self.unattended.report),
                                   "image_uploads": device.control, "session_rename": device.control,
                                   "session_close": device.restart or device.close_sessions},
                                  headers={"Cache-Control": "no-store"})
+
+    async def attach_previews(self, sessions, payloads):
+        """Add `previews` (local web servers the session started) to the payloads, which are in `sessions` order."""
+        found = await asyncio.gather(*(self.previews.for_session(self.tmux, session) for session in sessions),
+                                     return_exceptions=True)
+        for payload, result in zip(payloads, found):
+            if not isinstance(result, BaseException) and result[0]:
+                payload["previews"] = result[0]
+
+    async def preview(self, request):
+        """Reverse proxy to a dev server the session started: /v1/preview/<socket>~<id>~<generation>/<port>/<path>."""
+        device = self.authenticate(request)
+        key, port = request.match_info["key"], int(request.match_info["port"])
+        parts = key.split("~")
+        if len(parts) != 3 or parts[0] == "iterm2" or not 0 < port < 65536:
+            raise web.HTTPNotFound(text="This session has no preview.")
+        session = await self.tmux.resolve(*parts)
+        if not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session belongs to another device.")
+        if request.method not in preview.SAFE_METHODS and not device.control:
+            raise web.HTTPForbidden(text="This device may only look at the preview.")
+        previews, allowed = await self.previews.for_session(self.tmux, session)
+        if port not in allowed:
+            # A server may have started since the last look; one fresh look before refusing.
+            previews, allowed = await self.previews.for_session(self.tmux, session, fresh=True)
+        if port not in allowed:
+            raise web.HTTPNotFound(text=f"Nothing in this session is listening on port {port}.")
+        scheme = next(item["scheme"] for item in previews if item["port"] == port)
+        return await self.previews.proxy(request, allowed[port], scheme, key)
+
+    def fill_launch_choices(self, payload):
+        """Fall back to what the session was started (or last switched) with when its screen shows no mode."""
+        record = self.new_sessions.agent_choice(payload["backend_name"])
+        if record is None or record.get("tool") != payload.get("agent_name"):
+            return
+        permission = record.get("permissions")
+        if payload.get("agent_permission") is None and permission in agent_mode.permissions_for(record["tool"]):
+            payload["agent_permission"], payload["agent_permission_source"] = permission, "launch"
+        # Codex shows its model on screen; Claude Code does too, so this only fills an unreadable screen.
+        if payload.get("agent_model") is None and isinstance(record.get("model"), str):
+            payload["agent_model"] = record["model"]
 
     def can_view(self, device, session):
         if session.backend_name.startswith(LOGIN_PREFIX):
@@ -621,7 +953,7 @@ class Host:
         query = request.query
         socket, identity, generation = (query.get(key, "") for key in ("socket", "id", "generation"))
         offsets = {}
-        for key in ("before", "after", "limit"):
+        for key in ("before", "after", "limit", "wait"):
             if key in query:
                 if not (query[key].isascii() and query[key].isdecimal() and len(query[key]) <= 15):
                     raise web.HTTPBadRequest(text="Invalid conversation request.")
@@ -644,20 +976,74 @@ class Host:
         if path is None:
             raise web.HTTPNotFound(text="No conversation found for this session.")
         try:
+            if offsets.get("wait") and "after" in offsets:
+                await self.wait_for_conversation(path, offsets["after"], min(offsets["wait"], conversations.MAX_WAIT))
             page = await asyncio.to_thread(
                 conversations.read_page, path, session.agent_name, before=offsets.get("before"),
                 after=offsets.get("after"), limit=offsets.get("limit", conversations.DEFAULT_LIMIT))
+            if query.get("live") == "1":
+                page["live"] = await asyncio.to_thread(conversations.read_live, path, session.agent_name)
+                if page["live"] is not None:
+                    try:
+                        spinner = agent_mode.screen_activity(
+                            await agent_mode.TmuxPane(self.tmux, session.socket, session.id).screen())
+                    except agent_mode.ModeError:
+                        spinner = None
+                    if spinner is not None:
+                        page["live"]["spinner"] = spinner["label"]
+                        page["live"]["compacting"] = spinner["compacting"]
         except conversations.BadOffset as error:
             raise web.HTTPBadRequest(text=str(error))
         except OSError:
             raise web.HTTPNotFound(text="No conversation found for this session.")
         return web.json_response(page, headers={"Cache-Control": "no-store"})
 
+    @staticmethod
+    async def wait_for_conversation(path, offset, seconds):
+        """Hold a request until the conversation file grows past `offset`, so the phone hears of a new record at once
+        instead of at its next poll. Returns after `seconds` even when nothing was written."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        while True:
+            try:
+                if await asyncio.to_thread(conversations.has_lines_after, path, offset):
+                    return
+            except OSError:
+                return
+            if loop.time() >= deadline:
+                return
+            await asyncio.sleep(conversations.WAIT_STEP)
+
+    CONVERSATION_FILE_TTL = 15.0
+
     def conversation_file(self, session, pane_pid, terminal, report, folder):
+        """The agent's transcript for `session`. Finding a Claude transcript inspects the pane's processes and the
+        projects folder (about 50-120 ms); the chat asks on every poll and page, so a found path is remembered for a
+        few seconds, keyed by everything the search reads. A new transcript (after /clear) changes the report or
+        shows within the TTL."""
+        key = (session.socket, session.id, pane_pid, terminal, report, folder, session.agent_name,
+               session.codex_conversation[0] if session.codex_conversation else None)
+        now = time.monotonic()
+        cache = self.__dict__.setdefault("_conversation_files", {})
+        hit = cache.get(key)
+        if hit is not None and now - hit[1] < self.CONVERSATION_FILE_TTL and hit[0].is_file():
+            return hit[0]
+        found = self._locate_conversation_file(session, pane_pid, terminal, report, folder)
+        if found is not None:
+            if len(cache) > 256:
+                cache.clear()
+            cache[key] = (Path(found), now)
+        return found
+
+    def _locate_conversation_file(self, session, pane_pid, terminal, report, folder):
         home = Path.home()
         if session.agent_name == "claude":
-            started = conversations.claude_started(int(pane_pid), terminal) if pane_pid.isdecimal() else None
-            return conversations.locate_claude(home, report, folder, started)
+            process = conversations.claude_process(int(pane_pid), terminal) if pane_pid.isdecimal() else None
+            if process is not None and conversations.transcript_from_report(report) is None:
+                found = conversations.locate_claude_by_process(home, *process)
+                if found is not None:
+                    return found
+            return conversations.locate_claude(home, report, folder, process[1] if process else None)
         thread = session.codex_conversation[0] if session.codex_conversation else None
         if thread is None and report.startswith("{"):
             try:
@@ -742,6 +1128,170 @@ class Host:
             raise web.HTTPConflict(text="The renamed session is no longer available.")
         return web.json_response(target.payload(), headers={"Cache-Control": "no-store"})
 
+    async def change_agent_mode(self, request):
+        """Change a running agent's permission mode or model with the agent's own controls.
+
+        The device must hold input on the session, exactly as for typing or adding an image."""
+        device = self.authenticate(request)
+        key = tuple(request.query.get(field, "") for field in ("socket", "id", "generation"))
+        controller = self.controllers.get(key)
+        if controller is None or controller.device_name != device.name or not device.control:
+            raise web.HTTPForbidden(text="Take input control before changing the agent's mode or model.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid mode request.")
+        if not isinstance(body, dict) or set(body) - {"permission", "model"} or not ({"permission", "model"} & set(body)):
+            raise web.HTTPBadRequest(text="Choose a permission mode or a model.")
+        permission, model = body.get("permission"), body.get("model")
+        if key[0] == "iterm2":
+            raise web.HTTPConflict(text="Change the mode in the terminal: native iTerm2 panes are not supported here.")
+        session = await self.tmux.resolve(*key, read_activity=True)
+        if session.kind != "tmux" or session.job_id is not None or not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session does not accept mode changes.")
+        agent = session.agent_name
+        if agent not in ("claude", "codex"):
+            raise web.HTTPConflict(text="Neither Claude Code nor Codex is running in this session.")
+        if permission is not None and (not isinstance(permission, str) or permission not in agent_mode.permissions_for(agent)):
+            raise web.HTTPBadRequest(text="Choose a permission level this agent supports.")
+        if model is not None:
+            allowed = agent_launch.AGENTS["claude"].models if agent == "claude" else None
+            if not isinstance(model, str) or not MODEL.fullmatch(model) or (allowed is not None and model not in allowed):
+                raise web.HTTPBadRequest(text="Choose a model from the list.")
+        if self.restarts is not None and key in self.restarts.active_sessions:
+            raise web.HTTPConflict(text="This session is restarting.")
+        lock = self.mode_locks.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            raise web.HTTPConflict(text="A change is already in progress for this session.")
+        async with lock:
+            pane = agent_mode.TmuxPane(self.tmux, session.socket, session.id)
+
+            def holding():
+                return self.controllers.get(key) is controller and not controller.socket.closed
+            done = {}
+            try:
+                if agent == "claude":
+                    # Model first: it needs an empty prompt, which a mode change does not disturb.
+                    if model is not None:
+                        done["model"] = await agent_mode.change_claude_model(pane, model, self.mode_timing)
+                    if permission is not None:
+                        done["permission"] = await agent_mode.change_claude_permission(
+                            pane, permission, self.mode_timing, still_allowed=holding)
+                else:
+                    if permission is not None:
+                        done["permission"] = await agent_mode.change_codex_permission(
+                            pane, permission, self.mode_timing, still_allowed=holding)
+                    if model is not None:
+                        done["model"] = await agent_mode.change_codex_model(pane, model, self.mode_timing)
+            except agent_mode.ModeError as error:
+                if self.new_sessions:
+                    self.new_sessions.remember_agent_choice(session.backend_name, agent, **{
+                        name: body[name] for name in done})
+                raise error.http()
+            if self.new_sessions:
+                self.new_sessions.remember_agent_choice(session.backend_name, agent, **{name: body[name] for name in done})
+        target = (await self.tmux.resolve(*key, read_activity=True)).payload()
+        if self.new_sessions:
+            self.fill_launch_choices(target)
+        return web.json_response({"session": target, "changed": done}, headers={"Cache-Control": "no-store"})
+
+    async def answer_approval(self, request):
+        """Approve or decline the permission request an agent is showing, with the agent's own keys.
+
+        The device must hold input on the session, as for typing. Keys are sent only while the same request is on
+        screen, and the answer counts only once that request has gone."""
+        device = self.authenticate(request)
+        key = tuple(request.query.get(field, "") for field in ("socket", "id", "generation"))
+        controller = self.controllers.get(key)
+        if controller is None or controller.device_name != device.name or not device.control:
+            raise web.HTTPForbidden(text="Take input control before answering the agent's request.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid approval request.")
+        if (not isinstance(body, dict) or set(body) - {"approval_id", "choice", "note"}
+                or not isinstance(body.get("approval_id"), str) or not isinstance(body.get("choice"), str)
+                or not re.fullmatch(r"[0-9a-f]{16}", body["approval_id"]) or not re.fullmatch(r"[1-9]", body["choice"])):
+            raise web.HTTPBadRequest(text="Choose one of the request's options.")
+        if key[0] == "iterm2":
+            raise web.HTTPConflict(text="Answer in the terminal: native iTerm2 panes are not supported here.")
+        session = await self.tmux.resolve(*key, read_activity=True)
+        if session.kind != "tmux" or session.job_id is not None or not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session does not accept answers.")
+        agent = session.agent_name
+        if agent not in ("claude", "codex"):
+            raise web.HTTPConflict(text="Neither Claude Code nor Codex is running in this session.")
+        try:
+            note = agent_approval.clean_note(body["note"]) if body.get("note") is not None else None
+        except agent_mode.ModeError as error:
+            raise error.http()
+        if self.restarts is not None and key in self.restarts.active_sessions:
+            raise web.HTTPConflict(text="This session is restarting.")
+        lock = self.mode_locks.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            raise web.HTTPConflict(text="An answer is already being sent for this session.")
+        async with lock:
+            pane = agent_mode.TmuxPane(self.tmux, session.socket, session.id)
+            try:
+                await agent_approval.answer(
+                    pane, agent, body["approval_id"], body["choice"], note, self.mode_timing,
+                    still_allowed=lambda: self.controllers.get(key) is controller and not controller.socket.closed)
+            except agent_mode.ModeError as error:
+                raise error.http()
+        target = (await self.tmux.resolve(*key, read_activity=True)).payload()
+        if self.new_sessions:
+            self.fill_launch_choices(target)
+        return web.json_response({"session": target, "choice": body["choice"]}, headers={"Cache-Control": "no-store"})
+
+    async def answer_questions(self, request):
+        """Open, answer, skip or put away the questions Codex asks while it keeps working.
+
+        Same authorization as an approval: the device must hold input on the session. Codex shows these questions
+        in a panel that Shift+Left opens, which a phone cannot press, so the host presses it. Keys are sent only
+        while the same questions are on screen, and an answer counts only once Codex has moved on."""
+        device = self.authenticate(request)
+        key = tuple(request.query.get(field, "") for field in ("socket", "id", "generation"))
+        controller = self.controllers.get(key)
+        if controller is None or controller.device_name != device.name or not device.control:
+            raise web.HTTPForbidden(text="Take input control before answering the agent's questions.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid question request.")
+        if (not isinstance(body, dict) or set(body) - {"pending_id", "action", "choice", "text"}
+                or not isinstance(body.get("pending_id"), str) or not re.fullmatch(r"[0-9a-f]{16}", body["pending_id"])
+                or body.get("action") not in agent_question.ACTIONS
+                or (body.get("choice") is not None and (type(body["choice"]) is not int or not 1 <= body["choice"] <= 20))
+                or (body.get("text") is not None and not isinstance(body["text"], str))
+                or (body["action"] != "answer" and (body.get("choice") is not None or body.get("text") is not None))):
+            raise web.HTTPBadRequest(text="Choose an option or write an answer.")
+        if key[0] == "iterm2":
+            raise web.HTTPConflict(text="Answer in the terminal: native iTerm2 panes are not supported here.")
+        session = await self.tmux.resolve(*key, read_activity=True)
+        if session.kind != "tmux" or session.job_id is not None or not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session does not accept answers.")
+        agent = session.agent_name
+        if agent != "codex":
+            raise web.HTTPConflict(text="Codex is not running in this session.")
+        if self.restarts is not None and key in self.restarts.active_sessions:
+            raise web.HTTPConflict(text="This session is restarting.")
+        lock = self.mode_locks.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            raise web.HTTPConflict(text="An answer is already being sent for this session.")
+        async with lock:
+            pane = agent_mode.TmuxPane(self.tmux, session.socket, session.id)
+            try:
+                text = agent_question.clean_text(body["text"]) if body.get("text") is not None else None
+                await agent_question.answer(
+                    pane, agent, body["pending_id"], body["action"], body.get("choice"), text, self.mode_timing,
+                    still_allowed=lambda: self.controllers.get(key) is controller and not controller.socket.closed)
+            except agent_mode.ModeError as error:
+                raise error.http()
+        target = (await self.tmux.resolve(*key, read_activity=True)).payload()
+        if self.new_sessions:
+            self.fill_launch_choices(target)
+        return web.json_response({"session": target, "action": body["action"]}, headers={"Cache-Control": "no-store"})
+
     async def close_session(self, request):
         device = self.authenticate(request)
         if not (device.restart or device.close_sessions):
@@ -754,15 +1304,222 @@ class Host:
             session = await self.tmux.resolve(*key, read_activity=True)
             if session.kind == "login" or session.job_id is not None or not self.can_view(device, session):
                 raise web.HTTPForbidden(text="This session cannot be closed from the sidebar.")
-            # Check the generation again inside tmux before killing the session.
-            matches = f"#{{==:#{{pid}}.#{{start_time}}.#{{session_created}},{session.generation}}}"
-            code, output, _ = await self.tmux.run(session.socket, "if-shell", "-F", "-t", session.id, matches,
-                                                 f"kill-session -t '{session.id}'", "display-message -p stale")
-            if code or output.strip():
-                raise web.HTTPConflict(text="This session changed or could not be closed. Refresh the session list.")
-            if self.new_sessions:
-                self.new_sessions.remember_closed(session, observed_at)
+            if self.limit_switching is not None and self.new_sessions and session.backend_name:
+                self.limit_switching.store.clear_pending(
+                    self.new_sessions.lineages([session.backend_name]).get(session.backend_name, session.backend_name))
+            await self.kill_session(session, observed_at)
         return web.json_response({"closed": True}, headers={"Cache-Control": "no-store"})
+
+    # ---- Git for a session: worktree, changes, commit, push ----
+
+    async def git_session(self, request, device):
+        """Resolve the session named in the query to (session, folder, recorded worktree)."""
+        if not device.control or self.new_sessions is None:
+            raise web.HTTPForbidden(text="This device cannot use git in sessions.")
+        key = tuple(request.query.get(field, "") for field in ("socket", "id", "generation"))
+        if key[0] == "iterm2":
+            raise web.HTTPConflict(text="Git is available for tmux sessions only.")
+        session = await self.tmux.resolve(*key)
+        if session.kind != "tmux" or session.job_id is not None or not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session has no git changes view.")
+        recorded = self.new_sessions.recorded_worktree(session.backend_name)
+        folder = Path(recorded["path"]) if recorded and Path(recorded["path"]).is_dir() else Path(session.directory)
+        if not session.directory and not recorded:
+            raise web.HTTPConflict(text="The host could not read this session's folder.")
+        return session, folder, recorded
+
+    def git_lock(self, folder):
+        return self.git_locks.setdefault(str(folder), asyncio.Lock())
+
+    async def worktree_plan(self, request):
+        device = self.authenticate(request)
+        if self.new_sessions is None:
+            raise web.HTTPForbidden(text="This device cannot start sessions.")
+        branch = request.query.get("branch") or None
+        plan = await self.new_sessions.worktree_plan(device, request.query.get("project"), request.query.get("path"), branch)
+        return web.json_response(plan, headers={"Cache-Control": "no-store"})
+
+    async def session_git_summary(self, request):
+        device = self.authenticate(request)
+        _, folder, recorded = await self.git_session(request, device)
+        result = await asyncio.to_thread(session_git.summary, folder, recorded, tool_search_path())
+        return web.json_response({**result, "worktree_info": recorded}, headers={"Cache-Control": "no-store"})
+
+    async def session_git_diff(self, request):
+        device = self.authenticate(request)
+        _, folder, _ = await self.git_session(request, device)
+        area, name = request.query.get("area", ""), request.query.get("file", "")
+        if area not in {"staged", "unstaged", "untracked"} or not name or len(name) > 4096 or "\x00" in name:
+            raise web.HTTPBadRequest(text="Choose a changed file.")
+        result = await asyncio.to_thread(session_git.file_diff, folder, name, area, tool_search_path())
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def session_git_commit(self, request):
+        device = self.authenticate(request)
+        _, folder, _ = await self.git_session(request, device)
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Enter a commit message.")
+        message = body.get("message") if isinstance(body, dict) else None
+        async with self.git_lock(folder):
+            sha = await asyncio.to_thread(session_git.commit_all, folder, message, tool_search_path())
+        return web.json_response({"commit": sha}, headers={"Cache-Control": "no-store"})
+
+    async def session_git_push(self, request):
+        device = self.authenticate(request)
+        _, folder, _ = await self.git_session(request, device)
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Push needs the GitPont credential context.")
+        async with self.git_lock(folder):
+            result = await asyncio.to_thread(session_git.push, folder, body, tool_search_path())
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def session_worktree_remove(self, request):
+        device = self.authenticate(request)
+        if not (device.restart or device.close_sessions):
+            raise web.HTTPForbidden(text="This device cannot close sessions, and removing a worktree ends its session.")
+        session, folder, recorded = await self.git_session(request, device)
+        if recorded is None:
+            raise web.HTTPConflict(text="Only worktrees that Terminal created can be removed here.")
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or not all(isinstance(body.get(name, False), bool)
+                                                 for name in ("force", "delete_branch", "confirm_unpushed")):
+            raise web.HTTPBadRequest(text="Invalid worktree removal.")
+        path = tool_search_path()
+        async with self.git_lock(folder):
+            state = await asyncio.to_thread(session_git.removal_check, folder, recorded.get("base"), path)
+            if state["dirty"] and not body.get("force"):
+                return web.json_response({**state, "refused": "uncommitted",
+                                          "message": f"{state['dirty']} file(s) have uncommitted changes."}, status=409)
+            if body.get("delete_branch") and state["unpushed"] and not body.get("confirm_unpushed"):
+                return web.json_response({**state, "refused": "unpushed",
+                                          "message": f"{state['unpushed']} commit(s) are not pushed anywhere."}, status=409)
+            observed_at = time.time_ns()
+            await self.kill_session(session, observed_at)
+            result = await asyncio.to_thread(
+                session_git.remove_worktree, recorded["repo_root"], recorded["path"], recorded["branch"],
+                force=bool(body.get("force")), delete_branch=bool(body.get("delete_branch")), path=path)
+        return web.json_response({"removed": True, **state, **result}, headers={"Cache-Control": "no-store"})
+
+    async def kill_session(self, session, observed_at):
+        # Check the generation again inside tmux before killing the session.
+        matches = f"#{{==:#{{pid}}.#{{start_time}}.#{{session_created}},{session.generation}}}"
+        code, output, _ = await self.tmux.run(session.socket, "if-shell", "-F", "-t", session.id, matches,
+                                             f"kill-session -t '{session.id}'", "display-message -p stale")
+        if code or output.strip():
+            raise web.HTTPConflict(text="This session changed or could not be closed. Refresh the session list.")
+        if self.new_sessions:
+            self.new_sessions.remember_closed(session, observed_at)
+
+    async def continue_on_account(self, request):
+        """Continue a Claude Code session on another signed-in account of the same agent, then close the old session."""
+        device = self.authenticate(request)
+        if not device.control:
+            raise web.HTTPForbidden(text="This device cannot continue sessions on another account.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid account request.")
+        if not isinstance(body, dict) or self.new_sessions is None:
+            raise web.HTTPBadRequest(text="Invalid account request.")
+        key = tuple(body.get(field) for field in ("socket", "id", "generation"))
+        account = body.get("account")
+        if not all(isinstance(item, str) for item in (*key, account)):
+            raise web.HTTPBadRequest(text="Choose a session and an account.")
+        try:
+            identity = UUID(body["request_id"]).hex
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise web.HTTPBadRequest(text="A request ID is required.")
+        sessions = self.new_sessions
+        recorded = sessions.recorded_request(device, identity)
+        if recorded is not None:
+            result = await asyncio.shield(recorded) if isinstance(recorded, asyncio.Task) else recorded
+            if result.get("state") != "created":
+                raise web.HTTPConflict(text=result.get("message") or "The session could not be started on that account.")
+            return web.json_response(await self.finish_account_change(key, result), headers={"Cache-Control": "no-store"})
+        if key[0] == "iterm2":
+            raise web.HTTPConflict(text="Only tmux sessions can continue on another account.")
+        session = await self.tmux.resolve(*key, read_activity=True)
+        controller = self.controllers.get(key)
+        if (session.kind != "tmux" or session.job_id is not None or not self.can_view(device, session)
+                or (controller is not None and controller.device_name != device.name)):
+            raise web.HTTPForbidden(text="This device cannot change the account of this session.")
+        home = sessions.home
+        accounts = {item["id"] for item in agent_launch.accounts("claude", home)}
+        if account not in accounts:
+            raise web.HTTPBadRequest(text="That account is unavailable on this host.")
+        if session.agent_name != "claude":
+            raise web.HTTPConflict(text="Only Claude Code sessions can continue on another account.")
+        status, data, _ = await self.tmux.run(
+            session.socket, "display-message", "-p", "-t", session.id,
+            "#{pane_pid}\t#{pane_tty}\t#{@gitkittie_agent_state}\t#{pane_current_path}")
+        fields = data.decode("utf-8", errors="replace").rstrip("\n").split("\t", 3) if status == 0 else []
+        path = await asyncio.to_thread(self.conversation_file, session, *fields) if len(fields) == 4 else None
+        found = await asyncio.to_thread(conversations.claude_identity, path, home) if path else None
+        if found is None:
+            raise web.HTTPConflict(text="No Claude Code conversation was found for this session.")
+        conversation, current = found
+        if account == current:
+            raise web.HTTPBadRequest(text="The session already runs on that account.")
+        if session.agent_state == "running" or session.subagents_working:
+            raise web.HTTPConflict(text="The agent is working. Wait until it is idle.")
+        # Without activity hooks the host has no reported state. Claude Code's own process file still says.
+        process = await asyncio.to_thread(conversations.claude_process, int(fields[0]), fields[1]) if fields[0].isdecimal() else None
+        if process is not None and await asyncio.to_thread(conversations.claude_busy, home, *process):
+            raise web.HTTPConflict(text="The agent is working. Wait until it is idle.")
+        folder = Path(fields[3]).resolve()
+        if conversations.project_slug(folder) != Path(path).resolve().parent.name:
+            raise web.HTTPConflict(text="The conversation does not belong to the folder of this session.")
+        project_id = self.account_project(device, session, folder)
+        # The same checks a new session uses: the device may start sessions in this project and folder.
+        sessions.folder(device, project_id, str(folder))
+        model, permissions = sessions.claude_choices(session.backend_name)
+        record = json.dumps({"tool": "claude", "model": model, "permissions": permissions, "account": account},
+                            sort_keys=True)
+        title = (session.name.strip() or "Claude")[:80]
+        try:
+            await asyncio.to_thread(conversations.copy_claude_conversation, home, path, account)
+        except conversations.CopyRefused as error:
+            raise web.HTTPConflict(text=str(error))
+        started = await sessions.request(device, {"request_id": identity, "project": project_id, "title": title},
+                                         {"folder": str(folder), "agent": record, "session": conversation,
+                                          "account": account})
+        if started.get("state") != "created":
+            raise web.HTTPConflict(text=started.get("message") or "The session could not be started on that account.")
+        return web.json_response(await self.finish_account_change(key, started), headers={"Cache-Control": "no-store"})
+
+    def account_project(self, device, session, folder):
+        projects = self.new_sessions.projects
+        if session.project in projects and session.project in device.session_destinations:
+            return session.project
+        for project_id, project in sorted(projects.items()):
+            if (project_id != HOME_DESTINATION and project_id in device.session_destinations
+                    and project.socket == session.socket and folder.is_relative_to(project.directory)):
+                return project_id
+        if HOME_DESTINATION in device.session_destinations and HOME_DESTINATION in projects \
+                and projects[HOME_DESTINATION].socket == session.socket:
+            return HOME_DESTINATION
+        raise web.HTTPForbidden(text="This device cannot start sessions in the folder of this session.")
+
+    async def finish_account_change(self, key, started):
+        """Close the old session once the new one is up. A failure to close never undoes the new session."""
+        result = {"session": started["session"], "closed": False}
+        try:
+            old = await self.tmux.resolve(*key, read_activity=True)
+        except web.HTTPException:
+            return {**result, "closed": True}
+        try:
+            await self.kill_session(old, time.time_ns())
+            result["closed"] = True
+        except web.HTTPException as error:
+            result["message"] = (error.text or "The previous session could not be closed.")
+        return result
 
     async def codex_resume(self, request):
         device = self.authenticate(request)
@@ -976,6 +1733,17 @@ class Host:
             await asyncio.gather(output_task, return_exceptions=True)
         return ws
 
+    async def close_viewers(self, key: "SessionKey", reason: str = REPLACED_REASON):
+        """End every device's attachment to a session that continues as another one (an account switch).
+
+        The clients read the close reason and look for the successor instead of retrying a session that is gone,
+        so no device keeps a frozen screen it cannot type in."""
+        for viewer in list(self.viewers.get(key, ())):
+            try:
+                await asyncio.wait_for(viewer.socket.close(code=WSCloseCode.GOING_AWAY, message=reason.encode()), timeout=2)
+            except (ConnectionError, TimeoutError):
+                pass
+
     def set_controller(self, key, viewer):
         if viewer is None:
             self.controllers.pop(key, None)
@@ -1111,8 +1879,29 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     app.router.add_post("/v1/session-image", host.upload_image)
     app.router.add_post("/v1/session-name", host.rename_session)
     app.router.add_post("/v1/session-close", host.close_session)
+    app.router.add_post("/v1/session-agent-mode", host.change_agent_mode)
+    app.router.add_post("/v1/session-approval", host.answer_approval)
+    app.router.add_post("/v1/session-questions", host.answer_questions)
+    app.router.add_post("/v1/session-account", host.continue_on_account)
+    if host.limit_switching is not None:
+        app.router.add_post("/v1/session-limit-switch", host.limit_switching.request)
+        app.on_startup.append(host.limit_switching.start)
+        app.on_cleanup.append(host.limit_switching.stop)
+    if host.moves is not None:
+        session_move_host.mount(app, host)
     app.router.add_post("/v1/host-appearance", host.edit_appearance)
+    app.router.add_get("/v1/sidebar-layout", host.sidebar_layout)
+    app.router.add_put("/v1/sidebar-layout", host.edit_sidebar_layout)
     app.router.add_post("/v1/agent-setup", host.agent_setup)
+    app.router.add_get("/v1/agent-usage", host.agent_usage, allow_head=False)
+    app.router.add_post("/v1/host-settings", host.edit_host_settings)
+    app.router.add_get("/v1/worktree-plan", host.worktree_plan, allow_head=False)
+    app.router.add_get("/v1/session-git", host.session_git_summary, allow_head=False)
+    app.router.add_get("/v1/session-git-diff", host.session_git_diff, allow_head=False)
+    app.router.add_post("/v1/session-git-commit", host.session_git_commit)
+    app.router.add_post("/v1/session-git-push", host.session_git_push)
+    app.router.add_post("/v1/session-worktree-remove", host.session_worktree_remove)
+    app.router.add_route("*", r"/v1/preview/{key}/{port:\d{1,5}}{tail:(?:/.*)?}", host.preview)
     app.router.add_get("/v1/session-codex-resume", host.codex_resume, allow_head=False)
     if host.pairing is not None:
         app.router.add_post("/v1/pair", host.redeem_invite)
@@ -1157,6 +1946,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
         app.cleanup_ctx.append(monitor_pairings)
     if host.new_sessions is not None:
         app.router.add_post("/v1/sessions", host.new_session)
+        app.router.add_post("/v1/sessions/restore-all", host.restore_all)
         app.router.add_get("/v1/session-directories", host.session_directories, allow_head=False)
         app.router.add_get("/v1/session-matches", host.matching_sessions, allow_head=False)
 
@@ -1164,6 +1954,21 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
             await host.new_sessions.reconcile_replacements()
 
         app.on_startup.append(reconcile_sessions)
+
+        async def restore_after_restart(app):
+            async def attempt():
+                # tmux can need a moment after a restart. Stop once the boot has been looked at.
+                for _ in range(40):
+                    if await host.automatic_restore():
+                        return
+                    await asyncio.sleep(15)
+
+            task = asyncio.create_task(attempt())
+            yield
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        app.cleanup_ctx.append(restore_after_restart)
     if host.jobs is not None:
         mount_jobs(app, host)
     if host.restarts is not None:
@@ -1187,6 +1992,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
         await asyncio.gather(*(socket.close(code=1001) for socket in sockets), return_exceptions=True)
 
     app.on_shutdown.append(close_attachments)
+    app.on_cleanup.append(lambda _app: host.previews.close())
 
     async def clean_images(_app):
         if host.image_directory is not None:

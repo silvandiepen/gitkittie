@@ -7,6 +7,10 @@ complete lines are used.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
+import time
 from datetime import datetime
 import re
 from pathlib import Path
@@ -26,6 +30,9 @@ MAX_TEXT = 48 * 1024
 MAX_CALL = 2 * 1024
 MAX_RESULT = 8 * 1024
 MAX_TRANSCRIPT_PATH = 1024
+# A page request may wait this long for the file to grow, checking every WAIT_STEP seconds.
+MAX_WAIT = 25
+WAIT_STEP = 0.15
 LARGE_RECORD = "A very large record was skipped"
 THREAD = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 AGENTS = ("claude", "codex")
@@ -92,6 +99,48 @@ def claude_started(pane_pid, terminal):
     return None
 
 
+def claude_process(pane_pid, terminal):
+    """Process id and start time of the Claude process on this pane's terminal, or None."""
+    try:
+        pane = psutil.Process(pane_pid)
+        for process in [pane, *pane.children(recursive=True)]:
+            if agent_on_terminal(process_details(process.pid), "claude", terminal):
+                return process.pid, process.create_time()
+    except psutil.Error:
+        return None
+    return None
+
+
+def locate_claude_by_process(home, pid, started):
+    """Claude Code keeps a small file per running process that names its conversation and folder.
+
+    That ties a pane to its own conversation when several sessions run in one folder.
+    """
+    for account in agent_launch.account_folders(agent_launch.AGENTS["claude"], home):
+        record = agent_launch.read_object(account / "sessions" / f"{pid}.json")
+        identity, folder, began = record.get("sessionId"), record.get("cwd"), record.get("startedAt")
+        if (record.get("pid") != pid or not isinstance(identity, str) or not agent_launch.CLAUDE_SESSION.fullmatch(identity)
+                or not isinstance(folder, str) or type(began) is not int):
+            continue
+        # A process id is reused over time. The file must belong to this process.
+        if abs(began / 1000 - started) > 120:
+            continue
+        path = accept(account / "projects" / project_slug(folder) / f"{identity}.jsonl", "claude", home)
+        if path is not None:
+            return path
+    return None
+
+
+def claude_busy(home, pid, started):
+    """Whether Claude Code's own per-process file says this process is in the middle of a turn."""
+    for account in agent_launch.account_folders(agent_launch.AGENTS["claude"], home):
+        record = agent_launch.read_object(account / "sessions" / f"{pid}.json")
+        began = record.get("startedAt")
+        if record.get("pid") == pid and type(began) is int and abs(began / 1000 - started) <= 120:
+            return record.get("status") == "busy"
+    return False
+
+
 def transcript_from_report(report):
     if not isinstance(report, str) or not report.startswith("{"):
         return None
@@ -125,6 +174,123 @@ def locate_claude(home, report, folder, started):
             if modified >= started and (newest is None or modified > newest[0]):
                 newest = (modified, candidate)
     return accept(newest[1], "claude", home) if newest else None
+
+
+def claude_identity(path, home):
+    """The session id and account folder name of a located Claude conversation file, or None."""
+    try:
+        resolved = Path(path).resolve(strict=True)
+        if (accept(resolved, "claude", home) is None or resolved.parents[1].name != "projects"
+                or not agent_launch.CLAUDE_SESSION.fullmatch(resolved.stem)):
+            return None
+        for folder in agent_launch.account_folders(agent_launch.AGENTS["claude"], home):
+            if folder.resolve() == resolved.parents[2]:
+                return resolved.stem, folder.name
+    except (OSError, RuntimeError, ValueError, IndexError):
+        return None
+    return None
+
+
+def claude_file(home, session_id, account, folder):
+    """The conversation file Claude would resume from this folder, or None when it is gone."""
+    if (not agent_launch.CLAUDE_SESSION.fullmatch(session_id or "") or account not in
+            {item.name for item in agent_launch.account_folders(agent_launch.AGENTS["claude"], home)}):
+        return None
+    return accept(home / account / "projects" / project_slug(folder) / f"{session_id}.jsonl", "claude", home)
+
+
+class CopyRefused(Exception):
+    pass
+
+
+def replace_if_newer(source, target, folder):
+    """Copy `source` to `target` through a temporary file in `folder` and an atomic rename, unless the target is
+    already at least as large and as new. Returns True when the file was written."""
+    if target.exists():
+        before, after = source.stat(), target.stat()
+        if not (before.st_size > after.st_size or before.st_mtime > after.st_mtime):
+            return False
+    handle, temporary = tempfile.mkstemp(dir=folder, prefix=".copy-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as writer, open(source, "rb") as reader:
+            shutil.copyfileobj(reader, writer)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return True
+
+
+def copy_claude_conversation(home, source, account):
+    """Copy one located Claude conversation file into another account's folder for the same project.
+
+    Only that one file moves. It is replaced in the target only when the source is larger or newer, through a
+    temporary file in the same folder and an atomic rename. Symlinks are refused at both ends. Returns the target path.
+    """
+    resolved = accept(source, "claude", home)
+    identity = claude_identity(resolved, home) if resolved else None
+    if identity is None:
+        raise CopyRefused("The conversation file could not be verified.")
+    _, current = identity
+    folders = {item.name: item for item in agent_launch.account_folders(agent_launch.AGENTS["claude"], home)}
+    if account not in folders or account == current:
+        raise CopyRefused("That account is unavailable.")
+    try:
+        projects = folders[account] / "projects"
+        folder = projects / resolved.parent.name
+        for existing in (folders[account], projects, folder):
+            if existing.is_symlink():
+                raise CopyRefused("The target account has a linked conversation folder.")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = folder / resolved.name
+        if target.is_symlink():
+            raise CopyRefused("The target conversation file is a link.")
+        replace_if_newer(resolved, target, folder)
+    except OSError as error:
+        raise CopyRefused("The conversation could not be copied to that account.") from error
+    if accept(target, "claude", home) is None:
+        raise CopyRefused("The conversation could not be verified in that account.")
+    return target
+
+
+CODEX_ROLLOUT = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[0-9a-fA-F-]{36}\.jsonl")
+
+
+def copy_codex_conversation(home, source, account):
+    """Copy one located Codex rollout into another account's `sessions/<year>/<month>/<day>/` folder.
+
+    The dated folder stays the one the conversation was started in, which is where `codex resume` looks. The file is
+    replaced only when the source is larger or newer; links are refused at both ends. Returns the target path.
+    """
+    resolved = accept(source, "codex", home)
+    if resolved is None or not CODEX_ROLLOUT.fullmatch(resolved.name):
+        raise CopyRefused("The conversation file could not be verified.")
+    folders = {item.name: item for item in agent_launch.account_folders(agent_launch.AGENTS["codex"], home)}
+    try:
+        current = next((name for name, folder in folders.items() if folder.resolve() == resolved.parents[4]), None)
+        dated = [resolved.parents[index].name for index in (2, 1, 0)]
+    except IndexError:
+        current = None
+    if current is None or account not in folders or account == current or resolved.parents[3].name != "sessions" \
+            or not all(part.isdigit() for part in dated):
+        raise CopyRefused("That account is unavailable.")
+    try:
+        base = folders[account]
+        folder = base / "sessions" / Path(*dated)
+        for existing in (base, *(base / "sessions" / Path(*dated[:count]) for count in range(0, 4))):
+            if existing.is_symlink():
+                raise CopyRefused("The target account has a linked conversation folder.")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = folder / resolved.name
+        if target.is_symlink():
+            raise CopyRefused("The target conversation file is a link.")
+        replace_if_newer(resolved, target, folder)
+    except OSError as error:
+        raise CopyRefused("The conversation could not be copied to that account.") from error
+    if accept(target, "codex", home) is None:
+        raise CopyRefused("The conversation could not be verified in that account.")
+    return target
 
 
 def locate_codex(home, thread):
@@ -258,9 +424,11 @@ def cut(value, limit):
     return raw[:limit].decode("utf-8", "ignore"), True
 
 
-def message(identity, role, kind, text, *, time=None, name=None, call=None, limit=MAX_TEXT):
+def message(identity, role, kind, text, *, time=None, name=None, call=None, limit=MAX_TEXT, error=False):
     text, truncated = cut(text, limit)
     result = {"id": identity, "role": role, "kind": kind, "text": text}
+    if error:
+        result["error"] = True
     if name:
         result["name"] = name[:120]
     if call:
@@ -313,9 +481,16 @@ def result_text(content):
     return ""
 
 
-def tool_result(identity, content, call, time):
-    return message(identity, "tool", "tool_result", result_text(content), time=time,
-                   call=call if isinstance(call, str) else None, limit=MAX_RESULT)
+EXIT_CODE = re.compile(r"^\s*(?:Process exited with code|Exit code:?)\s+(-?\d+)", re.IGNORECASE)
+
+
+def tool_result(identity, content, call, time, *, failed=False):
+    """A tool result. `error` is set when the agent flagged it, or when it reports a non-zero exit code."""
+    text = result_text(content)
+    match = EXIT_CODE.match(text)
+    return message(identity, "tool", "tool_result", text, time=time,
+                   call=call if isinstance(call, str) else None, limit=MAX_RESULT,
+                   error=failed or (match is not None and int(match[1]) != 0))
 
 
 def strip_wrappers(text):
@@ -357,7 +532,8 @@ def claude_messages(record, start):
         elif block_type == "tool_use":
             found.append(tool_call(identity, block.get("name"), block.get("input"), block.get("id"), time))
         elif block_type == "tool_result":
-            found.append(tool_result(identity, block.get("content"), block.get("tool_use_id"), time))
+            found.append(tool_result(identity, block.get("content"), block.get("tool_use_id"), time,
+                                         failed=block.get("is_error") is True))
     return found
 
 
@@ -413,6 +589,132 @@ def normalise(agent, body, start):
         return (claude_messages if agent == "claude" else codex_messages)(record, start)
     except (AttributeError, TypeError, KeyError):
         return []
+
+
+# What the agent is doing right now
+
+LIVE_SCAN = 1024 * 1024
+LIVE_RECORDS = 400
+LIVE_INPUT = 600
+INTERRUPTED = "[Request interrupted by user"
+
+
+def live_call(name, arguments, call, stamp):
+    text, _ = cut(compact(arguments, LIVE_INPUT), LIVE_INPUT)
+    entry = {"call": call[:200] if isinstance(call, str) else "", "name": (name if isinstance(name, str) else "tool")[:120],
+             "input": text}
+    if isinstance(stamp, str) and 0 < len(stamp) <= 40:
+        entry["time"] = stamp
+    return entry
+
+
+def claude_live(records):
+    """(turn_open, open_calls) from Claude Code records, newest first.
+
+    A turn is open until an assistant record ends it (`end_turn`), a `turn_duration` record follows it, or the
+    reader interrupted it. A tool call is open while no `tool_result` for its id follows it in the same turn.
+    """
+    answered, calls, turn_open = set(), [], None
+    for record in records:
+        kind = record.get("type")
+        if record.get("isSidechain"):
+            continue
+        if kind == "system":
+            if record.get("subtype") == "turn_duration":
+                if turn_open is None:
+                    turn_open = False
+                break
+            continue
+        body = record.get("message")
+        content = body.get("content") if isinstance(body, dict) else None
+        blocks = content if isinstance(content, list) else ([{"type": "text", "text": content}] if isinstance(content, str) else [])
+        if kind == "assistant":
+            if turn_open is None:
+                turn_open = body.get("stop_reason") not in ("end_turn", "stop_sequence", "max_tokens", "refusal")
+                if not turn_open:
+                    break
+            for block in reversed(blocks):
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") not in answered:
+                    calls.append(live_call(block.get("name"), block.get("input"), block.get("id"), record.get("timestamp")))
+        elif kind == "user":
+            texts = [block for block in blocks if isinstance(block, dict) and block.get("type") == "text"]
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                    answered.add(block["tool_use_id"])
+            if texts and not record.get("isMeta"):
+                if turn_open is None:
+                    turn_open = not str(texts[0].get("text", "")).lstrip().startswith(INTERRUPTED)
+                break
+            if turn_open is None and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                turn_open = True
+    return bool(turn_open), [call for call in reversed(calls) if call["call"] not in answered]
+
+
+def codex_live(records):
+    """(turn_open, open_calls) from Codex rollout records, newest first."""
+    answered, calls, turn_open = set(), [], None
+    for record in records:
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("type")
+        if record.get("type") == "event_msg":
+            if kind in ("task_complete", "turn_aborted"):
+                if turn_open is None:
+                    turn_open = False
+                break
+            if kind == "task_started":
+                if turn_open is None:
+                    turn_open = True
+                break
+        elif record.get("type") == "response_item":
+            call = payload.get("call_id")
+            if kind in ("function_call_output", "custom_tool_call_output") and isinstance(call, str):
+                answered.add(call)
+            elif kind in ("function_call", "custom_tool_call", "local_shell_call") and isinstance(call, str) and call not in answered:
+                arguments = payload.get("arguments") if kind == "function_call" else (
+                    payload.get("input") if kind == "custom_tool_call" else payload.get("action"))
+                calls.append(live_call(payload.get("name") or "shell", arguments, call, record.get("timestamp")))
+            if turn_open is None:
+                turn_open = True
+    return bool(turn_open), list(reversed(calls))
+
+
+def read_live(path, agent):
+    """What the agent is doing now: {"turn_open", "calls": [open tool calls, oldest first], "age": seconds since the
+    file changed}. Reads at most the last megabyte, newest records first."""
+    if agent not in AGENTS:
+        return None
+    with open(path, "rb") as raw:
+        reader = _Counting(raw)
+        size = reader.size()
+        top = reader.last_newline_end(size)
+        records = []
+        for start, body, _ in lines_backward(reader, top):
+            if len(records) >= LIVE_RECORDS or top - start >= LIVE_SCAN:
+                break
+            if body is None:
+                continue
+            try:
+                record = json.loads(body)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(record, dict):
+                records.append(record)
+        modified = os.fstat(raw.fileno()).st_mtime
+    try:
+        turn_open, calls = (claude_live if agent == "claude" else codex_live)(iter(records))
+    except (AttributeError, TypeError, KeyError):
+        return None
+    return {"turn_open": turn_open, "calls": calls if turn_open else [], "age": max(0, int(time.time() - modified))}
+
+
+def has_lines_after(path, offset):
+    """True when the file holds a complete line after `offset` (a half-written last line does not count)."""
+    with open(path, "rb") as raw:
+        reader = _Counting(raw)
+        size = reader.size()
+        return size > offset and reader.last_newline_end(size) > offset
 
 
 def read_page(path, agent, *, before=None, after=None, limit=DEFAULT_LIMIT, stats=None):
