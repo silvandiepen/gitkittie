@@ -84,9 +84,13 @@ struct SettingsView: View {
             VStack(spacing: 10) {
                 AppLogoView(size: 44)
                 if isSidebarExpanded {
-                    Text("GitKittie Folder")
-                        .font(.headline)
-                        .foregroundStyle(.secondary)
+                    VStack(spacing: 1) {
+                        Text("Folder")
+                            .font(.headline)
+                        Text("by GitKittie")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -202,7 +206,7 @@ struct SettingsView: View {
                     systemImage: "power",
                     tint: .gray,
                     title: "Open at login",
-                    detail: "Start GitKittie Folder in the menu bar when you log in."
+                    detail: "Start Folder in the menu bar when you log in."
                 ) {
                     Toggle(
                         "Open at login",
@@ -244,10 +248,10 @@ struct SettingsView: View {
     }
 
     private var githubSettings: some View {
-        SettingsPane(title: "GitHub", subtitle: "Connect GitKittie Folder to GitHub and manage HTTPS token access.") {
+        SettingsPane(title: "GitHub", subtitle: "Connect Folder to GitHub and manage HTTPS token access.") {
             SettingsGroup(
                 title: "Account",
-                footer: "GitKittie Folder stores GitHub access in macOS Keychain and uses HTTPS repository URLs by default."
+                footer: "Folder stores GitHub access in macOS Keychain and uses HTTPS repository URLs by default."
             ) {
                 SettingsFieldRow(
                     systemImage: appModel.hasGitHubToken ? "key.fill" : "key",
@@ -305,7 +309,7 @@ struct SettingsView: View {
                             systemImage: "person.crop.circle.badge.checkmark",
                             tint: .purple,
                             title: "GitHub account",
-                            detail: "Sign in on github.com and approve GitKittie Folder."
+                            detail: "Sign in on github.com and approve Folder."
                         ) {
                             Button(isConnectingGitHub ? "Waiting for GitHub…" : "Connect GitHub", systemImage: "link") {
                                 connectGitHub()
@@ -468,7 +472,7 @@ struct SettingsView: View {
                 let authorization = try await appModel.requestGitHubConnectionCode()
                 await MainActor.run {
                     gitHubAuthorization = authorization
-                    gitHubConnectionMessage = "Enter this code on GitHub, then approve GitKittie Folder."
+                    gitHubConnectionMessage = "Enter this code on GitHub, then approve Folder."
                     NSWorkspace.shared.open(authorization.verificationURI)
                 }
                 let connected = await appModel.finishGitHubConnection(authorization)
@@ -1322,7 +1326,7 @@ private struct AddFolderSheet: View {
                 let authorization = try await appModel.requestGitHubConnectionCode()
                 await MainActor.run {
                     gitHubAuthorization = authorization
-                    gitHubConnectionMessage = "Enter this code on GitHub, then approve GitKittie Folder."
+                    gitHubConnectionMessage = "Enter this code on GitHub, then approve Folder."
                     NSWorkspace.shared.open(authorization.verificationURI)
                 }
                 let connected = await appModel.finishGitHubConnection(authorization)

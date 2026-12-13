@@ -57,7 +57,7 @@ struct MenuBarView: View {
 
             Divider()
 
-            Button("Quit GitKittie Folder", systemImage: "power") {
+            Button("Quit Folder", systemImage: "power") {
                 NSApp.terminate(nil)
             }
             .keyboardShortcut("q")
@@ -77,8 +77,11 @@ struct MenuBarView: View {
                     .resizable()
                     .renderingMode(.template)
                     .frame(width: 16, height: 16)
-                Text("GitKittie Folder")
+                Text("Folder")
                     .font(.headline)
+                Text("by GitKittie")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Text(summaryText)
                 .font(.caption)
