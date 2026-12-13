@@ -700,6 +700,9 @@ final class AppModel {
             do {
                 let outcome = try await syncEngine.sync(config.folders[index], options: syncOptions())
                 apply(outcome.folder)
+                if let renewedKey = outcome.renewedSSHKeyBookmark {
+                    config.app.sshPrivateKeyBookmarkData = renewedKey
+                }
                 successCount += 1
                 if outcome.changed { changedCount += 1 }
                 lastMessage = "\(outcome.folder.name): \(outcome.message)"

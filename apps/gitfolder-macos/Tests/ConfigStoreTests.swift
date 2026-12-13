@@ -142,6 +142,52 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(remoteHead.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
+    /// A folder that signs in with a GitHub token never uses the SSH key, so a saved key it
+    /// can't open (stale after an OS upgrade, or moved) must not stop it syncing. It did: every
+    /// sync failed with "Folder access needs to be refreshed." (GITKIT-164).
+    func testTokenFolderIsNotStoppedByASavedSSHKeyItCannotOpen() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = SyncedFolder.create(
+            name: "source",
+            localPath: root.path,
+            bookmarkData: nil,
+            repoUrl: "https://github.com/silvandiepen/documents.git",
+            authMode: .githubToken,
+            branch: "main"
+        )
+        // No token, so the sync stops at the token check: proof it got past the key, which
+        // used to fail first with "Folder access needs to be refreshed.".
+        let options = GitSyncOptions(
+            gitAuthorName: "GitFolder Test",
+            gitAuthorEmail: "gitfolder@example.com",
+            githubToken: nil,
+            sshPrivateKeyPath: nil,
+            sshPrivateKeyBookmarkData: Data("not a bookmark".utf8)
+        )
+
+        do {
+            _ = try await GitSyncEngine().sync(folder, options: options)
+            XCTFail("Expected missing GitHub token error")
+        } catch let error as GitSyncError {
+            XCTAssertEqual(error, .missingGitHubToken)
+        }
+    }
+
+    /// A bookmark that still resolves is used even when macOS calls it stale; resolving it
+    /// no longer throws, so the folder keeps syncing and its bookmark is renewed.
+    func testResolvingABookmarkReportsStalenessInsteadOfFailing() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = FolderAccessService()
+        let data = try service.bookmarkData(for: root)
+
+        let resolved = try service.resolveBookmark(data)
+
+        XCTAssertEqual(resolved.url.resolvingSymlinksInPath().path, root.resolvingSymlinksInPath().path)
+        XCTAssertNotNil(service.renewedBookmark(for: resolved.url))
+    }
+
     /// A light checkout that leaves `attachments/` out: a card edit syncs, and so does a
     /// new attachment made locally in a left-out folder (plain `git add -A` refuses it).
     func testSyncWorksInASparseCheckoutIncludingNewFilesInLeftOutFolders() async throws {
