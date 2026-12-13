@@ -103,6 +103,35 @@ final class LaneSwipeAndFavoritesTests: XCTestCase {
         XCTAssertEqual(files("Pets", "5. Done"), [])
     }
 
+    func testKeyboardMovesGoOneLaneAndDoneSkipsToTheEndAndBoardShortcutsFollowFavourites() async throws {
+        let app = model()
+        await app.openBoard(repo, folder: "Pets")
+        app.stopWatching()
+        app.selectedCard = app.allCards.first
+        let next = await app.moveSelectedCard(.forward)
+        XCTAssertEqual(next?.id, "in-progress")
+        XCTAssertEqual(app.selectedCard?.fields.status, "in-progress", "the selection follows the card")
+        let back = await app.moveSelectedCard(.back)
+        XCTAssertEqual(back?.id, "todo")
+        let done = await app.moveSelectedCardToDone()
+        XCTAssertEqual(done?.id, "done")
+        XCTAssertEqual(files("Pets", "5. Done").count, 1)
+        let again = await app.moveSelectedCardToDone()
+        XCTAssertNil(again, "already there")
+
+        // ⌃1 is the first favourite, then the other boards in sidebar order.
+        app.setFavorite(repo.boards[2], in: repo, true)
+        XCTAssertEqual(app.boardShortcutTargets.map(\.board.folder), ["Zed", "Pets", "Amesh"])
+        let opened = await app.openBoardShortcut(1)
+        XCTAssertTrue(opened)
+        XCTAssertEqual(app.activeBoardFolder, "Zed")
+        let missing = await app.openBoardShortcut(9)
+        XCTAssertFalse(missing)
+        XCTAssertEqual(app.neighbourBoard(.forward)?.board.folder, "Pets")
+        app.showAllTasksHome()
+        XCTAssertTrue(app.isShowingAllTasks)
+    }
+
     // MARK: Favourites
 
     func testFavouritesPinInNameOrderAndUnpinningTakesThemOffAgain() throws {
