@@ -777,6 +777,8 @@ class Host:
         await self.attach_previews(previewable, sessions)
         if self.new_sessions:
             self.new_sessions.remember_inventory(previously_live, active, observed_at)
+            if not errors:
+                self.new_sessions.forget_crews({session.backend_name for session in live})
             await self.remember_claude_conversations(live)
             remembered = self.new_sessions.claude_accounts()
             lineages = self.new_sessions.lineages(payload["backend_name"] for payload in sessions)
@@ -864,6 +866,8 @@ class Host:
             payload["agent_handle"] = handle
         record = self.new_sessions.agent_choice(payload["backend_name"])
         if record is None or record.get("tool") != payload.get("agent_name"):
+            if handle is not None and (crew := self.new_sessions.crew_of(payload["backend_name"])) is not None:
+                payload["crew"] = crew
             return
         if isinstance(record.get("crew"), dict):
             payload["crew"] = record["crew"]

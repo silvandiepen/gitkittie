@@ -1475,6 +1475,12 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.05)
             self.assertIn("/crew master Bronto as claude-pro with codex-vps slave",
                           self.tmux("capture-pane", "-p", "-t", "crew agent"))
+            # A session Terminal did not start keeps its role, with its handle, in the session list.
+            listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
+            listed = next(item for item in listing["sessions"] if item["name"] == "crew agent")
+            self.assertEqual((listed["agent_handle"], listed["crew"]["role"], listed["crew"]["board"]),
+                             ("claude-pro", "master", "Bronto"))
+            self.assertEqual(listing["device"], "pro")
             # Another device holding input keeps the session to itself.
             async with self.client.ws_connect("/v1/attach", params=key, headers=self.headers("b")) as peer:
                 await peer.send_json({"type": "take_control"})
@@ -1488,6 +1494,8 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0.05)
             self.assertIn("Leave the crew on the Bronto board", self.tmux("capture-pane", "-p", "-t", "crew agent"))
+            listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
+            self.assertNotIn("crew", next(item for item in listing["sessions"] if item["name"] == "crew agent"))
 
     async def test_approval_answers_need_input_control_and_the_same_request_on_screen(self):
         import agent_approval

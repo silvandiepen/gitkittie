@@ -148,6 +148,8 @@ class NewSessions:
                 if column not in columns:
                     db.execute(f"ALTER TABLE new_sessions ADD COLUMN {column} {kind}")
             db.execute("CREATE INDEX IF NOT EXISTS session_replacement ON new_sessions(replaces)")
+            # Crew roles of agents Terminal did not start (their sessions have no agent record): by tmux session name.
+            db.execute("CREATE TABLE IF NOT EXISTS session_crews (backend_name TEXT PRIMARY KEY, crew TEXT NOT NULL)")
 
     async def close(self):
         await asyncio.gather(*self.pending.values(), return_exceptions=True)
@@ -690,18 +692,44 @@ class NewSessions:
                             (json.dumps(record, sort_keys=True), backend_name.removeprefix("gitkittie-")))
 
     def remember_crew(self, backend_name, tool, crew):
-        """Record (or with None, drop) a managed session's crew role, so a restore resumes it on duty or not at all."""
+        """Record (or with None, drop) a session's crew role. A session Terminal started keeps it in its agent record,
+        so a restore resumes it on duty; any other session keeps it by name while it runs. True when recorded."""
         record = self.agent_choice(backend_name)
-        if record is None or record.get("tool") != tool:
+        if record is not None and record.get("tool") == tool:
+            if crew is None:
+                record.pop("crew", None)
+            else:
+                record["crew"] = crew
+            with self.db:
+                self.db.execute("UPDATE new_sessions SET agent = ? WHERE id = ? AND login IS NULL",
+                                (json.dumps(record, sort_keys=True), backend_name.removeprefix("gitkittie-")))
+            return True
+        if not isinstance(backend_name, str) or not backend_name:
             return False
-        if crew is None:
-            record.pop("crew", None)
-        else:
-            record["crew"] = crew
         with self.db:
-            self.db.execute("UPDATE new_sessions SET agent = ? WHERE id = ? AND login IS NULL",
-                            (json.dumps(record, sort_keys=True), backend_name.removeprefix("gitkittie-")))
+            if crew is None:
+                self.db.execute("DELETE FROM session_crews WHERE backend_name = ?", (backend_name,))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO session_crews (backend_name, crew) VALUES (?, ?)",
+                                (backend_name, json.dumps(crew, sort_keys=True)))
         return True
+
+    def crew_of(self, backend_name):
+        """The crew role of a session that Terminal did not start, or None."""
+        row = self.db.execute("SELECT crew FROM session_crews WHERE backend_name = ?", (backend_name,)).fetchone()
+        try:
+            crew = json.loads(row[0]) if row else None
+        except ValueError:
+            return None
+        return crew if isinstance(crew, dict) else None
+
+    def forget_crews(self, live_names):
+        """Drop the roles of unmanaged sessions that no longer run (a new session could reuse the name)."""
+        names = [row[0] for row in self.db.execute("SELECT backend_name FROM session_crews")]
+        gone = [name for name in names if name not in live_names]
+        if gone:
+            with self.db:
+                self.db.executemany("DELETE FROM session_crews WHERE backend_name = ?", [(name,) for name in gone])
 
     @staticmethod
     def codex_words(agent):
