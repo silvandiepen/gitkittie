@@ -149,14 +149,10 @@ struct MobileTerminalControls: View {
 
     private var directKeys: some View {
         HStack(spacing: 0) {
+            key("Escape", icon: "escape") { input.send("\u{1b}") }
             key(input.keyboardVisible ? "Hide Keyboard" : "Show Keyboard",
                 icon: input.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard", action: input.toggleKeyboard)
-            Menu {
-                MobileTerminalKeyActions(input: input)
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Terminal Keys")
+            MobileKeyPaletteButton(input: input)
         }
     }
 
@@ -169,20 +165,235 @@ struct MobileTerminalControls: View {
     }
 }
 
+/// One key the palette can send, with the bytes and the name VoiceOver speaks.
+struct MobileKey: Identifiable, Equatable {
+    enum Payload: Equatable {
+        case bytes(String)
+        /// An unmodified arrow: "A" up, "B" down, "C" right, "D" left; the prefix follows the terminal's cursor mode.
+        case arrow(String)
+    }
+
+    let id: String
+    let label: String
+    let spoken: String
+    let payload: Payload
+    var symbol: String? = nil
+
+    static let escape = MobileKey(id: "esc", label: "Esc", spoken: "Escape", payload: .bytes("\u{1b}"))
+    static let tab = MobileKey(id: "tab", label: "Tab", spoken: "Tab", payload: .bytes("\t"))
+    /// Cycles Claude Code's permission mode.
+    static let shiftTab = MobileKey(id: "shift-tab", label: "⇧Tab", spoken: "Shift-Tab", payload: .bytes("\u{1b}[Z"))
+    static let controlC = MobileKey(id: "ctrl-c", label: "⌃C", spoken: "Control-C", payload: .bytes("\u{3}"))
+    static let controlD = MobileKey(id: "ctrl-d", label: "⌃D", spoken: "Control-D", payload: .bytes("\u{4}"))
+    static let returnKey = MobileKey(id: "return", label: "Return", spoken: "Return", payload: .bytes("\r"), symbol: "return")
+    static let up = MobileKey(id: "up", label: "Up", spoken: "Up", payload: .arrow("A"), symbol: "arrow.up")
+    static let down = MobileKey(id: "down", label: "Down", spoken: "Down", payload: .arrow("B"), symbol: "arrow.down")
+    static let left = MobileKey(id: "left", label: "Left", spoken: "Left", payload: .arrow("D"), symbol: "arrow.left")
+    static let right = MobileKey(id: "right", label: "Right", spoken: "Right", payload: .arrow("C"), symbol: "arrow.right")
+    // xterm's modified arrows (CSI 1;2 for Shift). Codex switches between its prompt and its questions with Shift-Left/Right.
+    static let shiftUp = MobileKey(id: "shift-up", label: "⇧↑", spoken: "Shift-Up", payload: .bytes("\u{1b}[1;2A"))
+    static let shiftDown = MobileKey(id: "shift-down", label: "⇧↓", spoken: "Shift-Down", payload: .bytes("\u{1b}[1;2B"))
+    static let shiftLeft = MobileKey(id: "shift-left", label: "⇧←", spoken: "Shift-Left", payload: .bytes("\u{1b}[1;2D"))
+    static let shiftRight = MobileKey(id: "shift-right", label: "⇧→", spoken: "Shift-Right", payload: .bytes("\u{1b}[1;2C"))
+
+    static let row: [MobileKey] = [.escape, .tab, .shiftTab, .controlC, .controlD, .returnKey]
+    static let arrows: [MobileKey] = [.up, .left, .down, .right]
+    static let shiftArrows: [MobileKey] = [.shiftUp, .shiftLeft, .shiftDown, .shiftRight]
+    static let all: [MobileKey] = row + arrows + shiftArrows
+}
+
+extension MobileTerminalInput {
+    func send(_ key: MobileKey) {
+        switch key.payload {
+        case .bytes(let bytes): send(bytes)
+        case .arrow(let direction): arrow(direction)
+        }
+    }
+}
+
+private struct MobileKeyFrames: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// The keys button. Press and hold opens a palette; slide onto a key (it lights up with a light tick) and lift to send it,
+/// and the palette closes. A quick tap leaves the palette open as an ordinary one: tap a key, and it closes.
+/// VoiceOver gets the same keys as actions on the button.
+struct MobileKeyPaletteButton: View {
+    let input: MobileTerminalInput
+
+    @State private var visible = false
+    @State private var sticky = false
+    @State private var hover: String?
+    @State private var frames: [String: CGRect] = [:]
+    @State private var touch: (start: Date, origin: CGPoint, wasSticky: Bool)?
+    @State private var moved = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let space = "terminal-key-palette"
+
+    var body: some View {
+        trigger
+            .overlay(alignment: .bottomTrailing) {
+                if visible {
+                    palette
+                        .offset(y: -52)
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
+                        .accessibilityHidden(!sticky)
+                }
+            }
+            .coordinateSpace(name: Self.space)
+            .onPreferenceChange(MobileKeyFrames.self) { frames = $0 }
+    }
+
+    private var trigger: some View {
+        Image(systemName: visible ? "keyboard.fill" : "ellipsis")
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space))
+                .onChanged(changed).onEnded(ended))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Terminal Keys")
+            .accessibilityHint("Opens the key palette. The actions list every key.")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { setVisible(!(visible && sticky), sticky: true) }
+            .modifier(MobileKeyActions(keys: MobileKey.all) { send($0) })
+            .accessibilityIdentifier("terminal-keys")
+    }
+
+    private var palette: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) { ForEach(MobileKey.row) { keyView($0, width: 46) } }
+            HStack(alignment: .top, spacing: 14) {
+                dpad("Arrows", up: .up, left: .left, down: .down, right: .right)
+                dpad("Shift", up: .shiftUp, left: .shiftLeft, down: .shiftDown, right: .shiftRight)
+            }
+        }
+        .padding(10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5) }
+        .shadow(color: .black.opacity(0.35), radius: 14, y: 4)
+        .environment(\.colorScheme, .dark)
+        .background {
+            // Quick-tap mode: a tap anywhere else puts the palette away.
+            if sticky {
+                Color.clear.frame(width: 3000, height: 3000).contentShape(Rectangle())
+                    .onTapGesture { setVisible(false, sticky: false) }
+                    .accessibilityHidden(true)
+            }
+        }
+        .allowsHitTesting(sticky)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func dpad(_ title: String, up: MobileKey, left: MobileKey, down: MobileKey, right: MobileKey) -> some View {
+        VStack(spacing: 4) {
+            Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            HStack(spacing: 4) { Color.clear.frame(width: 46, height: 46); keyView(up, width: 46); Color.clear.frame(width: 46, height: 46) }
+            HStack(spacing: 4) { keyView(left, width: 46); keyView(down, width: 46); keyView(right, width: 46) }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func keyView(_ key: MobileKey, width: CGFloat) -> some View {
+        let lit = hover == key.id
+        return Button { send(key) } label: {
+            Group {
+                if let symbol = key.symbol, key.id != "return" { Image(systemName: symbol) } else { Text(key.label) }
+            }
+            .font(.system(.callout, design: .rounded).weight(.semibold))
+            .frame(width: width, height: 46)
+            .background(lit ? Color.accentColor : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .foregroundStyle(lit ? Color.white : Color.primary)
+            .scaleEffect(lit ? 1.08 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: lit)
+        }
+        .buttonStyle(.plain)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: MobileKeyFrames.self, value: [key.id: proxy.frame(in: .named(Self.space))])
+            }
+        }
+        .accessibilityLabel(key.spoken)
+        .accessibilityIdentifier("terminal-key-\(key.id)")
+    }
+
+    private func key(at point: CGPoint) -> MobileKey? {
+        guard visible else { return nil }
+        return MobileKey.all.first { key in frames[key.id].map { $0.insetBy(dx: -3, dy: -3).contains(point) } ?? false }
+    }
+
+    private func changed(_ value: DragGesture.Value) {
+        if touch == nil {
+            touch = (.now, value.location, sticky && visible)
+            moved = false
+            if !(sticky && visible) { setVisible(true, sticky: false) }
+            UISelectionFeedbackGenerator().prepare()
+        }
+        guard let touch, !touch.wasSticky else { return }
+        if hypot(value.location.x - touch.origin.x, value.location.y - touch.origin.y) > 10 { moved = true }
+        let under = key(at: value.location)?.id
+        if under != hover {
+            hover = under
+            if under != nil { UISelectionFeedbackGenerator().selectionChanged() }
+        }
+    }
+
+    private func ended(_ value: DragGesture.Value) {
+        defer { touch = nil; hover = nil; moved = false }
+        guard let touch else { return }
+        if touch.wasSticky {
+            // A tap on the button while the palette is open puts it away.
+            setVisible(false, sticky: false)
+        } else if let key = key(at: value.location) {
+            send(key)
+        } else if !moved, Date.now.timeIntervalSince(touch.start) < 0.4 {
+            setVisible(true, sticky: true)
+        } else {
+            setVisible(false, sticky: false)
+        }
+    }
+
+    private func send(_ key: MobileKey) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        input.send(key)
+        setVisible(false, sticky: false)
+    }
+
+    private func setVisible(_ show: Bool, sticky keep: Bool) {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.25, bounce: 0.15)) {
+            visible = show
+            sticky = show && keep
+        }
+    }
+}
+
+/// Every key as a VoiceOver custom action, so the palette's gestures are never the only way in.
+private struct MobileKeyActions: ViewModifier {
+    let keys: [MobileKey]
+    let send: (MobileKey) -> Void
+
+    func body(content: Content) -> some View {
+        keys.reduce(AnyView(content)) { view, key in
+            AnyView(view.accessibilityAction(named: Text(key.spoken)) { send(key) })
+        }
+    }
+}
+
 private struct MobileTerminalKeyActions: View {
     let input: MobileTerminalInput
 
     var body: some View {
-        Button("Return") { input.send("\r") }
-        Button("Escape") { input.send("\u{1b}") }
-        Button("Tab") { input.send("\t") }
-        Button("Control-C") { input.send("\u{3}") }
-        Button("Control-D") { input.send("\u{4}") }
+        ForEach(MobileKey.row) { key in
+            Button(key.spoken) { input.send(key) }
+        }
         Menu("Arrow Keys") {
-            Button("Up") { input.arrow("A") }
-            Button("Down") { input.arrow("B") }
-            Button("Left") { input.arrow("D") }
-            Button("Right") { input.arrow("C") }
+            ForEach(MobileKey.arrows) { key in Button(key.spoken) { input.send(key) } }
+        }
+        Menu("Shift-Arrow Keys") {
+            ForEach(MobileKey.shiftArrows) { key in Button(key.spoken) { input.send(key) } }
         }
     }
 }

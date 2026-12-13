@@ -7,13 +7,15 @@ packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm.git
     exactVersion: 1.20.0
+  GitPont:
+    url: https://github.com/silvandiepen/git-pont.git
+    branch: master
 settings:
   base:
     SWIFT_VERSION: "5.0"
     GENERATE_INFOPLIST_FILE: YES
-    INFOPLIST_KEY_CFBundleDisplayName: GitKittie Terminal
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "27"
+    CURRENT_PROJECT_VERSION: "53"
 settingGroups:
   TerminalIcons:
     configs:
@@ -28,6 +30,7 @@ targets:
     sources:
       - Sources
       - ../../swift/GitKittieUI/Theme.swift
+      - ../../swift/GitKittieUI/ThinScrollers.swift
       - Assets.xcassets
       - path: HostRuntime
         type: folder
@@ -36,7 +39,8 @@ targets:
     info: &terminalInfo
       path: TerminalInfo.plist
       properties:
-        CFBundleDisplayName: GitKittie Terminal
+        CFBundleName: Terminal
+        CFBundleDisplayName: Terminal
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CFBundleURLTypes:
@@ -52,15 +56,30 @@ targets:
             UTTypeConformsTo: [public.data]
     dependencies:
       - package: SwiftTerm
+      - package: GitPont
+        product: GitPontCore
+      - package: GitPont
+        product: GitPontGitHub
+      - package: GitPont
+        product: GitPontGitLab
+      - package: GitPont
+        product: GitPontForge
+      - package: GitPont
+        product: GitPontBitbucket
+      - package: GitPont
+        product: GitPontKeychain
+      - package: GitPont
+        product: GitPontGitCLI
     settings:
       groups: [TerminalIcons]
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.terminal
         PRODUCT_NAME: GitKittieTerminal
+        GENERATE_INFOPLIST_FILE: NO
   TerminalMobile:
     type: application
     platform: iOS
-    sources: [Sources, Assets.xcassets]
+    sources: [Sources, Assets.xcassets, ../../swift/GitKittieUI/ThinScrollers.swift]
     info: *terminalInfo
     entitlements:
       path: TerminalMobile.entitlements
@@ -68,6 +87,20 @@ targets:
         com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal]
     dependencies:
       - package: SwiftTerm
+      - package: GitPont
+        product: GitPontCore
+      - package: GitPont
+        product: GitPontGitHub
+      - package: GitPont
+        product: GitPontGitLab
+      - package: GitPont
+        product: GitPontForge
+      - package: GitPont
+        product: GitPontBitbucket
+      - package: GitPont
+        product: GitPontKeychain
+      - package: GitPont
+        product: GitPontGitCLI
       - target: TerminalShare
     settings:
       groups: [TerminalIcons]
