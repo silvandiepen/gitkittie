@@ -234,6 +234,10 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             try await waitForLocalHost(updated, service: service)
             serviceReadyAt = .now
             profile = updated
+            // A host is up: a failure from an earlier start (another host still holding the state,
+            // no network yet) no longer describes it (GITKITTIE-206).
+            problem = nil
+            discoveryProblem = nil
             monitorAgentSleep()
             enabled = requested
             UserDefaults.standard.set(requested, forKey: Self.enabledKey)
