@@ -142,6 +142,52 @@ final class ConfigStoreTests: XCTestCase {
         XCTAssertFalse(remoteHead.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
+    /// A folder that signs in with a GitHub token never uses the SSH key, so a saved key it
+    /// can't open (stale after an OS upgrade, or moved) must not stop it syncing. It did: every
+    /// sync failed with "Folder access needs to be refreshed." (GITKIT-164).
+    func testTokenFolderIsNotStoppedByASavedSSHKeyItCannotOpen() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = SyncedFolder.create(
+            name: "source",
+            localPath: root.path,
+            bookmarkData: nil,
+            repoUrl: "https://github.com/silvandiepen/documents.git",
+            authMode: .githubToken,
+            branch: "main"
+        )
+        // No token, so the sync stops at the token check: proof it got past the key, which
+        // used to fail first with "Folder access needs to be refreshed.".
+        let options = GitSyncOptions(
+            gitAuthorName: "GitFolder Test",
+            gitAuthorEmail: "gitfolder@example.com",
+            githubToken: nil,
+            sshPrivateKeyPath: nil,
+            sshPrivateKeyBookmarkData: Data("not a bookmark".utf8)
+        )
+
+        do {
+            _ = try await GitSyncEngine().sync(folder, options: options)
+            XCTFail("Expected missing GitHub token error")
+        } catch let error as GitSyncError {
+            XCTAssertEqual(error, .missingGitHubToken)
+        }
+    }
+
+    /// A bookmark that still resolves is used even when macOS calls it stale; resolving it
+    /// no longer throws, so the folder keeps syncing and its bookmark is renewed.
+    func testResolvingABookmarkReportsStalenessInsteadOfFailing() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = FolderAccessService()
+        let data = try service.bookmarkData(for: root)
+
+        let resolved = try service.resolveBookmark(data)
+
+        XCTAssertEqual(resolved.url.resolvingSymlinksInPath().path, root.resolvingSymlinksInPath().path)
+        XCTAssertNotNil(service.renewedBookmark(for: resolved.url))
+    }
+
     /// A light checkout that leaves `attachments/` out: a card edit syncs, and so does a
     /// new attachment made locally in a left-out folder (plain `git add -A` refuses it).
     func testSyncWorksInASparseCheckoutIncludingNewFilesInLeftOutFolders() async throws {
@@ -397,6 +443,28 @@ final class ConfigStoreTests: XCTestCase {
             XCTAssertTrue(message.contains("Could not launch Git"), message)
             XCTAssertTrue(message.contains(missingGitPath), message)
         }
+    }
+
+    func testGitRunnerReturnsOutputLargerThanAPipeHolds() throws {
+        // Git blocks on a full pipe; a runner that reads only after exit waits out the whole limit.
+        let folder = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try runGit(["init", "-q"], in: folder)
+        let line = String(repeating: "x", count: 99) + "\n"
+        try String(repeating: line, count: 5_000).write(to: folder.appending(path: "big.txt"), atomically: true, encoding: .utf8)
+        try runGit(["add", "big.txt"], in: folder)
+
+        let started = Date()
+        let result = try GitRunner().run(["diff", "--cached"], in: folder, timeoutSeconds: 10)
+        XCTAssertTrue(result.succeeded, result.standardError)
+        XCTAssertGreaterThan(result.standardOutput.utf8.count, 500_000)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    func testGitRunnerLogsOnlyTheSubcommand() {
+        XCTAssertEqual(GitRunner.commandName(["-c", "http.extraheader=AUTHORIZATION: basic secret", "push", "-u", "origin", "main"]), "push")
+        XCTAssertEqual(GitRunner.commandName(["-C", "/tmp/x", "--no-pager", "status", "--porcelain"]), "status")
+        XCTAssertEqual(GitRunner.commandName(["--version"]), "?")
     }
 
     func testKeychainServiceStoresReplacesAndDeletesToken() throws {
