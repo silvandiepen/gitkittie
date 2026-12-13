@@ -1,0 +1,416 @@
+#!/usr/bin/env bash
+# dev-ship: build and install GitKittie Tasks or Terminal on Sil's own devices. See dev-ship.md.
+set -uo pipefail
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+APPS_DIR="$HOME/Repositories/_apps"
+SSD="/Volumes/DevSSD"
+STATE_DIR="$HOME/.local/state/dev-ship"
+DATA_DIR="$HOME/.local/share/dev-ship"
+TEAM=38MGF83L2L
+AIR_HOST=yevas-macbook-air
+MEDIA_WORKTREE="$HOME/Repositories/_worktrees/gitkittie-media"
+MEDIA_BRANCH=feat/tasks-media-store
+GITPONT_REPO="${GITPONT_REPO:-$HOME/Repositories/_libs/git-pont}"
+GITPONT_REF="${GITPONT_REF:-feat/tree-snapshot-read}"
+
+# Hard-coded device allowlist. Anything else (the iPad mini included) is never touched.
+IPHONE18_ID=FD1FEAD4-AF2F-50EF-BE4D-5460978168BA
+IPHONE14_ID=A43E4A1D-7089-50E5-9BF0-2AC4B7C58AB6
+ALL_DEVICES="pro,air,iphone18,iphone14"
+
+usage() {
+  cat <<EOF
+Usage: dev-ship tasks|terminal [--mac] [--ios] [--devices pro,air,iphone18,iphone14]
+                               [--version N] [--no-install] [--tree PATH]
+       dev-ship swap terminal      replace the staged Terminal on this Mac (run it from outside Terminal)
+Default: Mac + iOS, all devices, version = last shipped + 1.
+EOF
+}
+
+die() { echo "dev-ship: $*" >&2; exit 1; }
+step() { echo "[$APP] $*"; }
+
+# ---------- arguments ----------
+SWAP=0
+if [ "${1:-}" = swap ]; then SWAP=1; shift; fi
+APP="${1:-}"; [ -n "$APP" ] || { usage; exit 2; }
+shift
+case "$APP" in tasks|terminal) ;; *) usage; exit 2;; esac
+
+WANT_MAC=0; WANT_IOS=0; DEVICES="$ALL_DEVICES"; VERSION=""; INSTALL=1; TREE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mac) WANT_MAC=1;;
+    --ios) WANT_IOS=1;;
+    --devices) DEVICES="${2:-}"; shift;;
+    --version) VERSION="${2:-}"; shift;;
+    --no-install) INSTALL=0;;
+    --tree) TREE="${2:-}"; shift;;
+    -h|--help) usage; exit 0;;
+    *) usage; die "unknown argument: $1";;
+  esac
+  shift
+done
+if [ $WANT_MAC = 0 ] && [ $WANT_IOS = 0 ]; then WANT_MAC=1; WANT_IOS=1; fi
+IFS=, read -r -a DEV_LIST <<<"$DEVICES"
+for d in "${DEV_LIST[@]}"; do
+  case "$d" in pro|air|iphone18|iphone14) ;; *) die "device '$d' is not on the allowlist ($ALL_DEVICES)";; esac
+done
+has_dev() { local d; for d in "${DEV_LIST[@]}"; do [ "$d" = "$1" ] && return 0; done; return 1; }
+[ -z "$VERSION" ] || [[ "$VERSION" =~ ^[0-9]+$ ]] || die "--version needs a number"
+
+# Which platforms are actually built: --mac/--ios, narrowed to what the chosen devices need when installing.
+BUILD_MAC=$WANT_MAC; BUILD_IOS=$WANT_IOS
+if [ $INSTALL = 1 ]; then
+  { has_dev pro || has_dev air; } || BUILD_MAC=0
+  { has_dev iphone18 || has_dev iphone14; } || BUILD_IOS=0
+fi
+
+# ---------- per-app facts ----------
+case "$APP" in
+  tasks)
+    BUNDLE_ID=app.hakobs.gitkanban; INSTALLED="$HOME/Applications/Tasks.app"; INSTALLED_NAME="Tasks.app"
+    SRC_TREE="${TREE:-$APPS_DIR/gitkittie-tasks-current}";;
+  terminal)
+    BUNDLE_ID=app.hakobs.gitkittie.terminal; INSTALLED="$HOME/Applications/GitKittie Terminal.app"; INSTALLED_NAME="GitKittie Terminal.app"
+    SRC_TREE="${TREE:-$APPS_DIR/gitkittie-pr-122}";;
+esac
+ROOT="$SSD/Build/dev-ship/$APP"
+STATE_FILE="$STATE_DIR/$APP.version"
+STAGE="$ROOT/stage"
+LOGS="$ROOT/logs"
+SNAP="$ROOT/snapshot"
+DD="$ROOT/dd"
+
+plist_version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist" 2>/dev/null; }
+ios_plist_version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Info.plist" 2>/dev/null; }
+
+require_ssd() {
+  mount | grep -q " on $SSD " || die "$SSD is not mounted; builds never go to the internal disk. Mount DevSSD and retry."
+  mkdir -p "$ROOT" "$LOGS" "$STAGE" "$ROOT/tmp" || die "cannot create $ROOT"
+}
+
+# ---------- swap: replace the staged Terminal on this Mac ----------
+install_local_mac() { # <staged .app> <dest .app> <bundle id> <expected version>
+  local staged="$1" dest="$2" id="$3" want="$4" new old i
+  new="$(dirname "$dest")/.$(basename "$dest").dev-ship-new"; old="$(dirname "$dest")/.$(basename "$dest").dev-ship-old"
+  rm -rf "${new:?}" "${old:?}"
+  ditto "$staged" "$new" || return 1
+  [ "$(plist_version "$new")" = "$want" ] && codesign --verify --deep --strict "$new" 2>/dev/null || { rm -rf "${new:?}"; echo "staged copy failed verification"; return 1; }
+  osascript -e "quit app id \"$id\"" >/dev/null 2>&1
+  for i in $(seq 1 20); do pgrep -f "$dest/Contents/MacOS/" >/dev/null || break; sleep 1; done
+  pgrep -f "$dest/Contents/MacOS/" >/dev/null && { pkill -f "$dest/Contents/MacOS/"; sleep 1; }
+  # The app's background host leaves on its own once the app has gone (--app-pid). Wait for it,
+  # so the new app's host doesn't start while this one still holds the host state (GITKITTIE-206);
+  # after 15 s ask it to stop. Only terminal-host: the tmux server holding the sessions runs from
+  # the same HostRuntime folder (_internal/bin/tmux) and must keep running.
+  local host="$dest/Contents/Resources/HostRuntime/terminal-host "
+  for i in $(seq 1 15); do pgrep -f "$host" >/dev/null || break; sleep 1; done
+  if pgrep -f "$host" >/dev/null; then
+    pkill -TERM -f "$host"
+    for i in $(seq 1 10); do pgrep -f "$host" >/dev/null || break; sleep 1; done
+  fi
+  if [ -e "$dest" ]; then mv "$dest" "$old" || { rm -rf "${new:?}"; echo "cannot move old app"; return 1; }; fi
+  if mv "$new" "$dest" && [ "$(plist_version "$dest")" = "$want" ]; then
+    rm -rf "${old:?}"; open "$dest"; return 0
+  fi
+  rm -rf "${dest:?}"; [ -e "$old" ] && mv "$old" "$dest"; echo "replace failed, old app restored"; return 1
+}
+
+if [ $SWAP = 1 ]; then
+  [ "$APP" = terminal ] || die "swap only applies to terminal"
+  staged="$ROOT/stage/mac/$INSTALLED_NAME"; [ -d "$staged" ] || die "nothing staged at $staged"
+  want="$(plist_version "$staged")"
+  mkdir -p "$STATE_DIR"
+  out="$(install_local_mac "$staged" "$INSTALLED" "$BUNDLE_ID" "$want")" && { echo "terminal $want  pro ✓"; echo "$want" >"$STATE_FILE"; exit 0; }
+  echo "$out"; exit 1
+fi
+
+require_ssd
+mkdir -p "$STATE_DIR" "$DATA_DIR"
+
+# ---------- version ----------
+if [ -z "$VERSION" ]; then
+  last=0
+  [ -f "$STATE_FILE" ] && last="$(tr -dc '0-9' <"$STATE_FILE")"
+  inst="$(plist_version "$INSTALLED")"; inst="${inst//[^0-9]/}"
+  [ -n "$inst" ] && [ "${inst:-0}" -gt "${last:-0}" ] && last="$inst"
+  VERSION=$((${last:-0} + 1))
+fi
+N="$VERSION"
+
+RESULTS=()   # summary tokens
+add() { RESULTS+=("$*"); }
+finish() { local IFS=$'\n' s="" t; for t in "${RESULTS[@]}"; do s+="  $t"; done; echo "$APP $N$s"; }
+
+# ---------- build helpers ----------
+run_xcodebuild() { # <name> <dir> <args...>   logs to $LOGS/<name>.log
+  local name="$1" dir="$2"; shift 2
+  local log="$LOGS/$name.log"
+  ( cd "$dir" && xcodebuild "$@" ) >"$log" 2>&1
+  local rc=$?
+  if [ $rc -ne 0 ]; then
+    echo "[$APP] $name failed (full log: $log)" >&2
+    grep -E 'error:' "$log" | awk '!seen[$0]++' | head -20 >&2
+    [ -n "$(grep -E 'error:' "$log" | head -1)" ] || tail -20 "$log" >&2
+  fi
+  return $rc
+}
+
+verify_built() { # <app> <ios|mac>
+  local app="$1" kind="$2" v
+  [ -d "$app" ] || { echo "no app at $app" >&2; return 1; }
+  if [ "$kind" = mac ]; then
+    [ -f "$app/Contents/Info.plist" ] || { echo "no Info.plist in $app" >&2; return 1; }; v="$(plist_version "$app")"
+  else
+    [ -f "$app/Info.plist" ] || { echo "no Info.plist in $app" >&2; return 1; }; v="$(ios_plist_version "$app")"
+  fi
+  [ "$v" = "$N" ] || { echo "built CFBundleVersion is '$v', expected $N" >&2; return 1; }
+  codesign --verify --deep --strict "$app" 2>/dev/null || { echo "codesign verify failed for $app" >&2; return 1; }
+}
+
+# ---------- prepare: tasks ----------
+export_gitpont() { # -> $ROOT/git-pont, an export of $GITPONT_REF from the git-pont checkout (checksum-synced so mtimes hold)
+  local tmp="$ROOT/tmp/git-pont-export"
+  git -C "$GITPONT_REPO" rev-parse --verify -q "$GITPONT_REF^{commit}" >/dev/null || { echo "git-pont ref $GITPONT_REF not found in $GITPONT_REPO" >&2; return 1; }
+  rm -rf "${tmp:?}"; mkdir -p "$tmp" "$ROOT/git-pont"
+  git -C "$GITPONT_REPO" archive "$GITPONT_REF" | tar -x -C "$tmp" || return 1
+  rsync -ac --delete "$tmp/" "$ROOT/git-pont/" || return 1
+  rm -rf "${tmp:?}"
+}
+
+prepare_tasks() {
+  local W="$SRC_TREE" M="$MEDIA_WORKTREE" work="$ROOT/work" gp="$ROOT/git-pont"
+  [ -d "$W" ] || { echo "no source tree at $W" >&2; return 1; }
+  [ -d "$M" ] || { echo "no media worktree at $M" >&2; return 1; }
+  export_gitpont || return 1
+  rm -rf "${work:?}"; mkdir -p "$work"
+  (cd "$W" && git ls-files -co --exclude-standard -z | tar --null -T - -cf - 2>/dev/null | tar -xf - -C "$work")
+  cd "$work" || return 1
+  git init -q && git add -A >/dev/null 2>&1 && git -c user.name=s -c user.email=s@l commit -q -m baseline || { echo "baseline commit failed" >&2; return 1; }
+  echo "$(git -C "$M" rev-parse --git-common-dir)/objects" > .git/objects/info/alternates
+  local base; base="$(git -C "$M" merge-base origin/main "$MEDIA_BRANCH")" || { echo "no merge-base for $MEDIA_BRANCH" >&2; return 1; }
+  git -C "$M" diff "$base" "$MEDIA_BRANCH" > "$ROOT/tmp/media.patch"
+  git apply --3way "$ROOT/tmp/media.patch" 2>&1 | grep -E "with conflicts|^error" | cut -c1-140
+  python3 - "$gp" <<'PY' || return 1
+import re, sys, subprocess
+from pathlib import Path
+gp = sys.argv[1]
+rules = {
+ 'apps/gitkanban-macos/GitKanban/Board/BoardScreen.swift': lambda o, t: ''.join(l for l in t.splitlines(True) if 'GitHubIssues' not in l),
+ 'swift/GitKanbanKit/Sources/TasksCLIKit/Commands.swift': lambda o, t: o + t,
+ 'swift/GitKanbanKit/Sources/TasksCLIKit/Runner.swift': lambda o, t: o + t,
+ 'swift/GitKanbanKit/Package.swift': lambda o, t: (o.rstrip('\n') + ',\n' + t[t.index('        // The media store'):]) if 'MediaStoreTests' in t else o.replace('.target(name: "TasksCLIKit", dependencies: ["TasksAgentTools"]),', '.target(name: "TasksCLIKit", dependencies: ["TasksAgentTools", "GitKanbanKit"]),'),
+ 'swift/GitKanbanKit/Sources/GitKanbanKit/ProviderHTTPClient.swift': lambda o, t: o.replace('UncachedHTTPClient()', 'ConditionalRequestCache.shared'),
+ 'swift/GitKanbanKit/Sources/GitKanbanKit/GitPontFileSource.swift': lambda o, t: o + '}\n\n' + t,
+}
+unmerged = subprocess.run(['git', 'diff', '--name-only', '--diff-filter=U'], capture_output=True, text=True).stdout.split('\n')
+for f in [u for u in unmerged if u]:
+    if f not in rules: print('UNEXPECTED CONFLICT:', f); sys.exit(1)
+    p = Path(f); s = p.read_text()
+    s2, n = re.subn(r'<<<<<<< ours\n(.*?)=======\n(.*?)>>>>>>> theirs\n', lambda m: rules[f](m.group(1), m.group(2)), s, flags=re.S)
+    assert '<<<<<<<' not in s2; p.write_text(s2); print('resolved', f.split('/')[-1], n)
+for f in ["swift/GitKanbanKit/Package.swift", "swift/GitKittieKit/Package.swift"]:
+    p = Path(f); s = p.read_text()
+    new, n = re.subn(r'\.package\(url: "https://github\.com/silvandiepen/git-pont\.git", branch: "master"\)', f'.package(name: "git-pont", path: "{gp}")', s)
+    assert n == 1, (f, n); p.write_text(new)
+for f in ["apps/gitkanban-macos/project.yml", "apps/gitkanban-ios/project.yml"]:
+    p = Path(f); s = p.read_text()
+    m = re.search(r'(  git-pont:\n)((?:    .*\n)+)', s); assert m, f
+    p.write_text(s[:m.start()] + f"  git-pont:\n    path: {gp}\n" + s[m.end():])
+PY
+  rm -f swift/GitKanbanKit/Package.resolved swift/GitKittieKit/Package.resolved
+  mkdir -p "$SNAP"
+  rsync -ac --delete --exclude .git "$work/" "$SNAP/" || return 1
+  cd / && rm -rf "${work:?}"
+}
+
+# ---------- prepare: terminal ----------
+ensure_venv() {
+  local req="$SNAP/apps/gitkittie-terminal-macos/host/requirements.txt" venv="$DATA_DIR/venv" stamp
+  stamp="$(shasum "$req" | cut -d' ' -f1)-pyinstaller-6.22.3"
+  if [ ! -x "$venv/bin/python" ]; then python3 -m venv "$venv" >"$LOGS/venv.log" 2>&1 || { echo "venv creation failed (see $LOGS/venv.log)" >&2; return 1; }; fi
+  if [ "$(cat "$venv/.dev-ship-stamp" 2>/dev/null)" != "$stamp" ]; then
+    step "venv: installing host requirements + pyinstaller"
+    "$venv/bin/python" -m pip install -q -r "$req" pyinstaller==6.22.3 >>"$LOGS/venv.log" 2>&1 || { echo "pip install failed (see $LOGS/venv.log)" >&2; return 1; }
+    echo "$stamp" >"$venv/.dev-ship-stamp"
+  fi
+}
+
+prepare_terminal() {
+  local A="$SRC_TREE/apps/gitkittie-terminal-macos" U="$SRC_TREE/swift/GitKittieUI" T="$SNAP/apps/gitkittie-terminal-macos"
+  [ -d "$A" ] && [ -d "$U" ] || { echo "missing $A or $U" >&2; return 1; }
+  command -v tmux >/dev/null || { echo "tmux is needed to build the host helper" >&2; return 1; }
+  # project.yml pulls in only ../../swift/GitKittieUI/{Theme,ThinScrollers}.swift; fail if a new ../ dependency appears.
+  local extra; extra="$(grep -o '\.\./[^ ",]*' "$A/project.yml" | grep -v '^\.\./\.\./swift/GitKittieUI/' | sort -u)"
+  [ -z "$extra" ] || { echo "project.yml has ../ paths dev-ship does not snapshot: $extra" >&2; return 1; }
+  mkdir -p "$T/HostRuntime" "$SNAP/swift/GitKittieUI"
+  rsync -a --delete --exclude __pycache__ --exclude HostRuntime --exclude '*.xcodeproj' "$A/" "$T/" || return 1
+  rsync -a --delete "$U/" "$SNAP/swift/GitKittieUI/" || return 1
+  sed -i '' -E "s/^([[:space:]]*CURRENT_PROJECT_VERSION:).*/\1 \"$N\"/" "$T/project.yml"
+  grep -q "CURRENT_PROJECT_VERSION: \"$N\"" "$T/project.yml" || { echo "could not set CURRENT_PROJECT_VERSION in snapshot project.yml" >&2; return 1; }
+  ensure_venv || return 1
+  local py="$DATA_DIR/venv/bin/python"
+  (cd "$T" && "$py" host/host_version.py --write >/dev/null) || { echo "host_version.py --write failed" >&2; return 1; }
+  if [ $BUILD_MAC = 1 ]; then
+    step "building host helper (PyInstaller)"
+    (cd "$T" && mkdir -p HostRuntime && TMPDIR="$ROOT/tmp" sh host/build_macos_helper.sh "$py") >"$LOGS/helper.log" 2>&1 \
+      || { echo "host helper build failed (full log: $LOGS/helper.log)" >&2; tail -20 "$LOGS/helper.log" >&2; return 1; }
+  fi
+  (cd "$T" && xcodegen generate) >"$LOGS/xcodegen.log" 2>&1 || { tail -20 "$LOGS/xcodegen.log" >&2; return 1; }
+}
+
+# ---------- build ----------
+BUILT_MAC=""; BUILT_IOS=""
+build_all() {
+  local dir_mac dir_ios
+  if [ "$APP" = tasks ]; then
+    step "prepare: combining working copy + $MEDIA_BRANCH + git-pont@$GITPONT_REF"
+    prepare_tasks || { echo "[$APP] prepare failed" >&2; return 1; }
+    dir_mac="$SNAP/apps/gitkanban-macos"; dir_ios="$SNAP/apps/gitkanban-ios"
+    if [ $BUILD_MAC = 1 ]; then
+      (cd "$dir_mac" && xcodegen generate) >"$LOGS/xcodegen-mac.log" 2>&1 || { tail -20 "$LOGS/xcodegen-mac.log" >&2; return 1; }
+      step "mac: xcodebuild"
+      # xcodegen rewrites the entitlements on every run; a build plan cached from the last run
+      # then reports them "modified during the build". Only the plan goes; compiled output stays.
+      rm -rf "$DD/mac/Build/Intermediates.noindex/XCBuildData"
+      run_xcodebuild mac "$dir_mac" -project GitKanban.xcodeproj -scheme GitKanban -configuration Debug -destination platform=macOS \
+        -derivedDataPath "$DD/mac" -allowProvisioningUpdates DEVELOPMENT_TEAM=$TEAM CURRENT_PROJECT_VERSION="$N" build || { add "mac BUILD FAILED"; return 1; }
+      BUILT_MAC="$DD/mac/Build/Products/Debug/Tasks.app"
+    fi
+    if [ $BUILD_IOS = 1 ]; then
+      (cd "$dir_ios" && xcodegen generate) >"$LOGS/xcodegen-ios.log" 2>&1 || { tail -20 "$LOGS/xcodegen-ios.log" >&2; return 1; }
+      step "ios: xcodebuild"
+      # xcodegen rewrites the entitlements on every run; a build plan cached from the last run
+      # then reports them "modified during the build". Only the plan goes; compiled output stays.
+      rm -rf "$DD/ios/Build/Intermediates.noindex/XCBuildData"
+      run_xcodebuild ios "$dir_ios" -project GitKanban.xcodeproj -scheme GitKanban -configuration Debug -destination generic/platform=iOS \
+        -derivedDataPath "$DD/ios" -allowProvisioningUpdates DEVELOPMENT_TEAM=$TEAM CURRENT_PROJECT_VERSION="$N" build || { add "ios BUILD FAILED"; return 1; }
+      BUILT_IOS="$DD/ios/Build/Products/Debug-iphoneos/GitKanban.app"
+    fi
+  else
+    step "prepare: snapshot + version $N + host helper"
+    prepare_terminal || { echo "[$APP] prepare failed" >&2; return 1; }
+    dir_mac="$SNAP/apps/gitkittie-terminal-macos"
+    if [ $BUILD_MAC = 1 ]; then
+      step "mac: xcodebuild"
+      run_xcodebuild mac "$dir_mac" -scheme TerminalMac -configuration Release -derivedDataPath "$DD/mac" CODE_SIGN_STYLE=Manual \
+        "CODE_SIGN_IDENTITY=Developer ID Application" DEVELOPMENT_TEAM=$TEAM ENABLE_HARDENED_RUNTIME=YES build || { add "mac BUILD FAILED"; return 1; }
+      BUILT_MAC="$(find "$DD/mac/Build/Products/Release" -maxdepth 1 -name '*.app' | head -1)"
+    fi
+    if [ $BUILD_IOS = 1 ]; then
+      step "ios: xcodebuild"
+      run_xcodebuild ios "$dir_mac" -scheme TerminalMobile -configuration Debug -destination generic/platform=iOS -derivedDataPath "$DD/ios" \
+        CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=$TEAM CODE_SIGN_ENTITLEMENTS= -allowProvisioningUpdates build || { add "ios BUILD FAILED"; return 1; }
+      BUILT_IOS="$(find "$DD/ios/Build/Products/Debug-iphoneos" -maxdepth 1 -name '*.app' | head -1)"
+    fi
+  fi
+  if [ $BUILD_MAC = 1 ]; then
+    verify_built "$BUILT_MAC" mac || { add "mac BUILD BAD"; return 1; }
+    add "mac BUILD OK"
+  fi
+  if [ $BUILD_IOS = 1 ]; then
+    verify_built "$BUILT_IOS" ios || { add "ios BUILD BAD"; return 1; }
+    add "ios BUILD OK"
+  fi
+}
+
+# ---------- install ----------
+stage_app() { # <built app> <mac|ios> -> prints the staged path; copies and re-verifies
+  local app="$1" kind="$2" dest
+  dest="$STAGE/$kind/$INSTALLED_NAME"; [ "$kind" = ios ] && dest="$STAGE/ios/$(basename "$app")"
+  rm -rf "${STAGE:?}/$kind"; mkdir -p "$STAGE/$kind"
+  ditto "$app" "$dest" || return 1
+  verify_built "$dest" "$kind" || return 1
+  echo "$dest"
+}
+
+install_pro() {
+  local staged="$1" out
+  if [ "$APP" = terminal ] && [ "${DEV_SHIP_ALLOW_TERMINAL_PRO:-0}" != 1 ]; then
+    echo "staged at $staged; this session may run inside GitKittie Terminal, so it was not replaced. From another terminal run: $SELF swap terminal"
+    return 3
+  fi
+  out="$(install_local_mac "$staged" "$INSTALLED" "$BUNDLE_ID" "$N")" || { echo "$out"; return 1; }
+}
+
+install_air() {
+  local staged="$1" base slug="${INSTALLED_NAME%.app}"; base="${INSTALLED_NAME}"
+  ssh -o ConnectTimeout=8 -o BatchMode=yes "$AIR_HOST" true >/dev/null 2>&1 || return 4
+  local tmpdir="Applications/.${slug// /-}.dev-ship"
+  COPYFILE_DISABLE=1 tar -C "$(dirname "$staged")" -cf - "$base" | ssh -o ConnectTimeout=8 "$AIR_HOST" \
+    "rm -rf \"\$HOME/$tmpdir\" && mkdir -p \"\$HOME/$tmpdir\" && tar -xf - -C \"\$HOME/$tmpdir\"" || { echo "copy to air failed"; return 1; }
+  # ssh joins its arguments into one remote command line: quote each one, or "GitKittie Terminal.app"
+  # arrives as two words.
+  ssh -o ConnectTimeout=8 "$AIR_HOST" "bash -s -- $(printf '%q ' "$tmpdir" "$base" "$BUNDLE_ID" "$N")" <<'REMOTE'
+tmp="$HOME/$1"; name="$2"; id="$3"; want="$4"
+new="$tmp/$name"; dest="$HOME/Applications/$name"; old="$HOME/Applications/.$name.dev-ship-old"
+v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$new/Contents/Info.plist" 2>/dev/null)"
+[ "$v" = "$want" ] || { echo "air: copied app has version '$v', expected $want"; exit 1; }
+codesign --verify --deep --strict "$new" 2>/dev/null || { echo "air: codesign verify failed"; exit 1; }
+osascript -e "quit app id \"$id\"" >/dev/null 2>&1
+for i in $(seq 1 20); do pgrep -f "$dest/Contents/MacOS/" >/dev/null || break; sleep 1; done
+pgrep -f "$dest/Contents/MacOS/" >/dev/null && { pkill -f "$dest/Contents/MacOS/"; sleep 1; }
+rm -rf "$old"
+[ -e "$dest" ] && mv "$dest" "$old"
+if mv "$new" "$dest"; then
+  rm -rf "$old" "$tmp"; open "$dest" || echo "air: installed, but open failed"; exit 0
+fi
+[ -e "$old" ] && mv "$old" "$dest"; echo "air: replace failed, old app restored"; exit 1
+REMOTE
+}
+
+install_phone() { # <id> <staged ios app>
+  local id="$1" app="$2" out rc
+  out="$(xcrun devicectl device install app --device "$id" "$app" 2>&1)"; rc=$?
+  echo "$out" >>"$LOGS/devicectl.log"
+  [ $rc -eq 0 ] && return 0
+  if grep -qi 'locked' <<<"$out"; then return 5; fi
+  if grep -qi 'unable to locate' <<<"$out"; then return 6; fi
+  echo "$out" | grep -iE 'error|fail' | head -3
+  return 1
+}
+
+do_install() {
+  local staged_mac="" staged_ios="" d out rc
+  if [ $BUILD_MAC = 1 ]; then staged_mac="$(stage_app "$BUILT_MAC" mac)" || { echo "[$APP] staging mac failed; nothing installed" >&2; return 1; }; fi
+  if [ $BUILD_IOS = 1 ]; then staged_ios="$(stage_app "$BUILT_IOS" ios)" || { echo "[$APP] staging ios failed; nothing installed" >&2; return 1; }; fi
+  local ok_any=0
+  for d in pro air iphone18 iphone14; do
+    has_dev "$d" || continue
+    case "$d" in
+      pro|air) [ -n "$staged_mac" ] || continue;;
+      *) [ -n "$staged_ios" ] || continue;;
+    esac
+    step "install: $d"
+    case "$d" in
+      pro) out="$(install_pro "$staged_mac")"; rc=$?;;
+      air) out="$(install_air "$staged_mac")"; rc=$?;;
+      iphone18) out="$(install_phone $IPHONE18_ID "$staged_ios")"; rc=$?;;
+      iphone14) out="$(install_phone $IPHONE14_ID "$staged_ios")"; rc=$?;;
+    esac
+    [ -z "$out" ] || echo "$out" | sed "s/^/  [$d] /" >&2
+    case $rc in
+      0) add "$d ✓"; ok_any=1;;
+      3) add "$d staged";;
+      4) add "$d unreachable";;
+      5) add "$d locked";;
+      6) add "$d not found";;
+      *) add "$d FAILED";;
+    esac
+  done
+  [ $ok_any = 1 ] && echo "$N" >"$STATE_FILE"
+  return 0
+}
+
+# ---------- run ----------
+build_all || { finish; exit 1; }
+if [ $INSTALL = 1 ]; then
+  do_install || { finish; exit 1; }
+else
+  add "(no install)"
+fi
+finish
+case " ${RESULTS[*]} " in *FAILED*) exit 1;; esac
+exit 0
