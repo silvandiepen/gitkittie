@@ -1,0 +1,18 @@
+  >_ OpenAI Codex (v0.173.0)
+     ~/work/project
+
+• I’ll send the two questions and wait for your answers.
+
+? Pick a colour
+  • Red
+  • Green
+  • Blue
+? Your name?
+
+• Working (29s • esc to interrupt)
+
+• Queued follow-up inputs
+  Your name?
+  Bob
+
+  enter submit   ⌃] skip   ⇧→ main prompt

@@ -1,0 +1,39 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.337[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mHaiku 5.5 · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/…//work/project[39m
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mRun the shell command: git status --short | head -3 . Do nothing else.[39m
+
+[49m  [38;5;246mRan [1m1[0m[38;5;246m shell command [39m
+[38;5;246m  ⎿  [1m11[0m[38;5;246m skills available[39m
+
+[38;5;231m⏺[39m The command failed: [38;5;153mfatal: not a git repository (or any of the parent directories): .git[39m. The working directory isn't
+  a git repository, so there's no status to show.
+
+[38;5;246m✻[39m [38;5;246mCrunched for 4s · done 11:15 AM[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mRun the shell command: mkdir -p out && echo hello > out/a.txt[39m
+
+[38;5;246m[49m [39m Creating out directory and writing hello to out/a.txt
+[38;5;246m  ⎿  $ mkdir -p out && echo hello > out/a.txt[39m
+
+
+
+
+[38;5;153m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1m[38;5;153mBash command[0m
+ [38;5;246mCreate out directory and write hello to out/a.txt[39m
+
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m mkdir -p out && echo hello > out/a.txt
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to proceed?
+ [38;5;153m❯[39m [38;5;246m1. [38;5;153mYes[39m
+   [38;5;246m2. [39mYes, and don't ask again for [1mmkdir -p out[0m and [1mecho hello *[0m commands in [1m/work/project[0m
+   [38;5;246m3. [39mYes, and switch to auto mode[38;5;246m · auto mode handles these prompts for you[39m
+   [38;5;246m4. [39mNo
+
+ [38;5;246mEsc to cancel · Tab to amend · ctrl+x r to report unwanted prompt[39m
