@@ -75,7 +75,7 @@ final class TasksCLIParsingTests: XCTestCase {
         XCTAssertEqual(positional.arguments["fields"], .object(["type": .string("chore")]))
         XCTAssertTrue(usageError(["create", "--title", "x"]).contains("say which board"))
         XCTAssertTrue(usageError(["create", "--board", "Pets"]).contains("give a title"))
-        XCTAssertTrue(usageError(["create", "--board", "Pets", "--title", "x", "--body-file", "missing.md"]).contains("--body-file - <"))
+        XCTAssertTrue(usageError(["create", "--board", "Pets", "--title", "x", "--body-file", "missing.md"]).contains("Could not read missing.md"))
     }
 
     func testListMoveClaimCommentAndTheGlobalOptions() throws {
@@ -151,9 +151,11 @@ final class TasksCLIParsingTests: XCTestCase {
             ["review", "close", "r", "-b", "Pets"], ["review", "wait", "-b", "Pets"],
             ["review", "create", "-b", "Pets", "--title", "T"], ["review", "check", "-b", "Pets", "--title", "T", "--url", "https://x.example", "--item", "Loads"],
             ["review", "file", "r", "results/a.png", "-b", "Pets"],
+            ["attachment", "PETS-1", "photo.jpg", "-b", "Pets"],
             ["docs", "-b", "Pets"], ["docs", "show", "README.md", "-b", "Pets"], ["docs", "search", "q", "-b", "Pets"],
             ["create-board", "Birds"],
         ]
+        // watch and hook loop on wait_for_changes themselves (see testWatchAndHookParsing).
         var used: Set<String> = []
         for line in lines {
             let plan = try plan(line)
@@ -168,7 +170,50 @@ final class TasksCLIParsingTests: XCTestCase {
         // Everything but writing docs has its own command (attach_file is `attach`, read from a file
         // or standard input); those go through `raw`. (`tasks guide` prints the guide itself,
         // offline: the same text get_agent_guide returns.)
-        XCTAssertEqual(Set(AgentTools.all.map(\.name)).subtracting(used), ["attach_file", "write_doc", "delete_doc", "get_agent_guide"])
+        XCTAssertEqual(Set(AgentTools.all.map(\.name)).subtracting(used), ["attach_file", "write_doc", "delete_doc", "get_agent_guide", "wait_for_changes"])
+    }
+
+    func testWatchAndHookParsing() throws {
+        guard case .watch(let watch) = try Commands.parse(["watch", "--board", "Pets", "--events", "comment, card_moved", "--events", "review-decided,card_moved", "--timeout", "500"]).0 else { return XCTFail() }
+        XCTAssertEqual(watch.board, .given)
+        XCTAssertEqual(watch.arguments, ["board": .string("Pets"), "events": .array([.string("activity"), .string("card_moved"), .string("review_decided")]),
+                                         "timeout_seconds": .number(240)])
+        XCTAssertNil(watch.since)
+        XCTAssertFalse(watch.once)
+
+        guard case .watch(let byCard) = try Commands.parse(["watch", "--card", "PETS-7", "--since", "1.x", "--once"], environment: ["TASKS_BOARD": "Fallback"]).0 else { return XCTFail() }
+        XCTAssertEqual(byCard.board, .fromCard("PETS-7", fallback: "Fallback"))
+        XCTAssertEqual(byCard.arguments, ["card": .string("PETS-7")])
+        XCTAssertEqual(byCard.since, "1.x")
+        XCTAssertTrue(byCard.once)
+
+        guard case .watch(let fromEnvironment) = try Commands.parse(["watch"], environment: ["TASKS_BOARD": "Pets"]).0 else { return XCTFail() }
+        XCTAssertEqual(fromEnvironment.arguments["board"], .string("Pets"))
+        XCTAssertTrue(usageError(["watch"], env: [:]).contains("say which board"))
+        XCTAssertTrue(usageError(["watch", "--board", "Pets", "--events", "everything"]).contains("unknown event"))
+        XCTAssertTrue(usageError(["watch", "--board", "Pets", "--timeout", "soon"]).contains("--timeout"))
+        XCTAssertTrue(usageError(["watch", "--board", "Pets", "now"]).contains("unexpected"))
+
+        XCTAssertEqual(try Commands.parse(["hook", "--board", "Pets"]).0, .hook(HookRequest(board: "Pets", reset: false)))
+        XCTAssertEqual(try Commands.parse(["hook", "--reset"], environment: ["TASKS_BOARD": "Env"]).0, .hook(HookRequest(board: "Env", reset: true)))
+        XCTAssertEqual(try Commands.parse(["hook"], environment: [:]).0, .hook(HookRequest(board: nil, reset: false)))
+
+        // The tool is what both commands call, and the event names are the ones the app knows.
+        for name in ["watch", "hook"] { XCTAssertEqual(CommandTable.spec(name)?.tools, ["wait_for_changes"]) }
+        XCTAssertEqual(AgentTools.changeEvents, BoardChangeEvent.allCases.map(\.rawValue))
+        let schema = ToolSchema(try XCTUnwrap(AgentTools.all.first { $0.name == "wait_for_changes" }))
+        XCTAssertEqual(schema.required, ["board"])
+        XCTAssertEqual(Set(schema.properties), ["board", "card", "since", "events", "timeout_seconds"])
+    }
+
+    func testChangeLinesAndTheHookSummary() {
+        XCTAssertEqual(Renderer.changeLine(["event": "card_moved", "card": "P-1", "title": "Walk", "from": "To do", "lane": "Done"]), "card_moved P-1 To do → Done: Walk")
+        XCTAssertEqual(Renderer.changeLine(["event": "review_decided", "request": "r1", "title": "Icons", "to_handle": 2]), "review_decided r1 2 to handle: Icons")
+        XCTAssertEqual(Renderer.hookSummary(board: "b", changes: []), "")
+        let many = (1...14).map { ["event": "card_created", "card": "P-\($0)"] as [String: Any] }
+        let summary = Renderer.hookSummary(board: "b", changes: many)
+        XCTAssertEqual(summary.split(separator: "\n").count, 14)
+        XCTAssertTrue(summary.hasSuffix("… and 2 more (tasks watch --board b --once, or tasks list)"), summary)
     }
 
     func testTheGuideCommand() throws {
@@ -276,33 +321,91 @@ final class TasksCLIParsingTests: XCTestCase {
         XCTAssertNil(BoardIndex.prefix(of: "README.md"))
     }
 
-    func testTheInstallLinksTheToolAndReplacesOnlyItsOwnLink() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tcli-install-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+    func testTheInstallWritesALauncherAndReplacesOnlyItsOwn() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("tcli-install-\(UUID().uuidString)", isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
         let tool = root.appendingPathComponent("Tasks.app/Contents/Helpers/tasks")
-        try FileManager.default.createDirectory(at: tool.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try manager.createDirectory(at: tool.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("#!/bin/sh\n".utf8).write(to: tool)
         let folder = root.appendingPathComponent(".local/bin", isDirectory: true)
 
-        let link = try CommandLineTool.install(tool, into: folder)
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), tool.path)
+        let installed = try CommandLineTool.install(tool, into: folder)
+        XCTAssertTrue(manager.isExecutableFile(atPath: installed.path))
         XCTAssertEqual(CommandLineTool.installedTarget(in: folder)?.path, tool.standardizedFileURL.path)
-        // Installing again (another copy of the app) replaces the link.
-        let other = root.appendingPathComponent("Other.app/Contents/Helpers/tasks")
-        try FileManager.default.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Installing again (another copy of the app, with a quote in its path) replaces the launcher.
+        let other = root.appendingPathComponent("Sil's Apps/Other.app/Contents/Helpers/tasks")
+        try manager.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data().write(to: other)
         try CommandLineTool.install(other, into: folder)
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), other.path)
+        XCTAssertEqual(CommandLineTool.installedTarget(in: folder)?.path, other.standardizedFileURL.path)
+        // A link from an older version is replaced too.
+        try manager.removeItem(at: installed)
+        try manager.createSymbolicLink(at: installed, withDestinationURL: other)
+        XCTAssertEqual(CommandLineTool.installedTarget(in: folder)?.path, other.path)
+        try CommandLineTool.install(tool, into: folder)
+        XCTAssertEqual(CommandLineTool.installedTarget(in: folder)?.path, tool.standardizedFileURL.path)
         // Someone else's `tasks` is never overwritten.
         let elsewhere = root.appendingPathComponent("bin", isDirectory: true)
-        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
-        try Data("theirs".utf8).write(to: elsewhere.appendingPathComponent("tasks"))
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n# theirs\n".utf8).write(to: elsewhere.appendingPathComponent("tasks"))
         XCTAssertThrowsError(try CommandLineTool.install(tool, into: elsewhere)) { error in
             XCTAssertEqual(error as? CommandLineTool.InstallError, .occupied(elsewhere.appendingPathComponent("tasks").path))
         }
 
         XCTAssertEqual(CommandLineTool.pathLine(for: CommandLineTool.suggestedFolder), "export PATH=\"$HOME/.local/bin:$PATH\"")
         XCTAssertNil(CommandLineTool.pathLine(for: URL(fileURLWithPath: "/opt/homebrew/bin")))
+    }
+
+    /// The launcher opens every file the command line names (arguments, `--x=path`, and
+    /// "image_path" in JSON) and the tool reads them through the descriptors it inherits.
+    func testTheLauncherHandsOpenFilesToTheTool() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("tcli-launch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        let files = root.appendingPathComponent("my files", isDirectory: true)
+        try manager.createDirectory(at: files, withIntermediateDirectories: true)
+        for (name, text) in [("a.png", "AAA"), ("b c.png", "BBB"), ("q.png", "QQQ"), ("body.md", "BODY")] {
+            try Data(text.utf8).write(to: files.appendingPathComponent(name))
+        }
+        // A stand-in for the sandboxed tool: prints each opened argument with what its descriptor holds.
+        let tool = root.appendingPathComponent("tool")
+        try Data("""
+        #!/bin/bash
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          fd=${line%%=*}; path=${line#*=}
+          printf '%s|%s\\n' "$path" "$(cat <&$fd)"
+        done <<< "$TASKS_OPEN_FILES"
+        """.utf8).write(to: tool)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let launcher = try CommandLineTool.install(tool, into: root.appendingPathComponent("bin", isDirectory: true))
+
+        let process = Process()
+        process.executableURL = launcher
+        process.currentDirectoryURL = files
+        process.arguments = ["review", "create", "--file", files.appendingPathComponent("a.png").path, "-f", "b c.png",
+                             "--body-file=body.md", "--title", "not a file", #"{"questions": [{"id": "x", "image_path": "q.png"}]}"#]
+        let out = Pipe()
+        process.standardOutput = out
+        try process.run()
+        process.waitUntilExit()
+        let lines = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").map(String.init)
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(lines, ["\(files.appendingPathComponent("a.png").path)|AAA", "b c.png|BBB", "body.md|BODY", "q.png|QQQ"])
+    }
+
+    func testOpenedFilesAreReadFromTheStartEveryTime() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tcli-fd-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("hello".utf8).write(to: url)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let opened = OpenedFiles(environment: "\(handle.fileDescriptor)=img/a.png\nnot a line\n1=stdout\n")
+        XCTAssertEqual(opened.descriptors, ["img/a.png": handle.fileDescriptor])
+        XCTAssertEqual(try opened.read("img/a.png"), Data("hello".utf8))
+        XCTAssertEqual(try opened.read("img/a.png"), Data("hello".utf8))
+        XCTAssertNil(try opened.read("other.png"))
     }
 }
 
@@ -519,6 +622,120 @@ final class TasksCLIIntegrationTests: XCTestCase {
         let other = await tasks(["claim", "PETS-007"], agent: "codex")
         XCTAssertEqual(other.code, 1)
         XCTAssertTrue(other.err.contains("already claimed by hermio"), other.err)
+    }
+
+    private func changes(_ run: Run) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: Data(run.out.utf8)) as? [String: Any], run.out + run.err)
+    }
+
+    /// `wait_for_changes` over the real server: a cursor first, then what the commands changed.
+    func testWaitForChangesReportsWhatTheCommandsChanged() async throws {
+        let first = try changes(await tasks(["raw", "wait_for_changes", "--board", "Pets", #"{"timeout_seconds": 0}"#]))
+        XCTAssertEqual(first["initial"] as? Bool, true)
+        XCTAssertEqual((first["changes"] as? [Any])?.count, 0)
+        let cursor = try XCTUnwrap(first["cursor"] as? String)
+
+        // Nothing changed: it comes back empty, timed out, with a cursor that still stands.
+        let quiet = try changes(await tasks(["raw", "wait_for_changes", "--board", "Pets", #"{"timeout_seconds": 0, "since": "\#(cursor)"}"#]))
+        XCTAssertEqual(quiet["timed_out"] as? Bool, true)
+        XCTAssertEqual((quiet["changes"] as? [Any])?.count, 0)
+        XCTAssertEqual(quiet["cursor"] as? String, cursor)
+
+        let comment = await tasks(["comment", "PETS-007", "Looked at it."])
+        XCTAssertEqual(comment.code, 0, comment.err)
+        let moved = await tasks(["move", "PETS-003", "in-review"])
+        XCTAssertEqual(moved.code, 0, moved.err)
+        let created = await tasks(["create", "--board", "Pets", "--title", "Brush the rabbit"])
+        XCTAssertEqual(created.code, 0, created.err)
+
+        let answer = try changes(await tasks(["raw", "wait_for_changes", "--board", "Pets", #"{"timeout_seconds": 0, "since": "\#(cursor)"}"#]))
+        let list = try XCTUnwrap(answer["changes"] as? [[String: Any]])
+        let events = list.map { "\($0["event"] as? String ?? "") \($0["card"] as? String ?? "")" }
+        XCTAssertEqual(Set(events), ["activity PETS-007", "card_moved PETS-003", "card_created PETS-008"], "\(events)")
+        let activity = try XCTUnwrap(list.first { $0["event"] as? String == "activity" })
+        XCTAssertTrue((activity["entries"] as? [String])?.last?.contains("Looked at it.") == true, "\(activity)")
+        let move = try XCTUnwrap(list.first { $0["event"] as? String == "card_moved" })
+        XCTAssertEqual(move["from"] as? String, "In Progress")
+        XCTAssertEqual(move["lane"] as? String, "In Review")
+        let next = try XCTUnwrap(answer["cursor"] as? String)
+        XCTAssertNotEqual(next, cursor)
+
+        // The filter, and the card: only that card's activity.
+        let filtered = try changes(await tasks(["raw", "wait_for_changes", "--board", "Pets",
+                                                #"{"timeout_seconds": 0, "since": "\#(cursor)", "card": "PETS-003", "events": ["comment", "card_moved"]}"#]))
+        XCTAssertEqual((filtered["changes"] as? [[String: Any]])?.map { $0["event"] as? String }, ["card_moved"])
+
+        // From the new cursor, nothing is left; a damaged cursor is refused with a way out.
+        let done = try changes(await tasks(["raw", "wait_for_changes", "--board", "Pets", #"{"timeout_seconds": 0, "since": "\#(next)"}"#]))
+        XCTAssertEqual((done["changes"] as? [Any])?.count, 0)
+        let broken = await tasks(["raw", "wait_for_changes", "--board", "Pets", #"{"timeout_seconds": 0, "since": "1.abcd"}"#])
+        XCTAssertEqual(broken.code, 1)
+        XCTAssertTrue(broken.err.contains("without it to get a new cursor"), broken.err)
+        let unknown = await tasks(["raw", "wait_for_changes", "--board", "Pets", #"{"timeout_seconds": 0, "events": ["nonsense"]}"#])
+        XCTAssertEqual(unknown.code, 1)
+        XCTAssertTrue(unknown.err.contains("Unknown event"), unknown.err)
+    }
+
+    /// `tasks watch --once` from a cursor prints the changes, then the cursor.
+    func testWatchPrintsOneLinePerChange() async throws {
+        let start = try changes(await tasks(["raw", "wait_for_changes", "--board", "Pets", #"{"timeout_seconds": 0}"#]))
+        let cursor = try XCTUnwrap(start["cursor"] as? String)
+        _ = await tasks(["move", "PETS-007", "in-review"])
+        _ = await tasks(["comment", "PETS-007", "In review now."])
+
+        let text = await tasks(["watch", "--board", "Pets", "--since", cursor, "--once"])
+        XCTAssertEqual(text.code, 0, text.err)
+        let lines = text.out.split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.count, 2, text.out)
+        XCTAssertTrue(lines.contains { $0.contains("card_moved PETS-007 To do → In Review: Feed the cat") }, text.out)
+        XCTAssertTrue(lines.contains { $0.contains("activity PETS-007 ") && $0.contains("In review now.") }, text.out)
+
+        let json = await tasks(["watch", "--card", "PETS-007", "--events", "comment", "--since", cursor, "--once", "--json"])
+        XCTAssertEqual(json.code, 0, json.err)
+        let objects = try json.out.split(separator: "\n").map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(objects.count, 2, json.out)
+        XCTAssertEqual(objects[0]["event"] as? String, "activity")
+        XCTAssertEqual(objects[0]["board"] as? String, "tasks/Pets")
+        XCTAssertNotNil(objects[1]["cursor"] as? String)
+    }
+
+    /// The hook: silent the first time, then the summary once, then silent; never an error.
+    func testHookSummarisesChangesOnceAndNeverFails() async throws {
+        func hook(_ extra: [String] = []) async -> Run { await tasks(["hook", "--board", "Pets"] + extra) }
+        let first = await hook()
+        XCTAssertEqual(first.code, 0, first.err)
+        XCTAssertEqual(first.out, "")
+        let states = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("cache").path).filter { $0.hasPrefix("hook-") }
+        XCTAssertEqual(states.count, 1, "\(states)")
+
+        let quiet = await hook()
+        XCTAssertEqual(quiet.out, "")
+
+        _ = await tasks(["comment", "PETS-007", "Hook me."])
+        let told = await hook()
+        XCTAssertEqual(told.code, 0, told.err)
+        XCTAssertTrue(told.out.hasPrefix("Tasks: Pets changed since you last looked:\n- activity PETS-007"), told.out)
+        XCTAssertTrue(told.out.contains("Hook me."), told.out)
+        let again = await hook()
+        XCTAssertEqual(again.out, "")
+
+        // --reset forgets the point: the next run is a first run.
+        _ = await tasks(["comment", "PETS-007", "Missed."])
+        let reset = await hook(["--reset"])
+        XCTAssertEqual(reset.out, "")
+
+        // The app is not running (and a hook never opens it): nothing printed, exit 0. So does a
+        // command line the CLI does not understand, and a missing board.
+        await server.stop()
+        let closed = await hook()
+        XCTAssertEqual(closed.code, 0)
+        XCTAssertEqual(closed.out, "")
+        let broken = await tasks(["hook", "--nonsense"])
+        XCTAssertEqual(broken.code, 0)
+        XCTAssertEqual(broken.out, "")
+        let noBoard = await tasks(["hook"])
+        XCTAssertEqual(noBoard.code, 0)
+        XCTAssertEqual(noBoard.out, "")
     }
 
     func testRefusalsAndMistakesExitWithTheirCodes() async throws {

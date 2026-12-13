@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -125,12 +128,16 @@ public actor TasksClient {
     let wakeTimeout: TimeInterval
     private var connection: Connection?
     private var nextID = 1
+    /// Answers JSON-RPC in this process instead of over HTTP: Linux, where there is no app
+    /// and the `tasks` tool runs the tools itself.
+    let inProcess: (@Sendable (Data) async -> Data?)?
 
     /// `launcher` nil: never open the app (`TASKS_NO_WAKE`).
     public init(locator: ConnectionLocator, launcher: AppLauncher?, wakeTimeout: TimeInterval = 30) {
         self.locator = locator
         self.launcher = launcher
         self.wakeTimeout = wakeTimeout
+        self.inProcess = nil
         let configuration = URLSessionConfiguration.ephemeral
         // `wait_for_reviews` may hold a call for up to 240 seconds.
         configuration.timeoutIntervalForRequest = 300
@@ -139,10 +146,20 @@ public actor TasksClient {
         self.session = URLSession(configuration: configuration)
     }
 
+    /// A client whose calls are answered by `respond` in this process.
+    public init(inProcess respond: @escaping @Sendable (Data) async -> Data?) {
+        locator = ConnectionLocator(candidates: [])
+        launcher = nil
+        wakeTimeout = 0
+        session = URLSession(configuration: .ephemeral)
+        inProcess = respond
+    }
+
     /// Call one of the app's tools.
-    public func call(_ tool: String, _ arguments: [String: JSONValue]) async throws -> ToolResult {
+    /// `wake` false: never open the app for this call (a hook must not start it).
+    public func call(_ tool: String, _ arguments: [String: JSONValue], wake: Bool = true) async throws -> ToolResult {
         let params: [String: Any] = ["name": tool, "arguments": arguments.mapValues(\.any)]
-        let response = try await send(method: "tools/call", params: params)
+        let response = try await send(method: "tools/call", params: params, wake: wake)
         if let error = response["error"] as? [String: Any] {
             let message = error["message"] as? String ?? "The Tasks app refused the call."
             throw CLIError.tool(message)
@@ -156,8 +173,8 @@ public actor TasksClient {
     }
 
     /// Call a tool and decode its JSON answer; a refusal becomes `CLIError.tool`.
-    public func callJSON(_ tool: String, _ arguments: [String: JSONValue]) async throws -> Any {
-        let result = try await call(tool, arguments)
+    public func callJSON(_ tool: String, _ arguments: [String: JSONValue], wake: Bool = true) async throws -> Any {
+        let result = try await call(tool, arguments, wake: wake)
         if result.isError { throw CLIError.tool(result.text) }
         guard let object = try? JSONSerialization.jsonObject(with: Data(result.text.utf8), options: [.fragmentsAllowed]) else {
             throw CLIError.tool(result.text)
@@ -181,13 +198,20 @@ public actor TasksClient {
         return nextID
     }
 
-    private func send(method: String, params: [String: Any]) async throws -> [String: Any] {
+    private func send(method: String, params: [String: Any], wake allowed: Bool = true) async throws -> [String: Any] {
         let body = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": requestID(), "method": method, "params": params])
+        if let inProcess {
+            guard let data = await inProcess(body),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw CLIError.unreachable("The tools gave an answer that is not JSON.")
+            }
+            return object
+        }
         var connection = try currentConnection(reload: false)
         do {
             return try await post(body, to: connection)
         } catch let failure as TransportFailure {
-            guard failure.isNotListening else { throw failure.cliError }
+            guard failure.isNotListening, allowed else { throw failure.cliError }
             // Nothing listens: the app is closed (or moved to another port). Open it and retry.
             connection = try await wake(after: connection)
             do { return try await post(body, to: connection) } catch let again as TransportFailure { throw again.cliError }

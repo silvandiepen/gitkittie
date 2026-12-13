@@ -1,4 +1,5 @@
 import Foundation
+import TasksAgentTools
 
 /// A JSON value: what a command turns into tool arguments, comparable in tests.
 public enum JSONValue: Equatable, Sendable {
@@ -13,8 +14,8 @@ public enum JSONValue: Equatable, Sendable {
     public init?(any value: Any) {
         switch value {
         case is NSNull: self = .null
-        case let number as NSNumber:
-            if CFGetTypeID(number) == CFBooleanGetTypeID() { self = .bool(number.boolValue) } else { self = .number(number.doubleValue) }
+        case _ where jsonBoolean(value) != nil: self = .bool(jsonBoolean(value) ?? false)
+        case let number as NSNumber: self = .number(number.doubleValue)
         case let string as String: self = .string(string)
         case let array as [Any]:
             var out: [JSONValue] = []

@@ -61,8 +61,8 @@ public struct Renderer: Sendable {
         switch value {
         case nil, is NSNull: return ""
         case let string as String: return string
+        case let value? where jsonBoolean(value) != nil: return jsonBoolean(value) == true ? "yes" : "no"
         case let number as NSNumber:
-            if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? "yes" : "no" }
             return number.stringValue
         case let list as [Any]: return list.map { text($0) }.joined(separator: ", ")
         default: return "\(value!)"
@@ -248,6 +248,14 @@ public struct Renderer: Sendable {
                        ("pending", text(request["pending"])), ("to handle", text(request["to_handle"])), ("outcome", text(request["outcome"]))]
                       + actions(request))
             .filter { !$0.1.isEmpty })
+        let requestComments = request["comments"] as? [[String: Any]] ?? []
+        if !requestComments.isEmpty {
+            let toHandle = (request["comments_to_handle"] as? Bool) == true
+            out += "\n\nComments on the request\(toHandle ? " (to handle: review handle \(text(request["request"])) comments)" : ""):"
+            for comment in requestComments {
+                out += "\n  \(text(comment["by"])), \(text(comment["at"])): \(text(comment["text"]))"
+            }
+        }
         let items = request["items"] as? [[String: Any]] ?? []
         if !items.isEmpty {
             out += "\n\nItems:\n" + table(["ID", "KIND", "STATUS", "TO HANDLE", "FILE"], items.map {

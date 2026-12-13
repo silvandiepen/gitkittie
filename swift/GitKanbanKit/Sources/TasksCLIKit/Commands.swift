@@ -32,6 +32,30 @@ public struct Plan: Equatable, Sendable {
     public var view: View
 }
 
+/// `tasks watch`: the `wait_for_changes` arguments, where the board comes from, and where to start.
+public struct WatchRequest: Equatable, Sendable {
+    public var board: Plan.BoardChoice
+    public var arguments: [String: JSONValue]
+    public var since: String?
+    public var once: Bool
+    public init(board: Plan.BoardChoice, arguments: [String: JSONValue], since: String? = nil, once: Bool = false) {
+        self.board = board
+        self.arguments = arguments
+        self.since = since
+        self.once = once
+    }
+}
+
+/// `tasks hook`.
+public struct HookRequest: Equatable, Sendable {
+    public var board: String?
+    public var reset: Bool
+    public init(board: String?, reset: Bool) {
+        self.board = board
+        self.reset = reset
+    }
+}
+
 /// What a command line asks for.
 public enum Invocation: Equatable, Sendable {
     case help(String)
@@ -41,6 +65,10 @@ public enum Invocation: Equatable, Sendable {
     /// The agent guide (offline); with a board, that board's rules are fetched and appended.
     case guide(board: String?)
     case run(Plan)
+    /// `tasks watch`: listen to a board until interrupted.
+    case watch(WatchRequest)
+    /// `tasks hook`: what changed since the last run, for a coding agent's hook.
+    case hook(HookRequest)
 }
 
 /// What the command line can read besides its arguments.
@@ -53,11 +81,39 @@ public struct InputSources {
         self.file = file
     }
 
-    /// The process's standard input and files relative to the working directory.
+    /// The process's standard input and files relative to the working directory: first the
+    /// files the launcher opened for it (`TASKS_OPEN_FILES`), then by path.
     public static var process: InputSources {
-        InputSources(stdin: { FileHandle.standardInput.readDataToEndOfFile() }, file: { path in
-            try Data(contentsOf: URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+        let opened = OpenedFiles(environment: ProcessInfo.processInfo.environment["TASKS_OPEN_FILES"])
+        return InputSources(stdin: { FileHandle.standardInput.readDataToEndOfFile() }, file: { path in
+            if let data = try opened.read(path) { return data }
+            return try Data(contentsOf: URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
         })
+    }
+}
+
+/// Files the `tasks` launcher (CommandLineTool.launcherScript) opened before running this tool:
+/// a sandboxed tool cannot open a path, but it can read a descriptor it inherits.
+/// `TASKS_OPEN_FILES` holds one `descriptor=argument` per line, the argument as written.
+public struct OpenedFiles: Sendable {
+    public let descriptors: [String: Int32]
+
+    public init(environment value: String?) {
+        var descriptors: [String: Int32] = [:]
+        for line in (value ?? "").split(separator: "\n") {
+            guard let equals = line.firstIndex(of: "="), let fd = Int32(line[..<equals]), fd > 2 else { continue }
+            let path = String(line[line.index(after: equals)...])
+            if descriptors[path] == nil { descriptors[path] = fd }
+        }
+        self.descriptors = descriptors
+    }
+
+    /// The whole file behind `path`, read from the start (the same path may be read twice), or
+    /// nil when the launcher did not open it.
+    public func read(_ path: String) throws -> Data? {
+        guard let fd = descriptors[path] else { return nil }
+        guard lseek(fd, 0, SEEK_SET) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return try FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data()
     }
 }
 
@@ -263,6 +319,12 @@ private struct Context {
             let card = try positional(0, "card")
             try noMorePositionals(than: 1)
             return .run(try plan("get_card", ["card": .string(card)], card: card, view: .card))
+        case "watch":
+            try noMorePositionals(than: 0)
+            return .watch(try watchRequest())
+        case "hook":
+            try noMorePositionals(than: 0)
+            return .hook(HookRequest(board: givenBoard, reset: args.has("reset")))
         case "create":
             return .run(try create())
         case "update":
@@ -296,6 +358,13 @@ private struct Context {
             guard let kind = args.value("kind"), AgentUpdateKind(rawValue: kind) != nil else { throw CLIError.usage("update-post: --kind is progress, question, done or blocked.") }
             var values: [String: JSONValue] = ["kind": .string(kind), "text": .string(text), "agent": .string(try agent())]
             if let card = args.value("card") { values["card"] = .string(card) }
+            if let title = args.value("title") { values["title"] = .string(title) }
+            if let path = args.value("detail-file") { values["detail"] = .string(String(decoding: try read(path), as: UTF8.self)) }
+            let images = args.values["image"] ?? []
+            guard images.count <= 4 else { throw CLIError.usage("update-post: provide up to four images.") }
+            if !images.isEmpty {
+                values["images"] = .array(try images.map { .string(try read($0).base64EncodedString()) })
+            }
             return .run(try plan("post_update", values, card: args.value("card"), view: .updatePosted))
         case "attach":
             let card = try positional(0, "card")
@@ -305,6 +374,12 @@ private struct Context {
             let name = args.value("name") ?? (path == "-" ? "attachment" : (path as NSString).lastPathComponent)
             return .run(try plan("attach_file", ["card": .string(card), "file_name": .string(name), "content_base64": .string(data.base64EncodedString())],
                                  card: card, view: .attached))
+        case "attachment":
+            let card = try positional(0, "card")
+            let name = try positional(1, "name")
+            try noMorePositionals(than: 2)
+            return .run(try plan("get_attachment", ["card": .string(card), "name": .string(name)], card: card,
+                                 view: .reviewFile(output: args.value("output"))))
         case "reviews":
             try noMorePositionals(than: 0)
             return .run(try reviews(state: args.value("state")))
@@ -341,7 +416,9 @@ private struct Context {
     func read(_ path: String) throws -> Data {
         if path == "-" { return input.stdin() }
         do { return try input.file(path) } catch {
-            throw CLIError.usage("Could not read \(path): \(error.localizedDescription) (If this copy of tasks runs sandboxed, pass the file on standard input instead: `--body-file - < \(path)`.)")
+            let sandboxed = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+            let hint = sandboxed ? " This copy of tasks runs sandboxed and can only read files its launcher opens for it: run it as `tasks` after Tasks ▸ Agent Access ▸ Install Command-Line Tool… (install it again if it is an older link)." : ""
+            throw CLIError.usage("Could not read \(path): \(error.localizedDescription)\(hint)")
         }
     }
 
@@ -595,7 +672,26 @@ private struct Context {
         guard arguments["title"] != nil || arguments["request"] != nil else {
             throw CLIError.usage("review \(sub): give --title for a new request, or --request <id> to add to one.")
         }
+        if case .array(let questions)? = arguments["questions"] {
+            arguments["questions"] = .array(try questions.map(readingImagePaths))
+        }
         return arguments
+    }
+
+    /// A question's or option's `image_path` (a local file) is read and sent as
+    /// `image_file_name` + `image_base64`, as `--file` does for items.
+    private func readingImagePaths(_ value: JSONValue) throws -> JSONValue {
+        guard case .object(var object) = value else { return value }
+        if case .string(let path)? = object["image_path"] {
+            let data = try read(path)
+            object["image_path"] = nil
+            if object["image_file_name"] == nil { object["image_file_name"] = .string((path as NSString).lastPathComponent) }
+            object["image_base64"] = .string(data.base64EncodedString())
+        }
+        if case .array(let options)? = object["options"] {
+            object["options"] = .array(try options.map(readingImagePaths))
+        }
+        return .object(object)
     }
 
     /// Lower case words joined by `-`, as review ids are written.
@@ -613,6 +709,37 @@ private struct Context {
         }
         let slug = String(out.prefix(48)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         return slug.isEmpty ? "review" : slug
+    }
+
+    func watchRequest() throws -> WatchRequest {
+        var arguments: [String: JSONValue] = [:]
+        let card = args.value("card")
+        if let card { arguments["card"] = .string(card) }
+        var events: [String] = []
+        for list in args.values["events"] ?? [] {
+            for word in list.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }) where !word.isEmpty {
+                let name = word == "comment" || word == "comments" ? "activity" : word.replacingOccurrences(of: "-", with: "_")
+                guard AgentTools.changeEvents.contains(name) else {
+                    throw CLIError.usage("watch: unknown event \"\(word)\". The events are \(AgentTools.changeEvents.joined(separator: ", ")) (comment is activity).")
+                }
+                if !events.contains(name) { events.append(name) }
+            }
+        }
+        if !events.isEmpty { arguments["events"] = .array(events.map(JSONValue.string)) }
+        if let timeout = args.value("timeout") {
+            guard let seconds = Double(timeout), seconds >= 0 else { throw CLIError.usage("watch: --timeout is a number of seconds.") }
+            arguments["timeout_seconds"] = .number(min(seconds, 240))
+        }
+        let board: Plan.BoardChoice
+        if let given = args.value("board") ?? (card == nil ? env("TASKS_BOARD") : nil) {
+            arguments["board"] = .string(given)
+            board = .given
+        } else if let card {
+            board = .fromCard(card, fallback: env("TASKS_BOARD"))
+        } else {
+            throw CLIError.usage("watch: say which board: --board <board> (or set TASKS_BOARD). `tasks boards` lists them.")
+        }
+        return WatchRequest(board: board, arguments: arguments, since: args.value("since"), once: args.has("once"))
     }
 
     func docs() throws -> Plan {

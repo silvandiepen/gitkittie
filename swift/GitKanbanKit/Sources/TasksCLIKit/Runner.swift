@@ -99,6 +99,8 @@ public struct TasksCommand {
     public var renderer: Renderer
     public var client: TasksClient
     public var index: BoardIndex
+    /// Whether `tasks hook` should read the hook's JSON from standard input (not from a terminal).
+    public var readsHookInput: Bool = isatty(STDIN_FILENO) == 0
 
     public init(environment: [String: String], input: InputSources, output: @escaping (String) -> Void, errorOutput: @escaping (String) -> Void,
                 renderer: Renderer, client: TasksClient, index: BoardIndex) {
@@ -114,6 +116,8 @@ public struct TasksCommand {
     /// Run `argv` (without the program name); returns the exit code.
     public func run(_ argv: [String]) async -> Int32 {
         var json = argv.contains("--json")
+        // A hook never fails: Claude Code treats a non-zero exit as a problem with the prompt.
+        let isHook = argv.first { !$0.hasPrefix("-") } == "hook"
         do {
             let (invocation, wantsJSON) = try Commands.parse(argv, environment: environment, input: input)
             json = wantsJSON
@@ -134,12 +138,18 @@ public struct TasksCommand {
                 output(json ? Renderer.pretty(text) : text)
             case .run(let plan):
                 try await execute(plan, json: json)
+            case .watch(let request):
+                try await watch(request, json: json)
+            case .hook(let request):
+                await hook(request, json: json)
             }
             return 0
         } catch let error as CLIError {
+            if isHook { return 0 }
             report(error, json: json)
             return error.exitCode
         } catch {
+            if isHook { return 0 }
             let failure = CLIError.unreachable(error.localizedDescription)
             report(failure, json: json)
             return failure.exitCode
@@ -231,7 +241,11 @@ public struct TasksCommand {
                 } catch {
                     throw CLIError.usage("Could not write \(target): \(error.localizedDescription) (If this copy of tasks runs sandboxed, use `-o -` and redirect standard output.)")
                 }
-                output(json ? Renderer.pretty(["request": object["request"] ?? "", "path": object["path"] ?? "", "bytes": data.count, "saved_to": target])
+                // What the tool said about the file (a review file's request, an attachment's card), without its bytes.
+                var saved = object.filter { $0.key != "content_base64" }
+                saved["bytes"] = data.count
+                saved["saved_to"] = target
+                output(json ? Renderer.pretty(saved)
                             : "Saved \(target) (\(data.count) bytes).")
                 return
             }
@@ -258,8 +272,13 @@ extension TasksCommand {
     /// The command as the `tasks` executable runs it: real standard input, output, terminal
     /// width, connection file and app launcher.
     public static func live(environment: [String: String] = ProcessInfo.processInfo.environment) -> TasksCommand {
-        let client = TasksClient(locator: .standard(environment: environment),
-                                 launcher: environment["TASKS_NO_WAKE"].map { !$0.isEmpty && $0 != "0" } == true ? nil : WorkspaceLauncher())
+        live(environment: environment, client: TasksClient(
+            locator: .standard(environment: environment),
+            launcher: environment["TASKS_NO_WAKE"].map { !$0.isEmpty && $0 != "0" } == true ? nil : WorkspaceLauncher()))
+    }
+
+    /// The command with a given client (Linux: one that runs the tools in this process).
+    public static func live(environment: [String: String] = ProcessInfo.processInfo.environment, client: TasksClient) -> TasksCommand {
         return TasksCommand(
             environment: environment, input: .process,
             output: { print($0) },
@@ -272,7 +291,7 @@ extension TasksCommand {
     static func terminalWidth(_ environment: [String: String]) -> Int? {
         guard isatty(STDOUT_FILENO) != 0 else { return nil }
         var size = winsize()
-        if ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0, size.ws_col > 0 { return Int(size.ws_col) }
+        if ioctl(STDOUT_FILENO, UInt(TIOCGWINSZ), &size) == 0, size.ws_col > 0 { return Int(size.ws_col) }
         return environment["COLUMNS"].flatMap(Int.init)
     }
 }

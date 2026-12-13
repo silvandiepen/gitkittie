@@ -1,5 +1,6 @@
 import Foundation
 import GitKittieKit
+import GitPontCore
 import TasksAgentTools
 
 // Agent access: a local MCP server (`MCPServer.swift`) through which an agent reads and
@@ -105,7 +106,9 @@ extension AppModel {
     }
 
     func stopAgentServer() async {
+        #if canImport(Network)
         await agentServer?.stop()
+        #endif
         agentServer = nil
         agentServerPort = nil
         agentServerError = nil
@@ -113,6 +116,7 @@ extension AppModel {
 
     func startAgentServer() async {
         await stopAgentServer()
+        #if canImport(Network)
         let dispatcher = makeAgentDispatcher()
         let server = MCPHTTPServer(token: agentToken(), dispatcher: dispatcher)
         do {
@@ -125,6 +129,9 @@ extension AppModel {
                 "Another process (\($0)) is already using Agent Access port \(agentPort). Quit that Tasks copy, then turn Agent Access off and on again."
             } ?? "Could not listen on port \(agentPort): \(error.localizedDescription)"
         }
+        #else
+        agentServerError = "There is no agent server on Linux: agents use the tasks tool, which runs the tools itself."
+        #endif
     }
 
     func makeAgentDispatcher() -> MCPDispatcher {
@@ -279,8 +286,16 @@ extension AppModel {
             if writesImmediately { await agentWriteGate.release() }
             try await call.check()
             recordRateLimit(error)
+            if let providerError = error as? GitPontError, case .rateLimited = providerError {
+                throw AgentBoardError(rateLimitBanner ?? "The git provider is rate-limited. Try again after it resets.")
+            }
             throw error
         }
+    }
+
+    private static func nonemptyUpdateText(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func runAgentToolUnlocked(_ name: String, arguments: Data) async throws -> String {
@@ -372,25 +387,57 @@ extension AppModel {
             await agentDidChange(repo, selected.folder)
             return json(result)
         case "post_update":
+            if let raw = args["entries"] {
+                guard let entries = raw as? [[String: String]] else { throw AgentBoardError("entries must be an array of updates.") }
+                let posted = try await board.postUpdateBatch(entries, agent: try required("agent"))
+                let id = "\(repo.id)|\(selected.folder)"
+                for entry in posted {
+                    agentUpdates.insert(BoardAgentUpdate(boardID: id, boardName: selected.name, update: entry.update, path: entry.path), at: 0)
+                    if entry.update.kind == .blocked {
+                        await notifyAgentUpdate(.blocked, board: selected.name, text: entry.update.text, id: entry.path)
+                    }
+                }
+                return json(["paths": posted.map(\.path)])
+            }
             guard let kind = AgentUpdate.Kind(rawValue: (string("kind") ?? "").lowercased()) else {
                 throw AgentBoardError("kind is progress, question, done or blocked.")
             }
-            let text = try required("text")
+            let text = try (string("summary") ?? required("text")).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { throw AgentBoardError("An update needs a short description.") }
+            let title = try AgentBoard.updateTitle(string("title"), summary: text)
+            let detail = string("detail").flatMap { Self.nonemptyUpdateText($0) }
+            var images: [TaskImage] = []
+            if let raw = args["images"] {
+                guard let uploads = raw as? [String], uploads.count <= 4 else {
+                    throw AgentBoardError("Provide up to four base64-encoded images.")
+                }
+                images = try uploads.map { encoded in
+                    guard encoded.utf8.count <= 10_700_000, let data = Data(base64Encoded: encoded),
+                          let image = TaskImage.from(data, maxPixel: 1600) else {
+                        throw AgentBoardError("An update image could not be read. Use an image under 8 MB.")
+                    }
+                    return image
+                }
+            }
             var reviewID: String?
             if kind == .question {
                 let result = try await board.createReview(request: nil, card: string("card"),
-                    title: "Question from \(required("agent"))", question: text, notes: nil, uploads: [],
+                    title: title, question: text, notes: detail, uploads: [],
                     questions: [Review.NewQuestion(id: "agent-question", question: text, detail: "Asked by an agent update.", allowsOther: true, options: [])],
                     agent: try required("agent"))
                 reviewID = result["request"] as? String
                 await agentReviewsDidChange(repo, selected.folder)
             }
-            let result = try await board.postUpdate(card: string("card"), kind: kind, text: text, agent: try required("agent"), review: reviewID)
-            await agentDidChange(repo, selected.folder)
+            let (path, update) = try await board.postUpdate(card: string("card"), kind: kind, text: text,
+                agent: required("agent"), review: reviewID, title: title, detail: detail, images: images)
+            agentUpdates.insert(BoardAgentUpdate(boardID: "\(repo.id)|\(selected.folder)", boardName: selected.name, update: update, path: path), at: 0)
             if kind == .question || kind == .blocked {
-                await notifyAgentUpdate(kind, board: selected.name, text: text, id: result["path"] as? String ?? UUID().uuidString)
+                await notifyAgentUpdate(kind, board: selected.name, text: title, id: path)
             }
-            return json(result)
+            return json(["path": path, "timestamp": update.timestamp, "agent": update.agent,
+                         "card": update.cardID as Any? ?? NSNull(), "kind": kind.rawValue, "text": text,
+                         "review": reviewID as Any? ?? NSNull(), "title": title,
+                         "detail": detail as Any? ?? NSNull(), "images": update.images ?? []])
         case "attach_file":
             guard let data = Data(base64Encoded: try required("content_base64"), options: .ignoreUnknownCharacters) else {
                 throw AgentBoardError("\"content_base64\" is not valid base64.")
@@ -400,6 +447,8 @@ extension AppModel {
             return json(result)
         case "list_reviews":
             return json(try await board.listReviews(state: string("state"), card: string("card"), forUser: string("for")))
+        case "get_attachment":
+            return json(try await board.attachmentFile(try required("card"), name: try required("name")))
         case "get_review_file":
             return json(try await board.reviewFile(request: try required("request"), path: try required("path")))
         case "create_review":
@@ -430,17 +479,29 @@ extension AppModel {
                     }
                     preview = decoded
                 }
+                var beforeData: Data?
+                if let encoded = text("before_base64") {
+                    guard let decoded = Data(base64Encoded: encoded), text("before_file_name") != nil, text("before") == nil else {
+                        throw AgentBoardError("Include before_file_name with valid before_base64, or reference an existing file using before.")
+                    }
+                    beforeData = decoded
+                } else if text("before_file_name") != nil {
+                    throw AgentBoardError("before_file_name requires before_base64.")
+                }
                 return AgentBoard.ReviewUpload(
-                    item: Review.NewItem(id: id, file: file, preview: text("preview_file_name"), kind: text("kind"), group: text("group"),
+                    item: Review.NewItem(id: id, file: file, preview: text("preview_file_name"),
+                                         before: text("before_file_name") ?? text("before"), kind: text("kind"), group: text("group"),
                                          pickOne: raw["pick_one"] as? Bool ?? false, note: text("note"), revises: text("revises"),
                                          actions: try Self.agentActions(raw, what: "item \"\(id)\"")),
-                    data: data, preview: preview)
+                    data: data, preview: preview, before: beforeData)
             }
-            let questions = try rawQuestions.map(Self.agentQuestion)
+            let parsed = try rawQuestions.map(Self.agentQuestionWithImages)
+            let questions = parsed.map(\.question)
+            let images = try Self.uniqueImages(parsed.flatMap(\.images))
             let checks = try rawChecks.map(Self.agentCheck)
             let result = try await board.createReview(request: string("request"), card: string("card"), title: string("title"),
                                                       question: string("question"), notes: string("notes"), uploads: uploads,
-                                                      questions: questions, checks: checks, notify: notify, options: options,
+                                                      questions: questions, checks: checks, images: images, notify: notify, options: options,
                                                       agent: try required("agent"))
             await agentReviewsDidChange(repo, selected.folder)
             return json(result)
@@ -477,6 +538,18 @@ extension AppModel {
         case "wait_for_reviews":
             let seconds = min(max(args["timeout_seconds"] as? Double ?? 120, 0), 240)
             return json(try await board.waitForReviews(card: string("card"), timeout: seconds))
+        case "wait_for_changes":
+            let seconds = min(max(args["timeout_seconds"] as? Double ?? 120, 0), 240)
+            var events: Set<BoardChangeEvent>?
+            if let raw = args["events"] {
+                let words = (raw as? [String]) ?? (raw as? String).map { $0.split(separator: ",").map(String.init) } ?? []
+                let parsed = words.map { ($0, BoardChangeEvent.parse($0)) }
+                if let unknown = parsed.first(where: { $0.1 == nil }) {
+                    throw AgentBoardError("Unknown event \"\(unknown.0)\". The events are \(BoardChangeEvent.allCases.map(\.rawValue).joined(separator: ", ")) (comment is activity).")
+                }
+                if !parsed.isEmpty { events = Set(parsed.compactMap(\.1)) }
+            }
+            return json(try await board.waitForChanges(card: string("card"), since: string("since"), events: events, timeout: seconds))
         default:
             throw AgentBoardError("Unknown tool \(name).")
         }
@@ -562,8 +635,36 @@ extension AppModel {
 
     /// A question as `create_review` receives it.
     nonisolated static func agentQuestion(_ raw: [String: Any]) throws -> Review.NewQuestion {
+        try agentQuestionWithImages(raw).question
+    }
+
+    /// A question with the pictures handed over with it. A picture is `image` (a file already
+    /// in the request's folder) or `image_file_name` with `image_base64` (written there);
+    /// the same on each option. `image_alt` describes it.
+    nonisolated static func agentQuestionWithImages(_ raw: [String: Any]) throws -> (question: Review.NewQuestion, images: [AgentBoard.ReviewImageFile]) {
         func text(_ key: String, in dict: [String: Any] = raw) -> String? {
             (dict[key] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        }
+        var images: [AgentBoard.ReviewImageFile] = []
+        /// The file name a picture goes by, collecting the data when it is handed over.
+        func picture(_ dict: [String: Any], what: String) throws -> String? {
+            let encoded = text("image_base64", in: dict)
+            let given = text("image_file_name", in: dict)
+            let existing = text("image", in: dict)
+            if let encoded {
+                guard let name = given ?? existing else {
+                    throw AgentBoardError("The picture of \(what) needs \"image_file_name\" next to \"image_base64\".")
+                }
+                guard let data = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters), !data.isEmpty else {
+                    throw AgentBoardError("\"image_base64\" of \(what) is not valid base64.")
+                }
+                images.append(AgentBoard.ReviewImageFile(file: name, data: data))
+                return name
+            }
+            if given != nil {
+                throw AgentBoardError("The picture of \(what) has \"image_file_name\" but no \"image_base64\". To use a file already in the folder, give \"image\".")
+            }
+            return existing
         }
         guard let id = text("id"), let question = text("question") else {
             throw AgentBoardError("Every question needs \"id\" and \"question\".")
@@ -572,14 +673,36 @@ extension AppModel {
         guard let select = QuestionSelect(rawValue: rawSelect) else {
             throw AgentBoardError("\"select\" of question \"\(id)\" is one or many.")
         }
+        let questionImage = try picture(raw, what: "question \"\(id)\"")
         let options = try (raw["options"] as? [[String: Any]] ?? []).map { option -> ReviewQuestionOption in
             guard let optionID = text("id", in: option), let label = text("label", in: option) else {
                 throw AgentBoardError("Every option of question \"\(id)\" needs \"id\" and \"label\".")
             }
-            return ReviewQuestionOption(id: optionID, label: label, detail: text("detail", in: option))
+            let image = try picture(option, what: "option \"\(optionID)\" of question \"\(id)\"")
+            return ReviewQuestionOption(id: optionID, label: label, detail: text("detail", in: option),
+                                        image: image, imageAlt: image == nil ? nil : text("image_alt", in: option))
         }
-        return Review.NewQuestion(id: id, question: question, detail: text("detail"), select: select,
-                                  allowsOther: raw["other"] as? Bool ?? false, options: options)
+        return (Review.NewQuestion(id: id, question: question, detail: text("detail"), image: questionImage,
+                                   imageAlt: questionImage == nil ? nil : text("image_alt"), select: select,
+                                   allowsOther: raw["other"] as? Bool ?? false, options: options), images)
+    }
+
+    /// Pictures handed over for several questions: the same name with the same bytes is
+    /// written once; the same name with different bytes is a mistake.
+    nonisolated static func uniqueImages(_ images: [AgentBoard.ReviewImageFile]) throws -> [AgentBoard.ReviewImageFile] {
+        var seen: [String: Data] = [:]
+        var out: [AgentBoard.ReviewImageFile] = []
+        for image in images {
+            if let data = seen[image.file] {
+                guard data == image.data else {
+                    throw AgentBoardError("Two different pictures are both named \"\(image.file)\". Give each picture its own \"image_file_name\".")
+                }
+                continue
+            }
+            seen[image.file] = image.data
+            out.append(image)
+        }
+        return out
     }
 }
 
