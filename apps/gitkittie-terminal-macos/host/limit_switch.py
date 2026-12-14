@@ -358,3 +358,37 @@ def choose(key, setting, entries, now, history):
             continue
         return candidate, None
     return None, ("Every fallback account has reached its limit too." if skipped else "No fallback account is set.")
+
+
+OWNERSHIP_HEADLINE = "This session belongs to another account"
+OWNERSHIP_TAKE_OVER = re.compile(r"^Copy to \S.* and continue$")
+OPTION = re.compile(r"^(❯\s*)?(\S.*)$")
+
+
+def ownership_keys(raw):
+    """The keys that choose "Copy to <account> and continue" on Claude Code's ownership question, or None.
+
+    After a switch Claude Code finds a conversation that another account started and asks what to do: exit,
+    change login, or copy it to the signed-in account and continue. The person asked for the switch, so
+    copying is the answer. Returns e.g. ["Down", "Down", "Enter"]; None when the screen shows no such question.
+    """
+    lines = [agent_mode.plain(line).strip() for line in raw.splitlines()]
+    try:
+        start = max(index for index, line in enumerate(lines) if line == OWNERSHIP_HEADLINE)
+    except ValueError:
+        return None
+    options, selected = [], None
+    for line in lines[start + 1:]:
+        if not line.startswith("❯") and not options:
+            continue
+        if not line:
+            break
+        if line.startswith("❯"):
+            selected = len(options)
+        options.append(OPTION.match(line)[2].strip())
+    take_over = next((index for index, text in enumerate(options) if OWNERSHIP_TAKE_OVER.match(text)), None)
+    if selected is None or take_over is None:
+        return None
+    steps = take_over - selected
+    return ["Down"] * steps + ["Up"] * -steps + ["Enter"]
+

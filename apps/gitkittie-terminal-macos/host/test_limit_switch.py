@@ -929,3 +929,80 @@ class DraftTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+OWNERSHIP_SCREEN = """\
+\x1b[38;5;208m  This session belongs to another account\x1b[0m
+
+  Started as    another account
+  Logged in as  person@example.org
+
+  \x1b[1m❯ Exit Claude Code\x1b[0m
+    Change login
+    Copy to person@example.org and continue
+
+
+  enter to confirm · esc to exit
+"""
+
+
+class OwnershipQuestionTests(unittest.TestCase):
+    def test_chooses_copy_and_continue(self):
+        self.assertEqual(limit_switch.ownership_keys(OWNERSHIP_SCREEN), ["Down", "Down", "Enter"])
+
+    def test_follows_the_current_selection(self):
+        moved = OWNERSHIP_SCREEN.replace("❯ Exit Claude Code", "  Exit Claude Code").replace(
+            "    Change login", "  ❯ Change login")
+        self.assertEqual(limit_switch.ownership_keys(moved), ["Down", "Enter"])
+        on_it = OWNERSHIP_SCREEN.replace("❯ Exit Claude Code", "  Exit Claude Code").replace(
+            "    Copy to", "  ❯ Copy to")
+        self.assertEqual(limit_switch.ownership_keys(on_it), ["Enter"])
+
+    def test_ignores_other_screens(self):
+        self.assertIsNone(limit_switch.ownership_keys("❯ 1. Yes\n  2. No\n"))
+        self.assertIsNone(limit_switch.ownership_keys(OWNERSHIP_SCREEN.replace("Copy to person@example.org and continue", "")))
+        self.assertIsNone(limit_switch.ownership_keys(""))
+
+
+class OwnershipWatchTests(unittest.IsolatedAsyncioTestCase):
+    def switcher(self):
+        switcher = limit_switch_host.LimitSwitching.__new__(limit_switch_host.LimitSwitching)
+        switcher.host = type("FakeHost", (), {"tmux": None})()
+        return switcher
+
+    async def test_answers_once_the_question_shows(self):
+        screens = iter(["  Resuming…\n", OWNERSHIP_SCREEN])
+        sent = []
+
+        class Pane:
+            def __init__(self, *_):
+                pass
+
+            async def screen(self):
+                return next(screens)
+
+            async def keys(self, *names):
+                sent.append(names)
+
+        with patch.object(limit_switch_host.agent_mode, "TmuxPane", Pane):
+            answered = await self.switcher().accept_ownership("socket", "$1", timeout=5, interval=0.01)
+        self.assertTrue(answered)
+        self.assertEqual(sent, [("Down", "Down", "Enter")])
+
+    async def test_gives_up_without_typing(self):
+        sent = []
+
+        class Pane:
+            def __init__(self, *_):
+                pass
+
+            async def screen(self):
+                return "  ❯ \n"
+
+            async def keys(self, *names):
+                sent.append(names)
+
+        with patch.object(limit_switch_host.agent_mode, "TmuxPane", Pane):
+            answered = await self.switcher().accept_ownership("socket", "$1", timeout=0.1, interval=0.01)
+        self.assertFalse(answered)
+        self.assertEqual(sent, [])
