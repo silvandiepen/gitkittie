@@ -28,6 +28,10 @@ struct MacServerProfile: Decodable, Equatable {
     let certificate_sha256: String?
 }
 
+private struct HostPing: Decodable {
+    let ok: Bool
+}
+
 struct MacPairingRequest: Decodable, Equatable {
     let receipt: String
     let device: String
@@ -78,6 +82,8 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
     /// Watches the network, so Server Mode comes up once there is one and follows a new address.
     private var pathMonitor: NWPathMonitor?
     private var networkRetry: Task<Void, Never>?
+    /// Brings the host back whenever none is running, for as long as the app runs (GKTERM-058).
+    private var keepAlive: Task<Void, Never>?
 
     let agentSleepPrevention = MacAgentSleepPrevention()
     private(set) var keepAwakeForAgents = UserDefaults.standard.bool(forKey: keepAwakeKey)
@@ -104,6 +110,23 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
         await restore()
         await retryMissingService()
         watchNetwork()
+        keepHostRunning()
+    }
+
+    /// Whatever stopped the host (a crash, a failed start, a network change that ran out of retries),
+    /// start it again. Nobody may be at this Mac to do it: its owner may be on the phone, away from home.
+    private func keepHostRunning() {
+        guard keepAlive == nil else { return }
+        keepAlive = Task { [weak self] in
+            var delay = 10
+            while true {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, !self.quitting else { return }
+                guard self.available, !self.busy, self.process == nil else { delay = 10; continue }
+                await self.restore()
+                delay = self.process == nil ? min(delay * 2, 60) : 10
+            }
+        }
     }
 
     /// Server Mode is on, but the network side isn't running: the Mac had no address when it
@@ -435,6 +458,7 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
 
     func stopOnQuit() {
         quitting = true
+        keepAlive?.cancel()
         recoveryTask?.cancel()
         networkRetry?.cancel()
         pathMonitor?.cancel()
@@ -503,13 +527,15 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
 
     private func waitForLocalHost(_ profile: MacServerProfile, service: Process) async throws {
         let host = try TerminalHost(name: profile.name, address: profile.address)
-        var request = URLRequest(url: host.endpoint("sessions"))
-        request.timeoutInterval = 1
+        // Ping, not the inventory: the inventory can take seconds with many sessions, and a probe that
+        // timed out on it got a healthy host killed and started again, over and over (GKTERM-058).
+        var request = URLRequest(url: host.endpoint("ping"))
+        request.timeoutInterval = 5
         request.setValue("Bearer \(profile.token)", forHTTPHeaderField: "Authorization")
-        let deadline = ContinuousClock.now + .seconds(25)
+        let deadline = ContinuousClock.now + .seconds(45)
         while ContinuousClock.now < deadline {
             guard service.isRunning else { throw TerminalHostError.detail(startFailure()) }
-            if let _: TerminalInventory = try? await TerminalHTTP.fetch(request, on: host) { return }
+            if let _: HostPing = try? await TerminalHTTP.fetch(request, on: host) { return }
             try await Task.sleep(for: .milliseconds(100))
         }
         try await stop()

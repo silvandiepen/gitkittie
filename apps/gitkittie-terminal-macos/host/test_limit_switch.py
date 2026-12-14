@@ -929,3 +929,112 @@ class DraftTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+OWNERSHIP_SCREEN = """\
+\x1b[38;5;208m  This session belongs to another account\x1b[0m
+
+  Started as    another account
+  Logged in as  person@example.org
+
+  \x1b[1m❯ Exit Claude Code\x1b[0m
+    Change login
+    Copy to person@example.org and continue
+
+
+  enter to confirm · esc to exit
+"""
+
+
+CONFIRM_SCREEN = """\
+  Copy this session to person@example.org?
+
+  Continuing this conversation in a new account shares its history, including
+  the files that Claude read, with that account.
+
+    Continue
+  \x1b[1m❯ Go Back\x1b[0m
+
+  enter to confirm · esc to cancel
+"""
+
+CONTINUED_SCREEN = """\
+  This session belongs to another account
+──────────────────────── Branched session (Branch) ─
+❯ 
+────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+"""
+
+
+class OwnershipQuestionTests(unittest.TestCase):
+    def test_confirms_the_copy(self):
+        self.assertEqual(limit_switch.ownership_keys(CONFIRM_SCREEN), ["Up", "Enter"])
+
+    def test_a_continued_session_needs_nothing(self):
+        self.assertIsNone(limit_switch.ownership_keys(CONTINUED_SCREEN))
+
+    def test_chooses_copy_and_continue(self):
+        self.assertEqual(limit_switch.ownership_keys(OWNERSHIP_SCREEN), ["Down", "Down", "Enter"])
+
+    def test_follows_the_current_selection(self):
+        moved = OWNERSHIP_SCREEN.replace("❯ Exit Claude Code", "  Exit Claude Code").replace(
+            "    Change login", "  ❯ Change login")
+        self.assertEqual(limit_switch.ownership_keys(moved), ["Down", "Enter"])
+        on_it = OWNERSHIP_SCREEN.replace("❯ Exit Claude Code", "  Exit Claude Code").replace(
+            "    Copy to", "  ❯ Copy to")
+        self.assertEqual(limit_switch.ownership_keys(on_it), ["Enter"])
+
+    def test_ignores_other_screens(self):
+        self.assertIsNone(limit_switch.ownership_keys("❯ 1. Yes\n  2. No\n"))
+        self.assertIsNone(limit_switch.ownership_keys(OWNERSHIP_SCREEN.replace("Copy to person@example.org and continue", "")))
+        self.assertIsNone(limit_switch.ownership_keys(""))
+
+
+class OwnershipWatchTests(unittest.IsolatedAsyncioTestCase):
+    def switcher(self):
+        switcher = limit_switch_host.LimitSwitching.__new__(limit_switch_host.LimitSwitching)
+        switcher.host = type("FakeHost", (), {"tmux": None})()
+        return switcher
+
+    def setUp(self):
+        gap = patch.object(limit_switch_host, "KEY_GAP", 0)
+        gap.start()
+        self.addCleanup(gap.stop)
+
+    async def test_answers_the_question_and_its_confirmation(self):
+        screens = iter(["  Resuming…\n", OWNERSHIP_SCREEN, CONFIRM_SCREEN, CONTINUED_SCREEN])
+        sent = []
+
+        class Pane:
+            def __init__(self, *_):
+                pass
+
+            async def screen(self):
+                return next(screens)
+
+            async def keys(self, *names):
+                sent.append(names)
+
+        with patch.object(limit_switch_host.agent_mode, "TmuxPane", Pane):
+            answered = await self.switcher().accept_ownership("socket", "$1", timeout=5, interval=0.01)
+        self.assertTrue(answered)
+        self.assertEqual(sent, [("Down",), ("Down",), ("Enter",), ("Up",), ("Enter",)])
+
+    async def test_gives_up_without_typing(self):
+        sent = []
+
+        class Pane:
+            def __init__(self, *_):
+                pass
+
+            async def screen(self):
+                return "  ❯ \n"
+
+            async def keys(self, *names):
+                sent.append(names)
+
+        with patch.object(limit_switch_host.agent_mode, "TmuxPane", Pane):
+            answered = await self.switcher().accept_ownership("socket", "$1", timeout=0.1, interval=0.01)
+        self.assertFalse(answered)
+        self.assertEqual(sent, [])

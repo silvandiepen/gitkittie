@@ -358,3 +358,47 @@ def choose(key, setting, entries, now, history):
             continue
         return candidate, None
     return None, ("Every fallback account has reached its limit too." if skipped else "No fallback account is set.")
+
+
+# Claude Code's two screens when a conversation from another account is resumed: the question, then a confirmation
+# whose default is "Go Back". Each pairs its headline with the option that continues on the signed-in account.
+OWNERSHIP_SCREENS = (
+    (re.compile(r"^This session belongs to another account$"), re.compile(r"^Copy to \S.* and continue$")),
+    (re.compile(r"^Copy this session to \S.*\?$"), re.compile(r"^Continue$")),
+)
+OPTION = re.compile(r"^(❯\s*)?(\S.*)$")
+
+
+def ownership_keys(raw):
+    """The keys that answer Claude Code's ownership question, or its confirmation, by continuing; None otherwise.
+
+    After a switch Claude Code finds a conversation that another account started and asks what to do: exit,
+    change login, or copy it to the signed-in account and continue; then it asks to confirm the copy. The person
+    asked for the switch, so continuing is the answer to both. Returns e.g. ["Down", "Down", "Enter"] for the
+    screen shown now. Send them one by one: Claude Code drops arrow keys that arrive together.
+    """
+    lines = [agent_mode.plain(line).strip() for line in raw.splitlines()]
+    found = [(index, target) for index, line in enumerate(lines)
+             for headline, target in OWNERSHIP_SCREENS if headline.match(line)]
+    if not found:
+        return None
+    start, target = max(found, key=lambda item: item[0])
+    # The menu is the block of lines around the selected one ("❯ …"), before "enter to confirm".
+    end = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("enter to confirm")),
+               len(lines))
+    marker = next((index for index in range(start + 1, end) if lines[index].startswith("❯")), None)
+    if marker is None:
+        return None
+    first = marker
+    while first - 1 > start and lines[first - 1]:
+        first -= 1
+    last = marker
+    while last + 1 < end and lines[last + 1]:
+        last += 1
+    options = [OPTION.match(line)[2].strip() for line in lines[first:last + 1]]
+    selected = marker - first
+    wanted = next((index for index, text in enumerate(options) if target.match(text)), None)
+    if wanted is None:
+        return None
+    steps = wanted - selected
+    return ["Down"] * steps + ["Up"] * -steps + ["Enter"]

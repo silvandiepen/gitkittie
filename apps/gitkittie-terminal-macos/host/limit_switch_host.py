@@ -33,6 +33,9 @@ POLL_SECONDS = 20
 SETTLE_SECONDS = 30
 # A queued switch waits until the agent has been idle this long; the loop looks this often while one is queued.
 IDLE_SECONDS = 5
+# How long a new session is watched for Claude Code's question about a conversation from another account.
+OWNERSHIP_SECONDS = 45
+KEY_GAP = 0.3
 PENDING_POLL_SECONDS = 5
 BUSY_TEXT = "The agent is working. Wait until it is idle."
 MANAGED = re.compile(r"gitkittie-[0-9a-f]{32}")
@@ -52,6 +55,7 @@ class LimitSwitching:
         self.first_seen = {}
         self.locks = {}
         self.task = None
+        self.ownership_watches = set()
 
     # ---- Reading ------------------------------------------------------------------------------------------
 
@@ -269,9 +273,49 @@ class LimitSwitching:
                          "Restore it from the sidebar.") from error
             if started.get("state") != "created":
                 raise web.HTTPConflict(text=started.get("message") or "The session could not start on that account.")
+            if tool == "claude":
+                started_session = started.get("session") or {}
+                if started_session.get("socket") and started_session.get("id"):
+                    watch = asyncio.create_task(self.accept_ownership(started_session["socket"], started_session["id"]))
+                    self.ownership_watches.add(watch)
+                    watch.add_done_callback(self.ownership_watches.discard)
             return {"session": started["session"], "closed": True, "from": current, "to": to_account,
                     "from_title": title_of(tool, current), "to_title": title_of(tool, to_account),
                     "shared_login": shared_login}
+
+    async def accept_ownership(self, socket, target, *, timeout=OWNERSHIP_SECONDS, interval=0.5):
+        """Answer Claude Code's "This session belongs to another account" question with "Copy to … and continue".
+
+        Claude Code asks it when a conversation started on another account is resumed, which is exactly what a
+        switch does. Left alone, the session sits on that question and the person has to answer it at the Mac.
+        Watches the new session for a while after it starts; returns True when it answered.
+        """
+        pane = agent_mode.TmuxPane(self.host.tmux, socket, target)
+        deadline = time.monotonic() + timeout
+        answered = 0
+        while time.monotonic() < deadline:
+            try:
+                keys = limit_switch.ownership_keys(await pane.screen())
+            except agent_mode.ModeError:
+                return answered > 0
+            if not keys:
+                if answered:
+                    return True
+                await asyncio.sleep(interval)
+                continue
+            if answered >= 4:
+                return False  # the same question keeps coming back: leave it to the person
+            await asyncio.sleep(KEY_GAP)  # let the menu finish drawing before typing into it
+            try:
+                for key in keys:
+                    # One key at a time: Claude Code drops arrow keys that arrive in one burst.
+                    await pane.keys(key)
+                    await asyncio.sleep(KEY_GAP)
+            except agent_mode.ModeError:
+                return False
+            answered += 1
+            await asyncio.sleep(interval * 2)
+        return answered > 0
 
     async def queue(self, session, lineage, to_account):
         """Remember that the user wants `session` on `to_account` once the agent is done. Replaces an earlier choice."""

@@ -754,6 +754,12 @@ class Host:
             raise web.HTTPUnauthorized(text="This pairing invite is invalid, expired or already used.")
         return web.json_response({"token": token}, headers={"Cache-Control": "no-store"})
 
+    async def ping(self, request: web.Request) -> web.Response:
+        """The host is up and knows this device. Cheap on purpose: the Mac app waits on it when it starts
+        its own host, and a probe that costs as much as the inventory got the host restarted (GKTERM-058)."""
+        self.authenticate(request)
+        return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+
     async def inventory(self, request: web.Request) -> web.Response:
         device = self.authenticate(request)
         observed_at = time.time_ns()
@@ -832,10 +838,9 @@ class Host:
 
     async def attach_previews(self, sessions, payloads):
         """Add `previews` (local web servers the session started) to the payloads, which are in `sessions` order."""
-        found = await asyncio.gather(*(self.previews.for_session(self.tmux, session) for session in sessions),
-                                     return_exceptions=True)
+        found = await self.previews.for_sessions(self.tmux, sessions)
         for payload, result in zip(payloads, found):
-            if not isinstance(result, BaseException) and result[0]:
+            if result[0]:
                 payload["previews"] = result[0]
 
     async def preview(self, request):
@@ -1947,6 +1952,7 @@ def load_credentials(path: Path) -> dict[str, Device]:
 
 def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.Application:
     app = web.Application(client_max_size=16 * 1024)
+    app.router.add_get("/v1/ping", host.ping, allow_head=False)
     app.router.add_get("/v1/sessions", host.inventory, allow_head=False)
     app.router.add_get("/v1/attach", host.attach, allow_head=False)
     app.router.add_get("/v1/history", host.session_history, allow_head=False)
