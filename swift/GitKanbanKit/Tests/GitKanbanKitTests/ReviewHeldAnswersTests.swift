@@ -380,4 +380,101 @@ final class ReviewHeldAnswersTests: XCTestCase {
         let comments = try XCTUnwrap(described["comments"] as? [[String: Any]])
         XCTAssertEqual(comments.first?["text"] as? String, "Ship it, but make the edge softer")
     }
+
+    // MARK: Annotations on a video
+
+    private let videoText = """
+    ---
+    config: review
+    id: MAIL-1-icons
+    title: Intro
+    requested_by: claude
+    items:
+      - id: intro
+        file: intro.mp4
+        kind: video
+        preview: intro.png
+        status: pending
+        comments: []
+      - id: icon-a
+        file: a.png
+        status: pending
+        comments: []
+    ---
+    """
+
+    private func videoAnnotation(_ time: Double, _ note: String) -> ReviewVideoAnnotationAttachment {
+        let marks = [ReviewMarkupItem(kind: .ellipse, color: "red", points: [ReviewMarkupPoint(x: 0.1, y: 0.2), ReviewMarkupPoint(x: 0.3, y: 0.4)])]
+        return ReviewVideoAnnotationAttachment(annotation: ReviewVideoAnnotation(time: time, note: note, items: marks),
+                                               png: Data("png \(note)".utf8))
+    }
+
+    /// Held with the changes reply, then sent: the general comment, then one comment per
+    /// annotation in time order, each with its marked frame saved next to the request.
+    func testVideoAnnotationsAreHeldAndSentWithTheChangesReply() async throws {
+        let model = try await open(videoText)
+        let r = try request(model)
+        let video = try item(r, "intro")
+        XCTAssertEqual(video.kind, .video)
+        let drawn = [videoAnnotation(9.5, "Cut here"), videoAnnotation(2, "Logo late")]
+        model.setVideoAnnotations(ReviewVideoAnnotations(drawn.map(\.annotation)), request: r, item: video)
+        let chosen = await model.submitDecision(r, item: video, status: .changesRequested, comment: "Tighter edit",
+                                                videoAnnotations: drawn)
+        XCTAssertTrue(chosen)
+        XCTAssertNil(r.problem(sending: model.held(r)), "the drawings explain the change")
+        XCTAssertEqual(model.videoAnnotations(r, item: video).count, 2, "kept while the answer is only chosen")
+        let sent = await model.sendHeldAnswers(r)
+        XCTAssertTrue(sent)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.videoAnnotations(r, item: video).isEmpty, "sent, so nothing is left to draft")
+
+        let after = try item(try onDisk(), "intro")
+        XCTAssertEqual(after.status, .changesRequested)
+        XCTAssertEqual(after.comments.count, 3)
+        XCTAssertEqual(after.comments[0].text, "Tighter edit")
+        XCTAssertNil(after.comments[0].image)
+        let readings = after.comments.dropFirst().compactMap { ReviewVideoAnnotation.parse($0.text) }
+        XCTAssertEqual(readings.map(\.timeLabel), ["0:02.0", "0:09.5"])
+        XCTAssertEqual(readings.map(\.note), ["Logo late", "Cut here"])
+        for comment in after.comments.dropFirst() {
+            let file = try XCTUnwrap(comment.image)
+            XCTAssertTrue(file.hasPrefix("annotations/intro-"))
+            let saved = try Data(contentsOf: board.appendingPathComponent("Tasks/Mail/review/MAIL-1-icons/\(file)"))
+            XCTAssertTrue(String(decoding: saved, as: UTF8.self).hasPrefix("png "))
+        }
+        let described = AgentBoard.describe(after)
+        let comments = try XCTUnwrap(described["comments"] as? [[String: Any]])
+        let first = try XCTUnwrap(comments[1]["video_annotation"] as? [String: Any])
+        XCTAssertEqual(first["time_seconds"] as? Double, 2)
+        XCTAssertEqual(first["frame"] as? String, after.comments[1].image)
+    }
+
+    /// Annotations alone explain the change: no written comment is needed.
+    func testVideoAnnotationsWithoutACommentAnswerAtOnceInASingleRequest() async throws {
+        let single = videoText.replacingOccurrences(of: """
+          - id: icon-a
+            file: a.png
+            status: pending
+            comments: []
+
+        """, with: "")
+        let model = try await open(single)
+        let r = try request(model)
+        XCTAssertFalse(r.holdsAnswers)
+        let written = await model.submitDecision(r, item: try item(r, "intro"), status: .changesRequested,
+                                                 videoAnnotations: [videoAnnotation(1, "")])
+        XCTAssertTrue(written)
+        let after = try item(try onDisk(), "intro")
+        XCTAssertEqual(after.status, .changesRequested)
+        XCTAssertEqual(after.comments.map(\.text), [videoAnnotation(1, "").annotation.commentText])
+    }
+
+    func testVideoAnnotationsOnAnImageAreRefused() async throws {
+        let model = try await open(videoText)
+        let r = try request(model)
+        let chosen = await model.submitDecision(r, item: try item(r, "icon-a"), status: .changesRequested,
+                                                videoAnnotations: [videoAnnotation(1, "x")])
+        XCTAssertFalse(chosen)
+        XCTAssertEqual(model.heldCount(r), 0)
+    }
 }

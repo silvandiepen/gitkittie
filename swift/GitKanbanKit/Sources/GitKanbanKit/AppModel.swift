@@ -300,6 +300,9 @@ public final class AppModel {
     public var errorMessage: String?
     /// Answers chosen but not sent yet, per request (in memory only): see `HeldReviewAnswers`.
     public var heldReviewAnswers: [ReviewRef: HeldReviewAnswers] = [:]
+    /// Annotations drawn on review videos and not sent yet, per video (in memory only): they
+    /// survive closing the player, see `ReviewVideoAnnotations`.
+    public var videoAnnotationDrafts: [ReviewVideoDraftKey: ReviewVideoAnnotations] = [:]
     /// Provider rate limit reset; keeps refreshes and outbox sends paused until this instant.
     public private(set) var rateLimitResetAt: Date?
     private var providerAPIProblem: ProviderAPIProblem?
