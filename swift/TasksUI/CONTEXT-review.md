@@ -11,6 +11,7 @@ files; the full app rules are in the app `AGENTS.md` files.
 | `swift/TasksUI/ReviewImageComparison.swift` | Enlarged viewer: modes (Mark Up, Toggle, Side by Side, Overlay, Wipe), decision bar, `decide`/`askChanges`, `reviewImagePair` (own window on Mac, full-screen cover on iOS) |
 | `ReviewImageFeedback.swift` | Mark-up editor on a picture; builds the drawing + note and sends a changes reply (`send()`) |
 | `ReviewMarkupCanvas.swift` | Tools, zoom, canvas drawing (`reviewMarkupCanvas`, `reviewComparisonImage`) |
+| `ReviewVideoAnnotator.swift` | Video annotations: pause, draw on the frame (embedded `ReviewImageFeedback` in frame mode), note, play on; marks shown around their time; list; Ask Changes sends `ReviewVideoAnnotationAttachment`s. Mac: in `ReviewVideoWindow`; iOS: full-screen cover from `VideoAssetView`'s Annotate |
 | `ReviewMarkupInput.swift`, `ReviewTouchTap.swift` | Pointer/touch input; iOS two-finger tap = undo, three-finger tap = redo (`ReviewTouchTapClassifier`, pure, tested in `ReviewTouchTapTests`) |
 | `ReviewImageContext.swift` | Side panel: request title, question, item note, earlier comments, notes |
 | `ReviewDraftNotes.swift` | `ReviewDraftNotes.shared`: comment typed in a file's field, not yet sent. Not observed |
@@ -43,13 +44,19 @@ files; the full app rules are in the app `AGENTS.md` files.
   same stacks as the toolbar. A second finger landing cancels the stroke in progress (`cancelGesture` restores the
   marks from before it), so no stray dot. Fingers that have moved under 10 pt do not pan or zoom yet, so a tap never
   nudges the picture. A pencil in use switches tap counting off (resting palm). Mac unchanged.
+- Video annotations: time in seconds, marks normalized to the video frame (`ReviewVideoFrame.fittedRect` is where the
+  picture sits in the player; the player layer is aspect-fit). Unsent ones live in `model.videoAnnotationDrafts`
+  (closing the player keeps them); the model forgets them once written (`decide`, `sendHeldAnswers`). Each is sent as
+  its own comment (`ReviewVideoAnnotation.commentText`) with the frame PNG as the comment's image; agents get it
+  parsed as `video_annotation` (`AgentBoard.comments`).
 - Narrow screens: the viewer's status (`statusLine`) is one line under the bar on a phone, and the decision
   buttons fall back to short words ("Changes") before they could truncate. Do not put a verdict chip over a picture.
 
 ## Accessibility identifiers (UI tests depend on them)
 
 Viewer: `reviewComparisonMode`, `reviewComparisonCurrent`, `reviewComparisonToggle`,
-`reviewComparisonImage`, `reviewMarkupCanvas`, `reviewZoomIn/Out/Fit`, `reviewContext`,
+`reviewComparisonImage`, `reviewMarkupCanvas`, video: `reviewVideoPlayer`, `reviewVideoPlayPause`, `reviewVideoAnnotate`,
+`reviewVideoScrubber`, `reviewVideoAnnotation-<m:ss.s>`, `reviewVideoAnnotationSave`, `reviewVideoSend`, `openReviewVideoAnnotator`, `reviewZoomIn/Out/Fit`, `reviewContext`,
 `reviewContextTitle`, `reviewContextToggle`, `reviewEnlargedStatus/Error/AcceptHint`,
 `openSavedReviewMarkup`, `reviewHoldCompareLabel`. Comment: `changeCommentField/Send/Cancel`,
 `reviewCommentSuggestions`. Send bar: `reviewSendAnswers`, `reviewHeldCount`, `reviewClearHeld`,
@@ -61,7 +68,7 @@ iOS full screen: `fullScreenStatus-<Held|Waiting|title>`. Do not rename; add new
 
 ## How to check
 
-- Model: `cd swift/GitKanbanKit && swift test --filter 'ReviewHeldAnswers|ReviewDecision|ReviewSelection|ReviewMarkup'`.
+- Model: `cd swift/GitKanbanKit && swift test --filter 'ReviewHeldAnswers|ReviewDecision|ReviewSelection|ReviewMarkup|ReviewVideoAnnotation'`.
 - Mac render: `xcodebuild test` for `ReviewScreensRenderTests` (command in the Mac `AGENTS.md`).
 - iOS: `apps/gitkanban-ios/UITests/Review*UITests`; several need `scripts/seed-*-fixture.sh <udid>` first.
 - Look at it: `~/Repositories/_apps/gitkittie/tools/snap` scenes (being built). Ship to devices: `tools/dev-ship tasks`.

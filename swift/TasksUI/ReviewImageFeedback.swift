@@ -45,6 +45,9 @@ struct ReviewImageFeedback: View {
     /// has no zoom buttons of its own.
     private var sharedZoom: Binding<ReviewImageZoom>?
     private var zoomBinding: Binding<ReviewImageZoom> { sharedZoom ?? $zoom }
+    /// Set when the mark-up is on a still frame of a review video: the marks belong to the video
+    /// annotation being drawn, which keeps them, writes the note and sends.
+    private var frameMarks: Binding<[ReviewMarkupItem]>?
 
     func menuFooter(_ footer: AnyView?) -> Self {
         var copy = self
@@ -83,6 +86,25 @@ struct ReviewImageFeedback: View {
         self.typedNote = typedNote
         self.hidesComment = hidesComment
         _picture = State(initialValue: picture)
+    }
+
+    /// The mark-up on a still frame of a review video, for one annotation: its marks go to
+    /// `marks` as they change. No comment row and nothing sent from here.
+    init(request: ReviewRequest, item: ReviewItem, frame: ReviewMarkupImage, marks: Binding<[ReviewMarkupItem]>) {
+        self.request = request
+        self.item = item
+        question = nil
+        file = item.file
+        title = item.id
+        didSend = {}
+        embedded = true
+        drawn = nil
+        sendRequest = nil
+        typedNote = nil
+        hidesComment = true
+        frameMarks = marks
+        _picture = State(initialValue: frame)
+        _marks = State(initialValue: marks.wrappedValue)
     }
 
     init(request: ReviewRequest, question: ReviewQuestion, image: EnlargedImage,
@@ -206,7 +228,7 @@ struct ReviewImageFeedback: View {
                     ProgressView("Loading image…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                if !document.pins.isEmpty { pinList }
+                if !document.pins.isEmpty, frameMarks == nil { pinList }
                 if !hidesComment {
                 HStack(alignment: .bottom, spacing: 8) {
                     TextField(compactWidth ? "Comment" : "Comment (optional with drawing)", text: noteBinding, axis: .vertical)
@@ -236,6 +258,7 @@ struct ReviewImageFeedback: View {
             #endif
         }
         .onChange(of: marks.isEmpty, initial: true) { _, empty in drawn?.wrappedValue = !empty }
+        .onChange(of: marks) { _, now in frameMarks?.wrappedValue = now }
         .onChange(of: sendRequest?.wrappedValue) { Task { await send() } }
         #if os(macOS)
         // Embedded in the compare viewer the host sizes the window; a minimum here would push
@@ -899,20 +922,11 @@ struct ReviewImageFeedback: View {
         defer { saving = false }
         let markup: ReviewMarkupAttachment?
         if !marks.isEmpty, let picture {
-            let renderer = ImageRenderer(content: ReviewMarkupPicture(image: picture.bitmap, items: marks)
-                .frame(width: CGFloat(picture.bitmap.width), height: CGFloat(picture.bitmap.height)))
-            let bytes = NSMutableData()
-            guard let rendered = renderer.cgImage,
-                  let png = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else {
+            guard let png = ReviewMarkupPicture.png(image: picture.bitmap, items: marks) else {
                 failure = "Couldn’t render the drawing."
                 return
             }
-            CGImageDestinationAddImage(png, rendered, nil)
-            guard CGImageDestinationFinalize(png) else {
-                failure = "Couldn’t save the drawing."
-                return
-            }
-            markup = ReviewMarkupAttachment(id: markupID, png: bytes as Data)
+            markup = ReviewMarkupAttachment(id: markupID, png: png)
         } else {
             markup = nil
         }
