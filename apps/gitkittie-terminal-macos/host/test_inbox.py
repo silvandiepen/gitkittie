@@ -184,7 +184,7 @@ class DraftProcessTests(unittest.IsolatedAsyncioTestCase):
         pidfile = Path(self.scratch.name) / "pid"
         self.fake(f"sleep 30 &\necho $! > {pidfile}\nwait\n")
         with self.assertRaises(inbox_draft.DraftError) as raised:
-            await inbox_draft.draft("p", self.config, self.path(), timeout=0.5)
+            await inbox_draft.draft("p", self.config, self.path(), timeout=3)
         self.assertEqual(raised.exception.status, 504)
         child = int(pidfile.read_text())
         for _ in range(40):
