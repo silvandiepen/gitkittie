@@ -314,6 +314,25 @@ Pins on the image:
 The reviewer's own comment comes first, then this list. There is no other file: the markup is the PNG
 and the comment.
 
+**Videos** can be annotated at moments of them: the reviewer pauses, draws on the frame with the same
+tools and adds a note. Each annotation arrives as its own comment on the video's item, in time order,
+after the reviewer's general comment. The comment's `image` is a PNG of the frame at that time with the
+marks drawn on it (open it with `get_review_file`), and `list_reviews` gives the comment a
+`video_annotation` with `time_seconds`, `time` (`m:ss.s`), `note`, `marks` (one line per mark) and
+`frame` (the PNG's path). The comment text says the same:
+
+```
+Video annotation at 0:12.4 (12.400 s)
+The button jumps here.
+
+Marks on the frame (left and top as % of the video frame):
+1. Red arrow from left 20.0%, top 30.0% to left 45.0%, top 50.0%
+2. Blue pin 1 at left 50.0%, top 62.5%: Too dark
+```
+
+Positions are percentages of the video frame (origin top left), so they point at the same spot whatever
+size the video is played at. Seek to `time_seconds` to see the moment in motion.
+
 **Text files** (`.md`, `.txt`, code and data files, submitted as `kind: other`) are read in the app
 and the reviewer can remark on a passage or rewrite it. A **remark** is a comment that starts with the
 passage quoted (`> …` lines), then the remark: act on it at that passage. **Edits** arrive as one

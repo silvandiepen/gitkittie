@@ -245,12 +245,14 @@ extension AppModel {
         return reviews.first { $0.ref == ref }
     }
 
-    /// Decide on one file. A written note or a marked-up image can explain a change.
-    /// The attachment is saved first, then the comment and decision share one review edit.
+    /// Decide on one file. A written note, a marked-up image or annotations on a video can
+    /// explain a change. The attachments are saved first, then the comments and decision share
+    /// one review edit.
     @discardableResult
     public func decide(_ request: ReviewRequest, item: ReviewItem, status: ReviewStatus,
-                       comment: String? = nil, markup: ReviewMarkupAttachment? = nil) async -> Bool {
-        guard markup != nil || ReviewDecisionRule.canSend(status, comment: comment) else {
+                       comment: String? = nil, markup: ReviewMarkupAttachment? = nil,
+                       videoAnnotations: [ReviewVideoAnnotationAttachment] = []) async -> Bool {
+        guard markup != nil || !videoAnnotations.isEmpty || ReviewDecisionRule.canSend(status, comment: comment) else {
             errorMessage = ReviewDecisionRule.commentRequired
             return false
         }
@@ -278,8 +280,39 @@ extension AppModel {
         } else if !note.isEmpty {
             edits.append(.comment(item: item.id, by: by, text: note, image: nil, at: at))
         }
+        if !videoAnnotations.isEmpty {
+            guard item.kind == .video else {
+                errorMessage = ReviewVideoAnnotationAttachment.videoOnly
+                return false
+            }
+            guard let files = await writeVideoAnnotations(request, item: item, videoAnnotations) else { return false }
+            edits += Self.videoAnnotationEdits(item: item.id, videoAnnotations, files: files, by: by, at: at)
+        }
         await rewriteReview(request, edits)
-        return errorMessage == nil
+        guard errorMessage == nil else { return false }
+        if !videoAnnotations.isEmpty { forgetVideoAnnotations(request, itemIDs: [item.id]) }
+        return true
+    }
+
+    /// Save each annotation's frame next to the request; the files in the same order, nil when one failed.
+    func writeVideoAnnotations(_ request: ReviewRequest, item: ReviewItem,
+                               _ annotations: [ReviewVideoAnnotationAttachment]) async -> [String]? {
+        var files: [String] = []
+        for attachment in annotations {
+            guard let file = await writeReviewAnnotation(request, subjectID: item.id, image: attachment.png,
+                                                         fileExtension: "png", id: attachment.annotation.id) else { return nil }
+            files.append(file)
+        }
+        return files
+    }
+
+    /// One comment per video annotation, in time order: its time, note and marks in words,
+    /// with the marked frame (`files`, in the same order as `annotations`) as the comment's image.
+    nonisolated static func videoAnnotationEdits(item: String, _ annotations: [ReviewVideoAnnotationAttachment], files: [String],
+                                     by: String, at: Date) -> [ReviewEdit] {
+        zip(annotations, files)
+            .sorted { $0.0.annotation.time < $1.0.annotation.time }
+            .map { .comment(item: item, by: by, text: $0.0.annotation.commentText, image: $0.1, at: at) }
     }
 
     public func comment(_ request: ReviewRequest, item: ReviewItem, text: String) async {

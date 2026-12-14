@@ -13,15 +13,22 @@ public struct HeldDecision: Equatable, Sendable {
     public var comment: String?
     /// A drawing on the picture, saved when the answer is sent.
     public var markup: ReviewMarkupAttachment?
+    /// Drawings on a video at moments of it, saved when the answer is sent.
+    public var videoAnnotations: [ReviewVideoAnnotationAttachment]
     /// Picking one option of a group: approves it and rejects the group's other options.
     public var pick: Bool
 
-    public init(status: ReviewStatus, comment: String? = nil, markup: ReviewMarkupAttachment? = nil, pick: Bool = false) {
+    public init(status: ReviewStatus, comment: String? = nil, markup: ReviewMarkupAttachment? = nil,
+                videoAnnotations: [ReviewVideoAnnotationAttachment] = [], pick: Bool = false) {
         self.status = status
         self.comment = comment
         self.markup = markup
+        self.videoAnnotations = videoAnnotations
         self.pick = pick
     }
+
+    /// A drawing goes with it, which explains a change without a written comment.
+    var hasDrawing: Bool { markup != nil || !videoAnnotations.isEmpty }
 }
 
 /// An answer to one question, chosen and not sent.
@@ -126,7 +133,7 @@ public extension ReviewRequest {
     func problem(sending held: HeldReviewAnswers) -> String? {
         for item in items {
             guard let decision = held.decisions[item.id] else { continue }
-            if decision.markup == nil, !ReviewDecisionRule.canSend(decision.status, comment: decision.comment) {
+            if !decision.hasDrawing, !ReviewDecisionRule.canSend(decision.status, comment: decision.comment) {
                 return ReviewDecisionRule.commentRequired
             }
         }
@@ -142,10 +149,12 @@ public extension ReviewRequest {
     }
 
     /// The edits that send `held`, all in one list: a decision per file (and its comment or
-    /// marked-up image, `markupFiles` by item id), picking one option rejecting the group's
+    /// marked-up image, `markupFiles` by item id, and its video annotations, `videoFiles` by item
+    /// id in the order of the decision's annotations), picking one option rejecting the group's
     /// others, and an answer (and its comment) per question. Items and questions come in file
     /// order; whatever the request no longer has is left out.
-    func edits(sending held: HeldReviewAnswers, markupFiles: [String: String] = [:], by: String, at: Date) -> [ReviewEdit] {
+    func edits(sending held: HeldReviewAnswers, markupFiles: [String: String] = [:], videoFiles: [String: [String]] = [:],
+               by: String, at: Date) -> [ReviewEdit] {
         var edits: [ReviewEdit] = []
         for item in items {
             guard let decision = held.decisions[item.id] else { continue }
@@ -172,6 +181,9 @@ public extension ReviewRequest {
                 edits.append(.comment(item: item.id, by: by, text: note.isEmpty ? "See the marked-up image." : note, image: file, at: at))
             } else if !note.isEmpty {
                 edits.append(.comment(item: item.id, by: by, text: note, image: nil, at: at))
+            }
+            if let files = videoFiles[item.id] {
+                edits += AppModel.videoAnnotationEdits(item: item.id, decision.videoAnnotations, files: files, by: by, at: at)
             }
         }
         for question in questions {
@@ -225,11 +237,13 @@ extension AppModel {
     /// Returns whether it was written or chosen.
     @discardableResult
     public func submitDecision(_ request: ReviewRequest, item: ReviewItem, status: ReviewStatus,
-                               comment: String? = nil, markup: ReviewMarkupAttachment? = nil) async -> Bool {
+                               comment: String? = nil, markup: ReviewMarkupAttachment? = nil,
+                               videoAnnotations: [ReviewVideoAnnotationAttachment] = []) async -> Bool {
         guard request.holdsAnswers else {
-            return await decide(request, item: item, status: status, comment: comment, markup: markup)
+            return await decide(request, item: item, status: status, comment: comment, markup: markup,
+                                videoAnnotations: videoAnnotations)
         }
-        guard markup != nil || ReviewDecisionRule.canSend(status, comment: comment) else {
+        guard markup != nil || !videoAnnotations.isEmpty || ReviewDecisionRule.canSend(status, comment: comment) else {
             errorMessage = ReviewDecisionRule.commentRequired
             return false
         }
@@ -241,14 +255,19 @@ extension AppModel {
             errorMessage = "Markup can only be attached to a review image."
             return false
         }
+        guard videoAnnotations.isEmpty || item.kind == .video else {
+            errorMessage = ReviewVideoAnnotationAttachment.videoOnly
+            return false
+        }
         errorMessage = nil
         let note = comment.map(Self.trimmed) ?? ""
         var held = self.held(request)
-        if status == item.status, note.isEmpty, markup == nil {
+        if status == item.status, note.isEmpty, markup == nil, videoAnnotations.isEmpty {
             // Choosing what it already is leaves nothing to send.
             held.decisions[item.id] = nil
         } else {
-            held.decisions[item.id] = HeldDecision(status: status, comment: note.isEmpty ? nil : note, markup: markup)
+            held.decisions[item.id] = HeldDecision(status: status, comment: note.isEmpty ? nil : note, markup: markup,
+                                                   videoAnnotations: videoAnnotations)
         }
         store(held, for: request)
         return true
@@ -355,7 +374,13 @@ extension AppModel {
                                                          fileExtension: "png", id: markup.id) else { return false }
             files[item.id] = file
         }
-        let edits = request.edits(sending: held, markupFiles: files, by: by, at: at)
+        var videoFiles: [String: [String]] = [:]
+        for item in request.items {
+            guard let annotations = held.decisions[item.id]?.videoAnnotations, !annotations.isEmpty else { continue }
+            guard let written = await writeVideoAnnotations(request, item: item, annotations) else { return false }
+            videoFiles[item.id] = written
+        }
+        let edits = request.edits(sending: held, markupFiles: files, videoFiles: videoFiles, by: by, at: at)
         guard !edits.isEmpty else {
             heldReviewAnswers[ref] = nil
             return true
@@ -363,6 +388,7 @@ extension AppModel {
         await rewriteReview(request, edits)
         guard errorMessage == nil else { return false }
         heldReviewAnswers[ref] = nil
+        forgetVideoAnnotations(request, itemIDs: videoFiles.keys)
         return true
     }
 }

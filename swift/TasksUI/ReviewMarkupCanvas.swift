@@ -1,6 +1,7 @@
 import SwiftUI
 import GitKanbanKit
 import ImageIO
+import UniformTypeIdentifiers
 
 enum ReviewMarkupTool: String, CaseIterable {
     case hand, pen, eraser, text, pin, rectangle, ellipse, arrow, line
@@ -160,32 +161,57 @@ struct ReviewMarkupPicture: View {
         Image(decorative: image, scale: 1)
             .resizable()
             .interpolation(.high)
-            .overlay {
-                Canvas { context, size in
-                    var pinNumber = 0
-                    for item in items {
-                        if item.kind == .pin { pinNumber += 1 }
-                        draw(item, number: pinNumber, in: context, size: size)
-                    }
-                    if let draft {
-                        draw(draft, number: items.filter { $0.kind == .pin }.count + 1, in: context, size: size)
-                    }
-                    if let selected, let item = items.first(where: { $0.id == selected }) {
-                        drawSelection(item, in: context, size: size)
-                    }
-                    if let eraser {
-                        // The radius is a fraction of the shorter side, as the eraser's hit test uses.
-                        let r = eraser.radius * min(size.width, size.height)
-                        let ring = CGRect(x: eraser.center.x * size.width - r, y: eraser.center.y * size.height - r,
-                                          width: r * 2, height: r * 2)
-                        context.stroke(Path(ellipseIn: ring), with: .color(.white), lineWidth: max(1, r * 0.12))
-                        context.stroke(Path(ellipseIn: ring.insetBy(dx: r * 0.12, dy: r * 0.12)),
-                                       with: .color(.black.opacity(0.6)), lineWidth: max(0.5, r * 0.06))
-                    }
-                }
-                .allowsHitTesting(false)
-            }
+            .overlay { ReviewMarkupLayer(items: items, draft: draft, selected: selected, eraser: eraser) }
             .clipped()
+    }
+}
+
+extension ReviewMarkupPicture {
+    /// The picture with the marks drawn on it, at the picture's own size, as PNG data.
+    @MainActor static func png(image: CGImage, items: [ReviewMarkupItem]) -> Data? {
+        let renderer = ImageRenderer(content: ReviewMarkupPicture(image: image, items: items)
+            .frame(width: CGFloat(image.width), height: CGFloat(image.height)))
+        let bytes = NSMutableData()
+        guard let rendered = renderer.cgImage,
+              let png = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(png, rendered, nil)
+        guard CGImageDestinationFinalize(png) else { return nil }
+        return bytes as Data
+    }
+}
+
+/// The marks alone, drawn over whatever is under them (a picture, a playing video), filling
+/// the space they are given: positions are fractions of it.
+struct ReviewMarkupLayer: View {
+    var items: [ReviewMarkupItem] = []
+    var draft: ReviewMarkupItem?
+    var selected: UUID?
+    var eraser: (center: CGPoint, radius: CGFloat)?
+
+    var body: some View {
+        Canvas { context, size in
+            var pinNumber = 0
+            for item in items {
+                if item.kind == .pin { pinNumber += 1 }
+                draw(item, number: pinNumber, in: context, size: size)
+            }
+            if let draft {
+                draw(draft, number: items.filter { $0.kind == .pin }.count + 1, in: context, size: size)
+            }
+            if let selected, let item = items.first(where: { $0.id == selected }) {
+                drawSelection(item, in: context, size: size)
+            }
+            if let eraser {
+                // The radius is a fraction of the shorter side, as the eraser's hit test uses.
+                let r = eraser.radius * min(size.width, size.height)
+                let ring = CGRect(x: eraser.center.x * size.width - r, y: eraser.center.y * size.height - r,
+                                  width: r * 2, height: r * 2)
+                context.stroke(Path(ellipseIn: ring), with: .color(.white), lineWidth: max(1, r * 0.12))
+                context.stroke(Path(ellipseIn: ring.insetBy(dx: r * 0.12, dy: r * 0.12)),
+                               with: .color(.black.opacity(0.6)), lineWidth: max(0.5, r * 0.06))
+            }
+        }
+        .allowsHitTesting(false)
     }
 
     private func draw(_ item: ReviewMarkupItem, number: Int, in context: GraphicsContext, size: CGSize) {

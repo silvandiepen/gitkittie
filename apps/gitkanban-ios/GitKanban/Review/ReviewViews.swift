@@ -1414,7 +1414,8 @@ struct ReviewAssetView: View {
         case .audio:
             AudioPlayerView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .video:
-            VideoAssetView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
+            VideoAssetView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) },
+                           annotating: (request, item))
         case .animation:
             AnimationAssetView(request: request, item: item)
         case .other where ReviewDocument.isText(item.file):
@@ -1588,29 +1589,72 @@ private struct AudioPlayerView: View {
 /// full-screen button and pinch-to-fill work. Clips up to a minute loop, so a short clip doesn't
 /// stop on its last frame with the controls stuck on top of it.
 struct VideoAssetView: View {
+    @Environment(AppModel.self) private var model
     let url: URL?
     let fallback: () async -> URL?
     /// Told when playback starts or stops, so the full-screen viewer can hide its bars.
     var onPlayingChange: ((Bool) -> Void)?
+    /// The review video this is: offers Annotate, to pause and draw on it (ReviewVideoAnnotator).
+    var annotating: (request: ReviewRequest, item: ReviewItem)?
+    /// Where the Annotate button sits: clear of the bars of the screen around the video.
+    var annotateAlignment: Alignment = .topTrailing
     @State private var playback: ReviewVideoPlayback?
+    @State private var source: URL?
+    @State private var annotator: AVPlayer?
+    @State private var playing = false
 
     var body: some View {
         Group {
             if let playback { ReviewVideoController(player: playback.player) } else { ProgressView() }
         }
+        .overlay(alignment: annotateAlignment) {
+            if let annotating, source != nil, !playing {
+                let drawn = model.videoAnnotations(annotating.request, item: annotating.item).count
+                Button {
+                    openAnnotator()
+                } label: {
+                    Label(drawn > 0 ? "Annotate (\(drawn) not sent)" : "Annotate", systemImage: "pencil.tip.crop.circle")
+                        .font(.callout.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(12)
+                .accessibilityIdentifier("openReviewVideoAnnotator")
+            }
+        }
+        .fullScreenCover(isPresented: Binding(get: { annotator != nil }, set: { if !$0 { annotator = nil } })) {
+            if let annotating, let annotator {
+                ReviewVideoAnnotator(request: annotating.request, item: annotating.item, player: annotator,
+                                     onClose: { self.annotator = nil }, onSent: { self.annotator = nil })
+                    .environment(model)
+            }
+        }
         .task {
             let resolved: URL?
             if let url { resolved = url } else { resolved = await fallback() }
             guard let resolved else { return }
+            source = resolved
             ReviewAudio.prepare()
             let playback = await ReviewVideoPlayback(url: resolved)
             self.playback = playback
-            for await playing in playback.playingChanges() { onPlayingChange?(playing) }
+            for await playing in playback.playingChanges() {
+                self.playing = playing
+                onPlayingChange?(playing)
+            }
         }
         .onDisappear {
             playback?.player.pause()
             onPlayingChange?(false)
         }
+    }
+
+    /// The annotator plays the video from where it is here, paused.
+    private func openAnnotator() {
+        guard let source else { return }
+        let at = playback?.player.currentTime() ?? .zero
+        playback?.player.pause()
+        let player = AVPlayer(url: source)
+        player.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero)
+        annotator = player
     }
 }
 

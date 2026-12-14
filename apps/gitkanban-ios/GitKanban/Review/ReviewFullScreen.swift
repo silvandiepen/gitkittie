@@ -417,7 +417,8 @@ private struct FullScreenPage: View {
                 case .video:
                     VideoAssetView(url: model.streamURL(request, file: item.file),
                                    fallback: { await model.localAssetURL(request, file: item.file) },
-                                   onPlayingChange: onPlayingChange)
+                                   onPlayingChange: onPlayingChange, annotating: (request, item),
+                                   annotateAlignment: .trailing)
                         .ignoresSafeArea()
                 case .other where ReviewDocument.isText(item.file):
                     ReviewDocumentView(request: request, item: item)
