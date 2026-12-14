@@ -946,7 +946,34 @@ OWNERSHIP_SCREEN = """\
 """
 
 
+CONFIRM_SCREEN = """\
+  Copy this session to person@example.org?
+
+  Continuing this conversation in a new account shares its history, including
+  the files that Claude read, with that account.
+
+    Continue
+  \x1b[1m❯ Go Back\x1b[0m
+
+  enter to confirm · esc to cancel
+"""
+
+CONTINUED_SCREEN = """\
+  This session belongs to another account
+──────────────────────── Branched session (Branch) ─
+❯ 
+────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+"""
+
+
 class OwnershipQuestionTests(unittest.TestCase):
+    def test_confirms_the_copy(self):
+        self.assertEqual(limit_switch.ownership_keys(CONFIRM_SCREEN), ["Up", "Enter"])
+
+    def test_a_continued_session_needs_nothing(self):
+        self.assertIsNone(limit_switch.ownership_keys(CONTINUED_SCREEN))
+
     def test_chooses_copy_and_continue(self):
         self.assertEqual(limit_switch.ownership_keys(OWNERSHIP_SCREEN), ["Down", "Down", "Enter"])
 
@@ -970,8 +997,13 @@ class OwnershipWatchTests(unittest.IsolatedAsyncioTestCase):
         switcher.host = type("FakeHost", (), {"tmux": None})()
         return switcher
 
-    async def test_answers_once_the_question_shows(self):
-        screens = iter(["  Resuming…\n", OWNERSHIP_SCREEN])
+    def setUp(self):
+        gap = patch.object(limit_switch_host, "KEY_GAP", 0)
+        gap.start()
+        self.addCleanup(gap.stop)
+
+    async def test_answers_the_question_and_its_confirmation(self):
+        screens = iter(["  Resuming…\n", OWNERSHIP_SCREEN, CONFIRM_SCREEN, CONTINUED_SCREEN])
         sent = []
 
         class Pane:
@@ -987,7 +1019,7 @@ class OwnershipWatchTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(limit_switch_host.agent_mode, "TmuxPane", Pane):
             answered = await self.switcher().accept_ownership("socket", "$1", timeout=5, interval=0.01)
         self.assertTrue(answered)
-        self.assertEqual(sent, [("Down", "Down", "Enter")])
+        self.assertEqual(sent, [("Down",), ("Down",), ("Enter",), ("Up",), ("Enter",)])
 
     async def test_gives_up_without_typing(self):
         sent = []

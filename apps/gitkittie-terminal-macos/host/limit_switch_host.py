@@ -35,6 +35,7 @@ SETTLE_SECONDS = 30
 IDLE_SECONDS = 5
 # How long a new session is watched for Claude Code's question about a conversation from another account.
 OWNERSHIP_SECONDS = 45
+KEY_GAP = 0.3
 PENDING_POLL_SECONDS = 5
 BUSY_TEXT = "The agent is working. Wait until it is idle."
 MANAGED = re.compile(r"gitkittie-[0-9a-f]{32}")
@@ -291,20 +292,30 @@ class LimitSwitching:
         """
         pane = agent_mode.TmuxPane(self.host.tmux, socket, target)
         deadline = time.monotonic() + timeout
+        answered = 0
         while time.monotonic() < deadline:
             try:
                 keys = limit_switch.ownership_keys(await pane.screen())
             except agent_mode.ModeError:
+                return answered > 0
+            if not keys:
+                if answered:
+                    return True
+                await asyncio.sleep(interval)
+                continue
+            if answered >= 4:
+                return False  # the same question keeps coming back: leave it to the person
+            await asyncio.sleep(KEY_GAP)  # let the menu finish drawing before typing into it
+            try:
+                for key in keys:
+                    # One key at a time: Claude Code drops arrow keys that arrive in one burst.
+                    await pane.keys(key)
+                    await asyncio.sleep(KEY_GAP)
+            except agent_mode.ModeError:
                 return False
-            if keys:
-                await asyncio.sleep(0.3)  # let the menu finish drawing before typing into it
-                try:
-                    await pane.keys(*keys)
-                except agent_mode.ModeError:
-                    return False
-                return True
-            await asyncio.sleep(interval)
-        return False
+            answered += 1
+            await asyncio.sleep(interval * 2)
+        return answered > 0
 
     async def queue(self, session, lineage, to_account):
         """Remember that the user wants `session` on `to_account` once the agent is done. Replaces an earlier choice."""
