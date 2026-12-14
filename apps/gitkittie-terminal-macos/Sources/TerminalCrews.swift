@@ -66,14 +66,10 @@ enum CrewPlanner {
         }
     }
 
-    /// Why `target` can't take a role on `board`, or nil. A handle is one tool on one device, so two sessions of
-    /// the same tool on the same machine (two `claude-pro`) would be one member to the board.
+    /// Why `target` can't take a role on `board`, or nil. Two agents of one tool on one device may share a crew:
+    /// the host gives the second its own handle (`claude-pro-2`, GITKITTIE-208).
     static func conflict(for target: CrewAgent, board: String, among agents: [CrewAgent]) -> String? {
-        guard let handle = target.handle else { return "Update Terminal on \(target.host.name) to use crews." }
-        guard let twin = agents.first(where: { $0.crew?.board == board && $0.id != target.id && $0.handle == handle }) else {
-            return nil
-        }
-        return "\(handle) is already in the \(board) crew (\(twin.session.name)). Each member must be a different tool or device."
+        target.handle == nil ? "Update Terminal on \(target.host.name) to use crews." : nil
     }
 
     /// What to tell whom when `target` becomes `role` on `board` (nil: leaves its crew).
@@ -81,7 +77,11 @@ enum CrewPlanner {
     /// The target hears its role and the rest of the crew. A master that is replaced becomes a slave. The crew's
     /// master (when it is not the target) hears the new line-up, so it updates the board's crew page, which the
     /// slaves reread. Slaves are not interrupted otherwise.
-    static func instructions(for target: CrewAgent, role: String?, board: String, among agents: [CrewAgent]) -> [CrewInstruction] {
+    ///
+    /// `targetHandle` is the handle the host gave the target when it joined; it can differ from the one it had
+    /// (a second `claude-pro` becomes `claude-pro-2`), and the others must hear the new one.
+    static func instructions(for target: CrewAgent, role: String?, board: String, among agents: [CrewAgent],
+                             targetHandle: String? = nil) -> [CrewInstruction] {
         let oldBoard = target.crew?.board
         var lineup: [String: (agent: CrewAgent, role: String)] = [:]
         for agent in agents where agent.crew?.board == board && agent.id != target.id {
@@ -96,7 +96,10 @@ enum CrewPlanner {
         func members(excluding agent: CrewAgent, extra: [(CrewAgent, String)] = []) -> [CrewMemberRef] {
             (lineup.values.map { ($0.agent, $0.role) } + extra)
                 .filter { $0.0.id != agent.id }
-                .compactMap { pair in pair.0.handle.map { CrewMemberRef(handle: $0, role: pair.1) } }
+                .compactMap { pair in
+                    (pair.0.id == target.id ? targetHandle ?? pair.0.handle : pair.0.handle)
+                        .map { CrewMemberRef(handle: $0, role: pair.1) }
+                }
         }
         let withTarget: [(CrewAgent, String)] = role.map { [(target, $0)] } ?? []
         if let role {

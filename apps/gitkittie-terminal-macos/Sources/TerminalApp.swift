@@ -494,9 +494,19 @@ struct TerminalBrowser: View {
         if role != nil, let conflict = CrewPlanner.conflict(for: agent, board: board, among: agents) {
             throw TerminalHostError.detail(conflict)
         }
-        for instruction in CrewPlanner.instructions(for: agent, role: role, board: board, among: agents) {
+        // The target first: the host picks its handle (a second claude-pro is claude-pro-2), and the master and a
+        // replaced master then hear that handle.
+        var planned = CrewPlanner.instructions(for: agent, role: role, board: board, among: agents)
+        var index = 0
+        while index < planned.count {
+            let instruction = planned[index]
             let reply = try await TerminalHTTP.changeCrew(instruction.agent.session, on: instruction.agent.host,
                                                           change: instruction.change)
+            if index == 0, role != nil, let given = reply.session.agent_handle, given != agent.handle {
+                planned = [instruction] + CrewPlanner.instructions(for: agent, role: role, board: board, among: agents,
+                                                                   targetHandle: given).dropFirst()
+            }
+            index += 1
             let hostID = instruction.agent.host.id
             inventoryRevision[hostID, default: 0] += 1
             if let index = states[hostID]?.sessions.firstIndex(where: { $0.stableIdentity == reply.session.stableIdentity }) {
