@@ -1,5 +1,6 @@
 import AVKit
 import GitKanbanKit
+import GitKittieKit
 import SwiftUI
 import UniformTypeIdentifiers
 
