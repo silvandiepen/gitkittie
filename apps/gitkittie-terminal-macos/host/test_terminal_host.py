@@ -211,8 +211,14 @@ class AgentLaunchTests(unittest.TestCase):
         (self.home / ".config" / "gitkittie" / "device").write_text("pro\n")
         record, command = agent_launch.launch_command(
             {"tool": "claude", "crew": {"role": "slave", "board": " Bronto Bay "}}, str(self.tools), self.home)
-        self.assertEqual(json.loads(record)["crew"], {"role": "slave", "board": "Bronto Bay"})
+        self.assertEqual(json.loads(record)["crew"], {"role": "slave", "board": "Bronto Bay", "handle": "claude-pro"})
         self.assertEqual(command[4], "claude '/crew slave Bronto Bay as claude-pro'; exec /bin/zsh -l")
+        # A second Claude Code on this Mac in the same crew is claude-pro-2, the next claude-pro-3.
+        record, command = agent_launch.launch_command(
+            {"tool": "claude", "crew": {"role": "slave", "board": "Bronto Bay"}}, str(self.tools), self.home,
+            lambda board: {"claude-pro", "claude-pro-2"} if board == "Bronto Bay" else set())
+        self.assertEqual(json.loads(record)["crew"]["handle"], "claude-pro-3")
+        self.assertEqual(command[4], "claude '/crew slave Bronto Bay as claude-pro-3'; exec /bin/zsh -l")
         # An ordinary agent's record keeps its old shape.
         self.assertNotIn("crew", json.loads(agent_launch.launch_command({"tool": "claude"}, str(self.tools), self.home)[0]))
         self.account(".claude", {"oauthAccount": {}}, beside=True)
@@ -1496,6 +1502,62 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Leave the crew on the Bronto board", self.tmux("capture-pane", "-p", "-t", "crew agent"))
             listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
             self.assertNotIn("crew", next(item for item in listing["sessions"] if item["name"] == "crew agent"))
+
+    async def test_two_agents_of_one_tool_on_one_device_get_their_own_handles(self):
+        for name in ("first claude", "second claude"):
+            self.tmux("new-session", "-d", "-x", "160", "-y", "20", "-s", name, "cat")
+        for name in ("first claude", "second claude"):
+            for _ in range(100):
+                if self.tmux("display-message", "-p", "-t", name, "#{pane_current_command}") == "cat":
+                    break
+                await asyncio.sleep(0.05)
+        route = "/v1/session-crew"
+
+        async def key(name):
+            listing = await (await self.client.get("/v1/sessions", headers=self.headers("a"))).json()
+            item = next(item for item in listing["sessions"] if item["name"] == name)
+            return {field: item[field] for field in ("socket", "id", "generation")}, item
+
+        async def screen(name, text):
+            for _ in range(50):
+                if text in self.tmux("capture-pane", "-p", "-t", name):
+                    return True
+                await asyncio.sleep(0.05)
+            return False
+
+        with patch.dict("terminal_host.AGENT_COMMANDS", {"cat": "claude"}), \
+                patch("agent_launch.device_name", return_value="pro"):
+            first, _ = await key("first claude")
+            second, _ = await key("second claude")
+            joined = await self.client.post(route, params=first, headers=self.headers("a"),
+                                            json={"crew": {"role": "master", "board": "Bronto"}})
+            self.assertEqual(joined.status, 200, await joined.text())
+            joined = await self.client.post(route, params=second, headers=self.headers("a"),
+                                            json={"crew": {"role": "slave", "board": "Bronto",
+                                                           "members": [{"handle": "claude-pro", "role": "master"}]}})
+            self.assertEqual(joined.status, 200, await joined.text())
+            self.assertTrue(await screen("second claude", "/crew slave Bronto as claude-pro-2 with claude-pro master"))
+            _, listed = await key("second claude")
+            self.assertEqual((listed["agent_handle"], listed["crew"]["handle"]), ("claude-pro-2", "claude-pro-2"))
+            _, listed = await key("first claude")
+            self.assertEqual(listed["agent_handle"], "claude-pro")
+            # Asked again, a member keeps the handle it has; another board starts from the plain handle.
+            again = await self.client.post(route, params=second, headers=self.headers("a"),
+                                           json={"crew": {"role": "master", "board": "Bronto"}})
+            self.assertEqual((await again.json())["session"]["agent_handle"], "claude-pro-2")
+            moved = await self.client.post(route, params=second, headers=self.headers("a"),
+                                           json={"crew": {"role": "slave", "board": "Dustwater", "handle": "claude-pro-2"}})
+            self.assertEqual((await moved.json())["session"]["agent_handle"], "claude-pro-2")
+            # A handle of another device, or one already taken on the board, is not handed out.
+            taken = await self.client.post(route, params=second, headers=self.headers("a"),
+                                           json={"crew": {"role": "slave", "board": "Bronto", "handle": "claude-pro"}})
+            self.assertEqual((await taken.json())["session"]["agent_handle"], "claude-pro-2")
+            foreign = await self.client.post(route, params=second, headers=self.headers("a"),
+                                             json={"crew": {"role": "slave", "board": "Bronto", "handle": "claude-air"}})
+            self.assertEqual((await foreign.json())["session"]["agent_handle"], "claude-pro-2")
+            wrong_tool = await self.client.post(route, params=second, headers=self.headers("a"),
+                                                json={"crew": {"role": "slave", "board": "Bronto", "handle": "codex-pro"}})
+            self.assertEqual(wrong_tool.status, 400)
 
     async def test_approval_answers_need_input_control_and_the_same_request_on_screen(self):
         import agent_approval

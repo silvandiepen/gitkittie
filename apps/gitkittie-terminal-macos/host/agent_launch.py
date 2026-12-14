@@ -183,7 +183,7 @@ def options(search_path, home):
 
 CREW_ROLES = ("master", "slave")
 CREW_TOOLS = ("claude", "codex")
-CREW_HANDLE = re.compile(r"(claude|codex)-[a-z0-9][a-z0-9-]{0,23}")
+CREW_HANDLE = re.compile(r"(claude|codex)-[a-z0-9][a-z0-9-]{0,29}")
 DEVICE = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
 CREW_MEMBERS_MAX = 12
 
@@ -205,8 +205,26 @@ def agent_handle(tool, home):
     return f"{tool}-{device_name(home)}" if tool in CREW_TOOLS else None
 
 
+def crew_handle(tool, home, wanted, taken):
+    """The handle a crew member goes by: `<tool>-<device>`, or when another agent of the same tool on this device
+    already holds that on the board, the next free `<tool>-<device>-2`, `-3`, … (GITKITTIE-208).
+
+    `wanted` (the handle the member had, or Terminal picked) is kept when it is one of this device's and free."""
+    base = agent_handle(tool, home)
+    if base is None:
+        return None
+    if isinstance(wanted, str) and wanted not in taken and (
+            wanted == base or re.fullmatch(re.escape(base) + r"-([2-9]|[1-9][0-9])", wanted)):
+        return wanted
+    for number in range(1, 100):
+        handle = base if number == 1 else f"{base}-{number}"
+        if handle not in taken:
+            return handle
+    raise web.HTTPConflict(text=f"Too many {tool} agents on this device are in this crew.")
+
+
 def crew_choice(tool, crew):
-    """Validate a crew role: {"role": "master" | "slave", "board": board name, optional "members"}.
+    """Validate a crew role: {"role": "master" | "slave", "board": board name, optional "members", optional "handle"}.
 
     `members` names the rest of the crew as Sil set it in Terminal ([{"handle", "role"}]), so the
     member learns about the others. Return it canonical, or None."""
@@ -214,13 +232,18 @@ def crew_choice(tool, crew):
         return None
     if tool not in CREW_TOOLS:
         raise web.HTTPBadRequest(text="Only Claude Code and Codex can join a crew.")
-    if not isinstance(crew, dict) or not {"role", "board"} <= set(crew) <= {"role", "board", "members"} \
+    if not isinstance(crew, dict) or not {"role", "board"} <= set(crew) <= {"role", "board", "members", "handle"} \
             or crew["role"] not in CREW_ROLES:
         raise web.HTTPBadRequest(text="A crew role is master or slave, on a board.")
     board = crew["board"].strip() if isinstance(crew["board"], str) else ""
     if not board or len(board) > 80 or not board.isprintable() or board.startswith("-"):
         raise web.HTTPBadRequest(text="Enter the crew's board name (up to 80 printable characters).")
     canonical = {"role": crew["role"], "board": board}
+    handle = crew.get("handle")
+    if handle is not None:
+        if not isinstance(handle, str) or not CREW_HANDLE.fullmatch(handle) or not handle.startswith(f"{tool}-"):
+            raise web.HTTPBadRequest(text=f"A crew handle is {tool}-<device>, with an optional number.")
+        canonical["handle"] = handle
     members = crew.get("members")
     if members is not None:
         if not isinstance(members, list) or len(members) > CREW_MEMBERS_MAX or not all(
@@ -239,7 +262,7 @@ def crew_prompt(tool, crew, home):
     """The first message of a crew member, new or restored: the crew skill (Agents/skills/crew) catches up and listens.
 
     It carries the member's own handle and, when Terminal named them, the other members."""
-    handle = agent_handle(tool, home)
+    handle = crew.get("handle") or agent_handle(tool, home)
     others = ", ".join(f"{member['handle']} {member['role']}" for member in crew.get("members", ()) if member["handle"] != handle)
     if tool == "claude":
         return f"/crew {crew['role']} {crew['board']} as {handle}" + (f" with {others}" if others else "")
@@ -253,7 +276,7 @@ def crew_leave_prompt(board):
             "Finish or hand back the card you hold.")
 
 
-def launch_command(choice, search_path, home):
+def launch_command(choice, search_path, home, taken=frozenset()):
     """Validate a client's choice. Return its canonical record and the argument list for tmux."""
     if not isinstance(choice, dict) or set(choice) - {"tool", "model", "permissions", "account", "crew"}:
         raise web.HTTPBadRequest(text="Invalid agent choice.")
@@ -271,6 +294,9 @@ def launch_command(choice, search_path, home):
                                 or account not in {item["id"] for item in accounts(tool, home)}):
         raise web.HTTPBadRequest(text="That account is unavailable on this host.")
     crew = crew_choice(tool, choice.get("crew"))
+    if crew:
+        # `taken`: the handles other running agents on this host hold on the crew's board.
+        crew["handle"] = crew_handle(tool, home, crew.get("handle"), taken(crew["board"]) if callable(taken) else taken)
     words = [agent.command]
     if account is not None:
         # env runs the installed program, so a shell function or alias that picks an account cannot override the choice.

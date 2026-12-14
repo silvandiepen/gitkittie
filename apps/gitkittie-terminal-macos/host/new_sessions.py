@@ -441,7 +441,8 @@ class NewSessions:
                 raise web.HTTPBadRequest(text="An agent can only start in a new session.")
             if not device.control:
                 raise web.HTTPForbidden(text="This device cannot start an agent.")
-            agent, command = agent_launch.launch_command(data["agent"], tool_search_path(), self.home)
+            agent, command = agent_launch.launch_command(data["agent"], tool_search_path(), self.home,
+                                                         await self.crew_handles())
         if continuation:
             if login is not None or replaces or agent is not None or not device.control:
                 raise web.HTTPBadRequest(text="A continued session cannot also be a sign-in, restore or new agent.")
@@ -713,6 +714,40 @@ class NewSessions:
                 self.db.execute("INSERT OR REPLACE INTO session_crews (backend_name, crew) VALUES (?, ?)",
                                 (backend_name, json.dumps(crew, sort_keys=True)))
         return True
+
+    async def crew_handles(self, except_backend=None):
+        """The handles running crew members on this host hold, by board: a new member takes a free one
+        (agent_launch.crew_handle). Sessions that no longer run hold none."""
+        live = set()
+        for socket in self.tmux.sockets:
+            try:
+                live |= {session.backend_name for session in await self.tmux.sessions(socket)}
+            except web.HTTPException:
+                continue
+        live.discard(except_backend)
+        taken = {}
+        rows = self.db.execute("SELECT id, agent FROM new_sessions WHERE agent IS NOT NULL AND login IS NULL").fetchall()
+        for row_id, agent in rows:
+            if f"gitkittie-{row_id}" not in live:
+                continue
+            try:
+                record = json.loads(agent)
+            except ValueError:
+                continue
+            crew = record.get("crew") if isinstance(record, dict) else None
+            if isinstance(crew, dict) and isinstance(crew.get("board"), str):
+                handle = crew.get("handle") or agent_launch.agent_handle(record.get("tool"), self.home)
+                if handle:
+                    taken.setdefault(crew["board"], set()).add(handle)
+        for name, saved in self.db.execute("SELECT backend_name, crew FROM session_crews").fetchall():
+            try:
+                crew = json.loads(saved)
+            except ValueError:
+                continue
+            if name in live and isinstance(crew, dict) and isinstance(crew.get("handle"), str) \
+                    and isinstance(crew.get("board"), str):
+                taken.setdefault(crew["board"], set()).add(crew["handle"])
+        return lambda board: taken.get(board, set())
 
     def crew_of(self, backend_name):
         """The crew role of a session that Terminal did not start, or None."""

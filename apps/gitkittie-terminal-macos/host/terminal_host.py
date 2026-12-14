@@ -868,9 +868,11 @@ class Host:
         if record is None or record.get("tool") != payload.get("agent_name"):
             if handle is not None and (crew := self.new_sessions.crew_of(payload["backend_name"])) is not None:
                 payload["crew"] = crew
+                payload["agent_handle"] = crew.get("handle") or handle
             return
         if isinstance(record.get("crew"), dict):
             payload["crew"] = record["crew"]
+            payload["agent_handle"] = record["crew"].get("handle") or handle
         permission = record.get("permissions")
         if payload.get("agent_permission") is None and permission in agent_mode.permissions_for(record["tool"]):
             payload["agent_permission"], payload["agent_permission_source"] = permission, "launch"
@@ -1236,6 +1238,13 @@ class Host:
         home = self.new_sessions.home if self.new_sessions else Path.home()
         if "crew" in body:
             crew = agent_launch.crew_choice(agent, body["crew"])
+            # Its own handle on the board: the one it has (or Terminal picked) when free, else the next free number.
+            current = self.new_sessions.agent_choice(session.backend_name) if self.new_sessions else None
+            current = (current or {}).get("crew") if (current or {}).get("tool") == agent else \
+                (self.new_sessions.crew_of(session.backend_name) if self.new_sessions else None)
+            wanted = crew.get("handle") or (current or {}).get("handle")
+            taken = (await self.new_sessions.crew_handles(session.backend_name))(crew["board"]) if self.new_sessions else set()
+            crew["handle"] = agent_launch.crew_handle(agent, home, wanted, taken)
             message = agent_launch.crew_prompt(agent, crew, home)
         else:
             board = body["leave"].strip() if isinstance(body["leave"], str) else ""
