@@ -109,7 +109,7 @@ extension TerminalHTTP {
                                                      choice: choice, note: nil).session
     }
 
-    private static func wait(_ what: String, until done: () -> Bool) async throws {
+    static func wait(_ what: String, until done: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(8)
         while !done() {
             guard Date() < deadline else { throw TerminalHostError.detail("Couldn’t \(what) in time.") }

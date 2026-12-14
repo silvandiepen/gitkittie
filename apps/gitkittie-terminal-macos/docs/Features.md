@@ -159,6 +159,22 @@ A switch copies the conversation to the fallback account (Claude: `<account>/pro
 
 **Not covered.** Sessions Terminal did not start (no saved record of folder and account) show the limit but never switch. Claude only reports usage while a session runs and the status line recorder is on, so an account without **Usage Limits** turned on never corroborates and never switches. Codex limits are read when asked (cached a minute), so its window can be one reading late. A Claude session with Claude's own automatic continue switched on may continue by itself at the reset before the host settles.
 
+## The "Needs you" inbox
+
+The top sidebar entry, above All Sessions (Mac, iPhone and iPad), with a count of what waits on you. It opens one list across every paired host. Items come from what each host's inventory already reports per session, each with a kind, a human reason, how long it has waited, the host, session and agent:
+
+- **Needs you**, oldest first: a permission request, questions (Codex), an agent waiting for your reply, an agent that needs attention, a limit hit with no automatic switch (or an offer to continue on another account), and a session interrupted by a host restart that was never restored (the one error condition: a session that exists only as a "recoverable" entry with `interrupted_by_reboot`).
+- **In progress**: agents that are working.
+- **Handled** (collapsed): a finished agent (shown for three days), an automatic account switch (a day), a limit the host is handling or whose offer was dismissed, and what stopped waiting while the app was open, each with its reason. Items marked done or snoozed are hidden.
+
+Per item: answer an approval or a question inline with the session's own cards (the app attaches, takes input, answers and lets go); reply to a waiting agent in a text field; **Open** the session; **Later** (back tomorrow at 08:00 local); **Done**, with an Undo toast; **Turn into Card** (opens GitKittie Tasks' new-task sheet with the reason, session and the agent's last message; nothing is saved until you press Create there); **Hand Over to…** another live agent on any host, a crew master first, which types the reason, session, host and the agent's last message into it. Done and Later are stored on the host and shared by every device, so marking an item done on the iPhone clears it on the Mac.
+
+**Drafted replies** (waiting agents and questions): press Draft (or D). Nothing is drafted until you ask. With your own Anthropic API key (Draft Settings; Keychain, synchronized by iCloud Keychain, never sent to a host) the app asks Anthropic for a short reply from the session's last turns and shows "API key · this draft ≈ $0.01"; you choose Sonnet 5.5, Haiku 5.5 or Opus 5.5. With no key the host runs the agent CLI headless on the session's own account (Haiku, no tools) and the label says which subscription it used. The draft is editable text; nothing is sent until you send it.
+
+**Mac keys** (not while a text field has focus): up/down select, Return opens, E done, L later, R reply, D draft, 1 send the reply, Z undo.
+
+**Notifications** are only for Needs you items, once per item, never for done or snoozed ones, and one thread per device (host). Finished-agent notifications are now off unless switched on in Settings.
+
 ## Command palette
 
 **Cmd-K** opens a command palette (Mac: Sessions → Command Palette…; iPad and iPhone with a hardware keyboard: Cmd-K as well, plus a magnifier button in the sidebar toolbar and "Command Palette" in the open session's menu). On the Mac it is a centred panel floating over the window with a search field and a ranked list; on iOS and iPadOS it is a sheet. Up and Down choose, Return runs, Escape closes (Mac); clicking outside closes it. Matching is fuzzy over a command's title, keywords and subtitle: every word typed must match, whole words and word starts rank above letters found in order ("pmd" finds "Switch to Plan Mode"), and case and accents are ignored. With nothing typed it lists the last eight commands run first, then the rest. A command that does not apply right now is hidden, not greyed. A command's shortcut, when it has one, is shown at the right.

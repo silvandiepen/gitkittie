@@ -171,6 +171,9 @@ struct TerminalSession: Codable, Hashable {
     /// The agent's Tasks handle (`claude-pro`, `codex-vps`) and its crew role. Older hosts send none.
     var agent_handle: String?
     var crew: CrewRole?
+    /// When each kind of wait began (epoch seconds, by `TerminalInboxKind.hostKind`): an agent state, an approval,
+    /// questions, a limit message. Older hosts send none.
+    var since: [String: TimeInterval]?
 
     var isNativeITerm: Bool { kind == "iterm2" }
     var isLogin: Bool { kind == "login" }
@@ -356,6 +359,8 @@ struct TerminalInventory: Decodable {
     let appearance: TerminalHostAppearance?
     /// The sidebar folders and order the host shares with its devices. Older hosts send none.
     let sidebar: TerminalRemoteSidebar?
+    /// The done and later state of the "Needs you" inbox, shared by every device. Older hosts send none.
+    let inbox: TerminalRemoteInbox?
     let may_edit_appearance: Bool?
     let auto_restore: Bool?
     /// Each account's fallback setting ("claude/.claude-work"). Older hosts send none.
