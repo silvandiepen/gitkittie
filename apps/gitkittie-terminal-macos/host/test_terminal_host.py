@@ -1172,6 +1172,14 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         # A plain shell is no agent, so there is no conversation to draft from and no model is started.
         self.assertEqual((await self.client.post(route, headers=self.headers("a"), json=target)).status, 404)
 
+    async def test_inbox_context_is_for_controllers_and_never_calls_a_model(self):
+        route = "/v1/inbox-context"
+        target = await self.context()
+        self.assertEqual((await self.client.get(route, params=target)).status, 401)
+        self.assertEqual((await self.client.get(route, params=target, headers=self.headers("c"))).status, 403)
+        self.assertEqual((await self.client.get(route, params={**target, "generation": "old"}, headers=self.headers("a"))).status, 409)
+        self.assertEqual((await self.client.get(route, params=target, headers=self.headers("a"))).status, 404)
+
     async def test_agent_setup_is_for_administrators_and_updates_only_the_chosen_account(self):
         home = self.root / "home"
         work, other = home / ".claude-work", home / ".claude-other"

@@ -33,8 +33,8 @@ class DraftError(Exception):
         self.status = status
 
 
-def build_prompt(messages):
-    """The prompt text from transcript messages (dicts with role, kind, text); the last `TURNS` that carry text."""
+def context_turns(messages):
+    """The last `TURNS` turns of text from transcript messages as [{"role", "text"}], each cut and the whole bounded."""
     turns = []
     for message in messages:
         text = message.get("text")
@@ -44,15 +44,19 @@ def build_prompt(messages):
         text = text.strip()
         if len(text) > TURN_CHARS:
             text = text[:TURN_CHARS] + " [cut]"
-        turns.append((message["role"], text))
+        turns.append({"role": message["role"], "text": text})
     turns = turns[-TURNS:]
-    lines = [f"{'Agent' if role == 'assistant' else 'Person'}: {text}" for role, text in turns]
-    body = "\n\n".join(lines)
-    while len(body) > PROMPT_CHARS and len(lines) > 1:
-        lines.pop(0)
-        body = "\n\n".join(lines)
-    if not lines:
+    while len(turns) > 1 and sum(len(turn["text"]) for turn in turns) > PROMPT_CHARS:
+        turns.pop(0)
+    return turns
+
+
+def build_prompt(messages):
+    """The prompt text from transcript messages (dicts with role, kind, text); the last `TURNS` that carry text."""
+    turns = context_turns(messages)
+    if not turns:
         raise DraftError("This session has no conversation to answer yet.", 404)
+    body = "\n\n".join(f"{'Agent' if turn['role'] == 'assistant' else 'Person'}: {turn['text']}" for turn in turns)
     return f"{INSTRUCTIONS}\n\n<conversation>\n{body[-PROMPT_CHARS:]}\n</conversation>"
 
 

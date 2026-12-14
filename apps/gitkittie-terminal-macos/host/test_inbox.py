@@ -138,6 +138,15 @@ class DraftPromptTests(unittest.TestCase):
         prompt = inbox_draft.build_prompt(huge)
         self.assertLess(len(prompt), inbox_draft.PROMPT_CHARS + len(inbox_draft.INSTRUCTIONS) + 100)
 
+    def test_context_turns_are_bounded_role_and_text_only(self):
+        messages = [{"role": "user" if n % 2 else "assistant", "kind": "text", "text": f"t{n}", "id": "x"} for n in range(20)]
+        turns = inbox_draft.context_turns(messages)
+        self.assertEqual(len(turns), inbox_draft.TURNS)
+        self.assertEqual(turns[-1], {"role": "assistant" if 19 % 2 == 0 else "user", "text": "t19"})
+        self.assertEqual(set(turns[0]), {"role", "text"})
+        big = inbox_draft.context_turns([{"role": "user", "kind": "text", "text": "x" * 50_000}] * 8)
+        self.assertLessEqual(sum(len(turn["text"]) for turn in big), inbox_draft.PROMPT_CHARS + inbox_draft.TURN_CHARS)
+
     def test_an_empty_conversation_is_refused(self):
         with self.assertRaises(inbox_draft.DraftError):
             inbox_draft.build_prompt([{"role": "assistant", "kind": "tool_call", "text": "ls"}])

@@ -698,8 +698,45 @@ class Host:
                 return folder
         return folders[0] if folders else None
 
+    async def inbox_conversation(self, device, key):
+        """The session and the path of its transcript, for the two inbox routes that read it."""
+        if key[0] == "iterm2":
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        session = await self.tmux.resolve(*key, read_activity=True)
+        if not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session belongs to another device.")
+        if session.kind != "tmux" or session.agent_name not in conversations.AGENTS:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        status, data, _ = await self.tmux.run(
+            session.socket, "display-message", "-p", "-t", session.id,
+            "#{pane_pid}\t#{pane_tty}\t#{@gitkittie_agent_state}\t#{pane_current_path}")
+        fields = data.decode("utf-8", errors="replace").rstrip("\n").split("\t", 3) if status == 0 else []
+        path = await asyncio.to_thread(self.conversation_file, session, *fields) if len(fields) == 4 else None
+        if path is None:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        try:
+            page = await asyncio.to_thread(conversations.read_page, path, session.agent_name, limit=40)
+        except (OSError, conversations.BadOffset):
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        return session, path, page["messages"]
+
+    async def inbox_context(self, request):
+        """The bounded last turns of a session, for the app to draft a reply with the person's own API key.
+
+        The host only reads its own transcript; it holds no key and calls no model."""
+        device = self.authenticate(request)
+        if not device.control:
+            raise web.HTTPForbidden(text="This device cannot draft replies.")
+        key = tuple(request.query.get(field, "") for field in ("socket", "id", "generation"))
+        session, _, messages = await self.inbox_conversation(device, key)
+        turns = inbox_draft.context_turns(messages)
+        if not turns:
+            raise web.HTTPNotFound(text="This session has no conversation to answer yet.")
+        return web.json_response({"messages": turns, "agent": session.agent_name, "name": session.name},
+                                 headers={"Cache-Control": "no-store"})
+
     async def inbox_draft(self, request):
-        """Drafts a reply for a session that waits on the person, with a small model, on demand.
+        """Drafts a reply with the agent CLI on the host: the fallback for a device with no API key.
 
         It costs tokens on the session's own subscription, so it runs only when the person asks, one at a time per
         session and two at a time on the host."""
@@ -713,37 +750,20 @@ class Host:
         if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("socket", "id", "generation")):
             raise web.HTTPBadRequest(text="Invalid draft request.")
         key = (body["socket"], body["id"], body["generation"])
-        if key[0] == "iterm2":
-            raise web.HTTPNotFound(text="No conversation found for this session.")
-        session = await self.tmux.resolve(*key, read_activity=True)
-        if not self.can_view(device, session):
-            raise web.HTTPForbidden(text="This session belongs to another device.")
-        if session.kind != "tmux" or session.agent_name not in conversations.AGENTS:
-            raise web.HTTPNotFound(text="No conversation found for this session.")
         if key in self.drafting:
             raise web.HTTPConflict(text="A draft for this session is already being written.")
-        status, data, _ = await self.tmux.run(
-            session.socket, "display-message", "-p", "-t", session.id,
-            "#{pane_pid}\t#{pane_tty}\t#{@gitkittie_agent_state}\t#{pane_current_path}")
-        fields = data.decode("utf-8", errors="replace").rstrip("\n").split("\t", 3) if status == 0 else []
-        path = await asyncio.to_thread(self.conversation_file, session, *fields) if len(fields) == 4 else None
-        if path is None:
-            raise web.HTTPNotFound(text="No conversation found for this session.")
+        session, path, messages = await self.inbox_conversation(device, key)
         account = self.draft_account(session, path)
         if account is None:
             raise web.HTTPServiceUnavailable(text="No Claude account on this host to write a draft with.")
         try:
-            page = await asyncio.to_thread(conversations.read_page, path, session.agent_name, limit=40)
-            prompt = inbox_draft.build_prompt(page["messages"])
-        except (OSError, conversations.BadOffset):
-            raise web.HTTPNotFound(text="No conversation found for this session.")
+            prompt = inbox_draft.build_prompt(messages)
         except inbox_draft.DraftError as error:
             raise web.HTTPNotFound(text=str(error))
         self.drafting.add(key)
         try:
             async with self.draft_slots:
-                text = await inbox_draft.draft(prompt, account, tool_search_path(),
-                                               timeout=self.draft_timeout)
+                text = await inbox_draft.draft(prompt, account, tool_search_path(), timeout=self.draft_timeout)
         except inbox_draft.DraftError as error:
             failure = {503: web.HTTPServiceUnavailable, 504: web.HTTPGatewayTimeout}.get(error.status, web.HTTPBadGateway)
             raise failure(text=str(error))
@@ -2127,6 +2147,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
         session_move_host.mount(app, host)
     app.router.add_post("/v1/host-appearance", host.edit_appearance)
     app.router.add_post("/v1/inbox-draft", host.inbox_draft)
+    app.router.add_get("/v1/inbox-context", host.inbox_context, allow_head=False)
     app.router.add_get("/v1/inbox-state", host.inbox_state)
     app.router.add_put("/v1/inbox-state", host.edit_inbox_state)
     app.router.add_get("/v1/sidebar-layout", host.sidebar_layout)
