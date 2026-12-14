@@ -3,33 +3,30 @@ import GitKanbanKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A review video in its own window: sized to the video's proportions (and kept to them when
-/// resized), AVKit's own controls, full screen and Picture in Picture, and in the title bar a
-/// speed menu and Download. One window per video; clicking the video again brings it forward.
+/// A review video in its own window: the video with marks drawn over it, a transport bar, and the
+/// annotations beside it (ReviewVideoAnnotator: pause, draw on the frame, play on, send with Ask
+/// Changes); in the title bar a speed menu and Download. Sized to the video's proportions plus the
+/// annotation panel. One window per video; clicking the video again brings it forward.
 @MainActor
 final class ReviewVideoWindow: NSWindowController, NSWindowDelegate {
     private static var open: [String: ReviewVideoWindow] = [:]
+    /// Room around the video: the annotation panel beside it and the transport bar under it.
+    private static let panelWidth: CGFloat = 281
+    private static let transportHeight: CGFloat = 76
     private let key: String
     private let player: AVPlayer
 
     /// `source` plays the video; `download` gives a local copy to save (nil: `source` is fetched).
-    static func show(key: String, title: String, fileName: String, source: URL,
-                     download: @escaping () async -> URL?) {
+    static func show(key: String, title: String, fileName: String, source: URL, request: ReviewRequest,
+                     item: ReviewItem, model: AppModel, download: @escaping () async -> URL?) {
         if let existing = open[key] {
             existing.showWindow(nil)
             existing.window?.makeKeyAndOrderFront(nil)
             return
         }
         let player = AVPlayer(url: source)
-        let playerView = AVPlayerView()
-        playerView.player = player
-        playerView.controlsStyle = .floating
-        playerView.videoGravity = .resizeAspect
-        playerView.showsFullScreenToggleButton = true
-        playerView.allowsPictureInPicturePlayback = true
-        playerView.speeds = ReviewVideoLayout.speeds.map { AVPlaybackSpeed(rate: $0, localizedName: ReviewVideoLayout.speedName($0)) }
-
-        let start = ReviewVideoLayout.windowSize(natural: .zero, visible: NSScreen.main?.visibleFrame.size ?? CGSize(width: 1440, height: 900))
+        let visible = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+        let start = contentSize(video: ReviewVideoLayout.windowSize(natural: .zero, visible: room(in: visible)))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: start),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -39,8 +36,11 @@ final class ReviewVideoWindow: NSWindowController, NSWindowDelegate {
         window.tabbingMode = .disallowed
         window.backgroundColor = .black
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.contentView = playerView
-        window.contentMinSize = NSSize(width: 320, height: 180)
+        window.contentMinSize = NSSize(width: 720, height: 460)
+        let annotator = ReviewVideoAnnotator(request: request, item: item, player: player,
+                                             onSent: { [weak window] in window?.close() })
+            .environment(model)
+        window.contentView = NSHostingView(rootView: annotator)
 
         let bar = NSTitlebarAccessoryViewController()
         bar.layoutAttribute = .trailing
@@ -50,20 +50,27 @@ final class ReviewVideoWindow: NSWindowController, NSWindowDelegate {
         let controller = ReviewVideoWindow(window: window, key: key, player: player)
         window.delegate = controller
         open[key] = controller
-        window.contentAspectRatio = start
         window.center()
         controller.showWindow(nil)
         player.play()
 
         Task { [weak window] in
-            guard let natural = await naturalSize(of: player.currentItem?.asset), let window else { return }
+            guard let natural = await ReviewVideoClock.naturalSize(of: player.currentItem?.asset), let window else { return }
             let visible = (window.screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
-            let size = ReviewVideoLayout.windowSize(natural: natural, visible: visible)
+            let size = contentSize(video: ReviewVideoLayout.windowSize(natural: natural, visible: room(in: visible)))
             let center = CGPoint(x: window.frame.midX, y: window.frame.midY)
-            window.contentAspectRatio = size
             window.setContentSize(size)
             window.setFrameOrigin(CGPoint(x: center.x - window.frame.width / 2, y: center.y - window.frame.height / 2))
         }
+    }
+
+    /// The screen less the panel and the bar, which the video shares the window with.
+    private static func room(in visible: CGSize) -> CGSize {
+        CGSize(width: max(320, visible.width - panelWidth / 0.85), height: max(180, visible.height - transportHeight / 0.85))
+    }
+
+    private static func contentSize(video: CGSize) -> CGSize {
+        CGSize(width: max(720, video.width + panelWidth), height: max(460, video.height + transportHeight))
     }
 
     private init(window: NSWindow, key: String, player: AVPlayer) {
@@ -78,14 +85,6 @@ final class ReviewVideoWindow: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         player.pause()
         Self.open.removeValue(forKey: key)
-    }
-
-    /// The video's displayed size: its track's size with the rotation it is recorded with.
-    static func naturalSize(of asset: AVAsset?) async -> CGSize? {
-        guard let asset, let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let (size, transform) = try? await track.load(.naturalSize, .preferredTransform) else { return nil }
-        let shown = size.applying(transform)
-        return CGSize(width: abs(shown.width), height: abs(shown.height))
     }
 
     /// Ask where to save the video, then copy it there: from the local copy `local` gives when

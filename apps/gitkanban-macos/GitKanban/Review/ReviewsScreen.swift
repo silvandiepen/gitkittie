@@ -1353,7 +1353,7 @@ private struct AssetView: View {
             AudioPlayerView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .video:
             VideoAssetView(key: "\(request.folder)/\(item.id)", title: request.title,
-                           fileName: (item.file as NSString).lastPathComponent,
+                           fileName: (item.file as NSString).lastPathComponent, request: request, item: item,
                            url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .animation:
             AnimationAssetView(request: request, item: item)
@@ -1426,11 +1426,15 @@ private struct AudioPlayerView: View {
 }
 
 /// A video in a review: its first frame with a play button. Clicking it plays the video in its
-/// own window (ReviewVideoWindow), sized to the video, with speeds and Download.
+/// own window (ReviewVideoWindow), sized to the video, where it can be annotated, with speeds and
+/// Download.
 private struct VideoAssetView: View {
+    @Environment(AppModel.self) private var model
     let key: String
     let title: String
     let fileName: String
+    let request: ReviewRequest
+    let item: ReviewItem
     let url: URL?
     let fallback: () async -> URL?
     @State private var source: URL?
@@ -1457,6 +1461,18 @@ private struct VideoAssetView: View {
                     .shadow(radius: 6)
             }
         }
+        .overlay(alignment: .topLeading) {
+            let drawn = model.videoAnnotations(request, item: item).count
+            if drawn > 0 {
+                Label(drawn == 1 ? "1 annotation, not sent" : "\(drawn) annotations, not sent", systemImage: "pencil.tip.crop.circle")
+                    .font(.caption)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .foregroundStyle(.white)
+                    .padding(10)
+                    .accessibilityIdentifier("reviewVideoDrafts")
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
             if let duration {
                 Text(Duration.seconds(duration).formatted(.time(pattern: duration >= 3600 ? .hourMinuteSecond : .minuteSecond)))
@@ -1471,10 +1487,10 @@ private struct VideoAssetView: View {
         .contentShape(Rectangle())
         .onTapGesture { play() }
         .contextMenu {
-            Button("Play in Window", systemImage: "play.rectangle") { play() }
+            Button("Play and Annotate in Window", systemImage: "play.rectangle") { play() }
             Button("Download Video…", systemImage: "arrow.down.circle") { download() }
         }
-        .help("Click to play the video in a window")
+        .help("Click to play the video in a window, where you can pause and draw on it")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Video \(fileName)")
         .accessibilityAddTraits(.isButton)
@@ -1498,7 +1514,8 @@ private struct VideoAssetView: View {
 
     private func play() {
         guard let source else { return }
-        ReviewVideoWindow.show(key: key, title: title, fileName: fileName, source: source, download: fallback)
+        ReviewVideoWindow.show(key: key, title: title, fileName: fileName, source: source, request: request,
+                               item: item, model: model, download: fallback)
     }
 
     private func download() {
