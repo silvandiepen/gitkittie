@@ -1842,6 +1842,28 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.get("/v1/agent-usage", headers=self.headers("c")) as response:
             self.assertEqual((await response.json())["accounts"], [])
 
+    async def test_agent_stats_are_served_to_devices_that_may_see_agents(self):
+        home = self.root / "home"
+        folder = home / ".claude-work" / "projects" / "-demo"
+        folder.mkdir(parents=True)
+        shutil.copy(Path(__file__).parent / "fixtures" / "stats_claude_session.jsonl",
+                    folder / "11111111-1111-4111-8111-111111111111.jsonl")
+        self.host.new_sessions.home = home
+        async with self.client.get("/v1/agent-stats") as response:
+            self.assertEqual(response.status, 401)
+        async with self.client.get("/v1/agent-stats", params={"days": "0"}, headers=self.headers("a")) as response:
+            self.assertEqual(response.status, 400)
+        async with self.client.get("/v1/agent-stats", params={"days": "365"}, headers=self.headers("a")) as response:
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+        self.assertTrue(body["complete"])
+        self.assertEqual({row["account_title"] for row in body["days"]}, {"Claude Work"})
+        self.assertEqual(body["sessions"][0]["id"], "11111111-1111-4111-8111-111111111111")
+        self.assertFalse(body["sessions"][0]["live"])
+        self.assertIn("device", body)
+        async with self.client.get("/v1/agent-stats", headers=self.headers("c")) as response:
+            self.assertEqual((await response.json())["sessions"], [])
+
     async def test_agent_starts_with_the_chosen_settings_and_leaves_its_shell(self):
         home = self.root / "home"
         (home / ".fake-work").mkdir(parents=True)

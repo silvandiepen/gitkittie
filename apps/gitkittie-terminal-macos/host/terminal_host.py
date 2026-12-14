@@ -16,6 +16,7 @@ import secrets
 import shlex
 import signal
 import socket
+import sqlite3
 import ssl
 import stat
 import struct
@@ -40,6 +41,7 @@ import agent_launch
 import agent_approval
 import agent_question
 import agent_mode
+import agent_stats
 import host_version
 from agent_launch import MODEL
 from native_restart import NativeRestarts
@@ -487,6 +489,7 @@ class Host:
         self.moves = session_move_host.SessionMoves(self) if self.new_sessions is not None and self.restarts is not None else None
         self.limit_switching = limit_switch_host.LimitSwitching(self) \
             if self.new_sessions is not None and self.restarts is not None else None
+        self.agent_stats = agent_stats.AgentStats(self.stats_path()) if self.new_sessions is not None else None
 
     def auto_restore_enabled(self):
         row = self.restarts.db.execute("SELECT auto_restore FROM host_settings WHERE singleton = 1").fetchone() \
@@ -679,6 +682,53 @@ class Host:
                     account["fallback"] = {**setting, "to_titles": [limit_switch_host.title_of(account["agent"], name)
                                                                     for name in setting["to"]]}
         return web.json_response({"accounts": accounts, "generated_at": int(time.time())},
+                                 headers={"Cache-Control": "no-store"})
+
+    def stats_path(self):
+        """The statistics file next to the host's state database; in memory for a database that is not a file."""
+        try:
+            path = self.restarts.db.execute("PRAGMA database_list").fetchone()[2]
+        except (sqlite3.Error, AttributeError):
+            return ":memory:"
+        return Path(path).with_suffix(".stats.sqlite3") if path else ":memory:"
+
+    async def live_transcripts(self, device):
+        """{transcript path: (tmux session, display name)} of the agent sessions running on this host right now."""
+        results = await asyncio.gather(*(self.tmux.sessions(socket, read_activity=True) for socket in self.tmux.sockets),
+                                       return_exceptions=True)
+        sessions = [session for result in results if not isinstance(result, BaseException) for session in result
+                    if session.kind == "tmux" and session.agent_name in conversations.AGENTS and self.can_view(device, session)]
+
+        async def find(session):
+            try:
+                status, data, _ = await self.tmux.run(
+                    session.socket, "display-message", "-p", "-t", session.id,
+                    "#{pane_pid}\t#{pane_tty}\t#{@gitkittie_agent_state}\t#{pane_current_path}")
+                fields = data.decode("utf-8", errors="replace").rstrip("\n").split("\t", 3) if status == 0 else []
+                path = await asyncio.to_thread(self.conversation_file, session, *fields) if len(fields) == 4 else None
+            except web.HTTPException:
+                return None
+            return (str(path), (session.backend_name, session.name)) if path else None
+
+        return dict(found for found in await asyncio.gather(*(find(session) for session in sessions)) if found)
+
+    async def agent_stats_report(self, request):
+        device = self.authenticate(request)
+        days = request.query.get("days", str(agent_stats.DEFAULT_DAYS))
+        if not (days.isascii() and days.isdecimal() and 1 <= int(days) <= agent_stats.MAX_DAYS):
+            raise web.HTTPBadRequest(text="Choose between 1 and 365 days.")
+        name = self.appearance()["title"] if self.restarts is not None else self.name
+        # The same devices that may see usage may see statistics.
+        if self.agent_stats is None or not device.control or not device.session_destinations:
+            return web.json_response({"device": name, "generated_at": int(time.time()), "days": [], "sessions": [],
+                                      "prices_version": agent_stats.PRICES_VERSION, "complete": True},
+                                     headers={"Cache-Control": "no-store"})
+        home = self.new_sessions.home
+        complete = await asyncio.to_thread(self.agent_stats.refresh, home)
+        live = await self.live_transcripts(device)
+        await asyncio.to_thread(self.agent_stats.remember_live, live)
+        report = await asyncio.to_thread(self.agent_stats.report, home, int(days), live)
+        return web.json_response({"device": name, "generated_at": int(time.time()), "complete": complete, **report},
                                  headers={"Cache-Control": "no-store"})
 
     async def edit_appearance(self, request):
@@ -1970,6 +2020,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     app.router.add_put("/v1/sidebar-layout", host.edit_sidebar_layout)
     app.router.add_post("/v1/agent-setup", host.agent_setup)
     app.router.add_get("/v1/agent-usage", host.agent_usage, allow_head=False)
+    app.router.add_get("/v1/agent-stats", host.agent_stats_report, allow_head=False)
     app.router.add_post("/v1/host-settings", host.edit_host_settings)
     app.router.add_get("/v1/worktree-plan", host.worktree_plan, allow_head=False)
     app.router.add_get("/v1/session-git", host.session_git_summary, allow_head=False)
