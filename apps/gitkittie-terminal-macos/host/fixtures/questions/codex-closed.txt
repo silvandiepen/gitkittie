@@ -1,0 +1,21 @@
+  >_ OpenAI Codex (v0.173.0)
+     ~/work/project
+
+• I’ll send the two questions and wait for your answers.
+
+? Pick a colour
+  • Red
+  • Green
+  • Blue
+? Your name?
+
+• Working (29s • esc to interrupt)
+
+• Queued follow-up inputs
+  ? 2 questions · 3s
+    ⇧← to answer
+
+› Ask Codex to do anything
+
+  GPT-6.2-Sol low · ~/work/project
+  ← for agents · ? for shortcuts

@@ -25,8 +25,19 @@ struct TerminalChatView: View {
     let waitingForTerminal: Bool
     /// The session reports the agent as working (running, or subagents busy).
     let agentWorking: Bool
+    /// The session's agent state and subagents, for the live status row.
+    let activity: TerminalAgentActivity?
+    /// A pending permission request, shown above the composer. Nil when there is none.
+    let approval: TerminalApproval?
+    let approvalCard: AnyView?
     /// Types the text into the session and submits it. Takes input first when this device must.
     let send: (String) async throws -> Void
+    /// Sends Esc to the agent, taking input first when this device must.
+    let interrupt: () async throws -> Void
+    /// Opens the agent mode and model sheet. Nil when the agent has none.
+    let openMode: (() -> Void)?
+    /// Opens the image picker. Nil when images cannot be added now.
+    let addImage: (() -> Void)?
     let openTerminal: () -> Void
 
     @AppStorage(TerminalTextSize.preferenceKey) private var fontSize = TerminalTextSize.standard
@@ -45,12 +56,20 @@ struct TerminalChatView: View {
     #endif
 
     init(chat: TerminalChat, access: ChatAccess, waitingForTerminal: Bool, agentWorking: Bool,
-         send: @escaping (String) async throws -> Void, openTerminal: @escaping () -> Void) {
+         activity: TerminalAgentActivity?, approval: TerminalApproval?, approvalCard: AnyView?,
+         send: @escaping (String) async throws -> Void, interrupt: @escaping () async throws -> Void,
+         openMode: (() -> Void)?, addImage: (() -> Void)?, openTerminal: @escaping () -> Void) {
         self.chat = chat
         self.access = access
         self.waitingForTerminal = waitingForTerminal
         self.agentWorking = agentWorking
+        self.activity = activity
+        self.approval = approval
+        self.approvalCard = approvalCard
         self.send = send
+        self.interrupt = interrupt
+        self.openMode = openMode
+        self.addImage = addImage
         self.openTerminal = openTerminal
         _position = State(initialValue: chat.savedAtBottom ? nil : chat.savedPosition)
         _atBottom = State(initialValue: chat.savedAtBottom)
@@ -61,6 +80,8 @@ struct TerminalChatView: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if waitingForTerminal { waitingBanner }
+            if let approvalCard { approvalCard }
+            ChatQuickActions(status: status, access: access, interrupt: interrupt, openMode: openMode, addImage: addImage)
             ChatComposer(chat: chat, access: access, send: send) { scrollTick += 1 }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -121,22 +142,37 @@ struct TerminalChatView: View {
         }
     }
 
+    /// What the agent is doing right now, from the host's live reading and the session's state.
+    private var status: ChatStatus? {
+        let lastDate = chat.rows.last?.message.date
+        if chat.live == nil, approval == nil, agentWorking || chat.openCall != nil {
+            // An older host sends no live reading: the newest open tool call stands in for it.
+            let open = chat.openCall
+            return ChatStatus(text: open.map { ChatToolSummary.title(name: $0.message.name, input: $0.message.text) + "…" } ?? "Thinking…",
+                              since: open?.message.date ?? lastDate, spinning: true,
+                              systemImage: open == nil ? "ellipsis.bubble" : "wrench.and.screwdriver")
+        }
+        return ChatStatus.make(live: chat.live, state: activity?.state, subagents: activity?.roster ?? [],
+                               approval: approval?.headline, waitingForTerminal: waitingForTerminal, lastActivity: lastDate)
+    }
+
     private var transcript: some View {
-        let open = chat.openCall
-        let activity: (text: String, since: Date?)? = (agentWorking || open != nil)
-            ? (open.map { ChatToolSummary.title(name: $0.message.name, input: $0.message.text) } ?? "Thinking…",
-               open?.message.date)
-            : nil
-        let items = ChatTimeline.build(rows: chat.rows, pending: chat.pending, activity: activity)
+        let running: Set<String> = Set(chat.live?.calls.map(\.call) ?? (chat.openCall?.message.call.map { [$0] } ?? []))
+        let status = status
+        let items = ChatTimeline.build(rows: chat.rows, pending: chat.pending, activity: status)
         let size = CGFloat(fontSize)
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if chat.hasOlder { olderSentinel(firstID: items.first?.id) }
+                    // Scrolling up asks for the page before while a few rows are still above the
+                    // reader, so the top is usually loaded before it is reached (GITKITTIE-202).
+                    let nearTop = chat.hasOlder ? Set(items.prefix(Self.prefetchRows).map(\.id)) : []
                     ForEach(items) { item in
-                        ChatItemView(item: item, size: size, openID: open?.id)
+                        ChatItemView(item: item, size: size, running: running)
                             .padding(.top, item.gap)
                             .id(item.id)
+                            .onAppear { if nearTop.contains(item.id) { requestOlder(firstID: items.first?.id) } }
                     }
                     Color.clear.frame(height: 1)
                         .id(Self.bottomID)
@@ -157,19 +193,33 @@ struct TerminalChatView: View {
                     }
                 }
             }
-            .overlay(alignment: .bottom) {
-                if unseen && !atBottom {
-                    Button("New messages", systemImage: "arrow.down") {
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom {
+                    let count = chat.unseenCount
+                    Button {
                         Task {
                             if chat.hasNewer { await chat.loadNewer() }
                             unseen = false
                             withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down")
+                            if count > 0 { Text(count == 1 ? "1 new" : "\(count) new").monospacedDigit() }
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, count > 0 ? 12 : 0)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .background(count > 0 ? AnyShapeStyle(ChatPalette.userBubble) : AnyShapeStyle(.regularMaterial), in: Capsule())
+                        .foregroundStyle(.white)
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15)))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .padding(.bottom, 10)
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 12).padding(.bottom, 10)
+                    .accessibilityLabel(count > 0 ? "Scroll to bottom, \(count) new" : "Scroll to bottom")
                     .accessibilityHint("Scrolls to the newest message")
+                    .accessibilityIdentifier("terminal-chat-scroll-bottom")
+                    .transition(.opacity)
                 }
             }
             .onChange(of: chat.arrivals) {
@@ -187,7 +237,7 @@ struct TerminalChatView: View {
                 if chat.pending.count > 0 { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             }
             // A live line appearing below the newest message follows the reader only at the bottom.
-            .onChange(of: activity != nil) {
+            .onChange(of: status != nil) {
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             }
             .onChange(of: scrollTick) {
@@ -195,6 +245,9 @@ struct TerminalChatView: View {
             }
         }
     }
+
+    /// How many rows from the top of what is loaded start loading the page before.
+    private static let prefetchRows = 8
 
     /// Sits above the oldest loaded message; coming into view asks for the page before it.
     @ViewBuilder private func olderSentinel(firstID: String?) -> some View {
@@ -348,7 +401,7 @@ struct ChatItem: Identifiable {
         case pending(ChatPending)
         case steps([ChatRow])
         /// What the agent is doing now, with the time since it began (when known).
-        case activity(String, Date?)
+        case activity(ChatStatus)
     }
 
     let id: String
@@ -361,7 +414,7 @@ struct ChatItem: Identifiable {
 enum ChatTimeline {
     static let timeGap: TimeInterval = 15 * 60
 
-    static func build(rows: [ChatRow], pending: [ChatPending], activity: (text: String, since: Date?)? = nil) -> [ChatItem] {
+    static func build(rows: [ChatRow], pending: [ChatPending], activity: ChatStatus? = nil) -> [ChatItem] {
         var items: [ChatItem] = []
         var steps: [ChatRow] = []
         var lastDate: Date?
@@ -402,7 +455,7 @@ enum ChatTimeline {
         }
 
         if let activity {
-            items.append(ChatItem(id: "activity", kind: .activity(activity.text, activity.since), side: "assistant"))
+            items.append(ChatItem(id: "activity", kind: .activity(activity), side: "assistant"))
         }
 
         for index in items.indices where index > 0 {
@@ -441,7 +494,7 @@ enum ChatPalette {
 private struct ChatItemView: View {
     let item: ChatItem
     let size: CGFloat
-    var openID: String?
+    var running: Set<String> = []
 
     var body: some View {
         switch item.kind {
@@ -466,12 +519,12 @@ private struct ChatItemView: View {
             }
         case .pending(let pending):
             ChatUserBubble(message: ChatMessage(id: pending.id.uuidString, role: "user", kind: "text",
-                                                text: pending.text, name: nil, call: nil, time: nil, truncated: nil),
+                                                text: pending.text, name: nil, call: nil, time: nil, truncated: nil, error: nil),
                            size: size, dimmed: true)
         case .steps(let rows):
-            ChatSteps(rows: rows, size: size, openID: openID)
-        case .activity(let text, let since):
-            ChatActivity(text: text, since: since, size: size)
+            ChatSteps(rows: rows, size: size, running: running)
+        case .activity(let status):
+            ChatActivity(status: status, size: size)
         }
     }
 
@@ -557,17 +610,25 @@ private struct ChatAssistantBubble: View {
 private struct ChatSteps: View {
     let rows: [ChatRow]
     let size: CGFloat
-    let openID: String?
+    let running: Set<String>
     @State private var expanded = false
+
+    private func isRunning(_ row: ChatRow) -> Bool {
+        row.result == nil && row.message.kind == "tool_call" && row.message.call.map(running.contains) == true
+    }
 
     var body: some View {
         if rows.count == 1, let row = rows.first {
-            ChatStepView(row: row, size: size, running: row.id == openID)
+            ChatStepView(row: row, size: size, running: isRunning(row))
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: rows.last?.id == openID ? "circle.dotted" : "wrench.and.screwdriver")
+                        if rows.last.map(isRunning) == true {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: rows.contains { $0.result?.isError == true } ? "exclamationmark.triangle" : "wrench.and.screwdriver")
+                        }
                         Text("\(rows.last.map(ChatStepView.title) ?? "Steps") · \(rows.count) steps")
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -584,7 +645,7 @@ private struct ChatSteps: View {
                 .accessibilityHint(expanded ? "Hides the steps" : "Shows the steps")
                 if expanded {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(rows) { ChatStepView(row: $0, size: size, running: $0.id == openID) }
+                        ForEach(rows) { ChatStepView(row: $0, size: size, running: isRunning($0)) }
                     }
                     .padding(.leading, 10)
                 }
@@ -594,28 +655,25 @@ private struct ChatSteps: View {
     }
 }
 
-/// The agent's live action, shown like a typing indicator: animated dots, the action and its elapsed time.
+/// The agent's live action: a spinner, what it is doing and for how long. It is not part of the conversation file,
+/// so it goes when the step does.
 private struct ChatActivity: View {
-    let text: String
-    let since: Date?
+    let status: ChatStatus
     let size: CGFloat
 
     var body: some View {
         ChatBubbleLayout(trailing: false) {
-            TimelineView(.periodic(from: .now, by: 0.4)) { context in
-                let phase = Int(context.date.timeIntervalSinceReferenceDate / 0.4) % 3
+            TimelineView(.periodic(from: .now, by: 1)) { context in
                 HStack(spacing: 8) {
-                    HStack(spacing: 3) {
-                        ForEach(0..<3, id: \.self) { index in
-                            Circle().fill(Color.secondary).frame(width: 6, height: 6)
-                                .opacity(index == phase ? 1 : 0.35)
-                        }
+                    if status.spinning {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                    } else {
+                        Image(systemName: status.systemImage).foregroundStyle(.orange).accessibilityHidden(true)
                     }
-                    .accessibilityHidden(true)
                     Text(label(at: context.date))
                         .font(.system(size: size - 1))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.tail)
                 }
             }
@@ -623,13 +681,81 @@ private struct ChatActivity: View {
             .background(ChatPalette.raised, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("terminal-chat-status")
     }
 
     private func label(at now: Date) -> String {
-        guard let since else { return text }
+        guard let since = status.since else { return status.text }
         let seconds = max(0, Int(now.timeIntervalSince(since)))
+        guard seconds >= 2 else { return status.text }
         let elapsed = seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s"
-        return "\(text) · \(elapsed)"
+        return "\(status.text) · \(elapsed)"
+    }
+}
+
+/// Interrupt, mode and image: the few terminal actions a chat reader reaches for, above the composer.
+private struct ChatQuickActions: View {
+    let status: ChatStatus?
+    let access: ChatAccess
+    let interrupt: () async throws -> Void
+    let openMode: (() -> Void)?
+    let addImage: (() -> Void)?
+    @State private var issue: String?
+    @State private var interrupting = false
+
+    private var canAct: Bool { access != .viewOnly }
+
+    var body: some View {
+        let showsInterrupt = canAct && status?.spinning == true
+        if showsInterrupt || (canAct && (openMode != nil || addImage != nil)) {
+            VStack(alignment: .leading, spacing: 2) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if showsInterrupt {
+                            chip("Interrupt", systemImage: "stop.circle", tint: .red, busy: interrupting) {
+                                guard !interrupting else { return }
+                                interrupting = true
+                                issue = nil
+                                Task {
+                                    do { try await interrupt() } catch { issue = error.localizedDescription }
+                                    interrupting = false
+                                }
+                            }
+                            .accessibilityIdentifier("terminal-chat-interrupt")
+                            .accessibilityHint("Sends Escape to the agent")
+                        }
+                        if let openMode {
+                            chip("Mode", systemImage: "slider.horizontal.3", tint: nil, busy: false, action: openMode)
+                                .accessibilityIdentifier("terminal-chat-mode")
+                        }
+                        if let addImage {
+                            chip("Image", systemImage: "photo", tint: nil, busy: false, action: addImage)
+                                .accessibilityIdentifier("terminal-chat-image")
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                if let issue {
+                    Text(issue).font(.caption).foregroundStyle(.orange).padding(.horizontal, 12)
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func chip(_ title: String, systemImage: String, tint: Color?, busy: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if busy { ProgressView().controlSize(.mini) } else { Image(systemName: systemImage) }
+                Text(title)
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(tint ?? Color.primary)
+            .padding(.horizontal, 12).frame(minHeight: 32)
+            .background(ChatPalette.raised, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -653,8 +779,10 @@ private struct ChatStepView: View {
             ChatDisclosure(label: "Thinking", summary: nil, systemImage: "ellipsis.bubble",
                            accessibility: "Thinking", message: message, size: size, result: nil)
         case "tool_call":
-            ChatDisclosure(label: ChatToolSummary.title(name: message.name, input: message.text), summary: nil,
-                           systemImage: running ? "circle.dotted" : "checkmark.circle",
+            ChatDisclosure(label: ChatToolSummary.title(name: message.name, input: message.text),
+                           summary: row.result.map(ChatToolSummary.resultSummary),
+                           systemImage: running ? "circle.dotted" : (row.result?.isError == true ? "xmark.circle" : "checkmark.circle"),
+                           running: running, failed: row.result?.isError == true,
                            accessibility: "Tool call, \(message.name ?? "tool")",
                            message: message, size: size, result: row.result)
         default:
@@ -678,6 +806,8 @@ private struct ChatDisclosure: View {
     let label: String
     let summary: String?
     let systemImage: String
+    var running = false
+    var failed = false
     let accessibility: String
     let message: ChatMessage
     let size: CGFloat
@@ -696,7 +826,11 @@ private struct ChatDisclosure: View {
             .padding(.top, 6)
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: systemImage).foregroundStyle(.secondary)
+                if running {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: systemImage).foregroundStyle(failed ? Color.red : Color.secondary)
+                }
                 Text(label).fontWeight(.semibold)
                 if let summary, !summary.isEmpty {
                     Text(summary)
@@ -817,6 +951,74 @@ enum ChatToolSummary {
             if let text = string("command") ?? string("cmd") { return clipped(text, 100) }
         }
         return tool
+    }
+
+    /// What the agent is doing while these calls are open: "Running `npm test`", "Editing Foo.swift",
+    /// "Reading 3 files". Nil when there are none.
+    static func liveTitle(_ calls: [ChatLiveCall]) -> String? {
+        guard let first = calls.first else { return nil }
+        if calls.count > 1 {
+            let names = Set(calls.map { $0.name.lowercased() })
+            if names == ["read"] { return "Reading \(calls.count) files…" }
+            if names.isSubset(of: ["edit", "multiedit", "write", "notebookedit"]) { return "Editing \(calls.count) files…" }
+            if names.isSubset(of: ["grep", "glob"]) { return "Searching the project…" }
+            if names == [first.name.lowercased()] { return "\(single(first)) · +\(calls.count - 1) more" }
+            return "\(single(first)) · +\(calls.count - 1) more tools"
+        }
+        return single(first)
+    }
+
+    private static func single(_ call: ChatLiveCall) -> String {
+        let object = (call.input.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any]
+        func string(_ key: String) -> String? {
+            if let value = object?[key] as? String, !value.trimmingCharacters(in: .whitespaces).isEmpty { return value }
+            return object == nil ? loose(key, in: call.input) : nil
+        }
+        func clipped(_ text: String, _ limit: Int) -> String {
+            let line = firstLine(of: text)
+            return line.count > limit ? String(line.prefix(limit)) + "…" : line
+        }
+        func fileName(_ path: String) -> String { path.split(separator: "/").last.map(String.init) ?? path }
+        let name = call.name
+        let lower = name.lowercased()
+        if name.hasPrefix("mcp__") {
+            return title(name: name, input: call.input).capitalizedFirst + "…"
+        }
+        switch lower {
+        case "bash":
+            if let text = string("command") { return "Running `\(clipped(text, 70))`…" }
+        case "read":
+            if let path = string("file_path") ?? string("path") { return "Reading \(fileName(path))…" }
+        case "edit", "multiedit", "notebookedit":
+            if let path = string("file_path") ?? string("notebook_path") ?? string("path") { return "Editing \(fileName(path))…" }
+        case "write":
+            if let path = string("file_path") ?? string("path") { return "Writing \(fileName(path))…" }
+        case "grep", "glob":
+            if let pattern = string("pattern") ?? string("query") { return "Searching for \(clipped(pattern, 50))…" }
+        case "agent", "task":
+            if let text = string("description") ?? string("prompt") { return "Subagent: \(clipped(text, 70))…" }
+            return "Running a subagent…"
+        case "webfetch":
+            if let url = string("url") { return "Fetching \(URL(string: url)?.host ?? clipped(url, 50))…" }
+        case "websearch":
+            if let query = string("query") { return "Searching the web for \(clipped(query, 50))…" }
+        case "todowrite":
+            return "Updating the task list…"
+        default:
+            break
+        }
+        let described = title(name: name, input: call.input)
+        // A shell-style call (Codex) already reads as its command; anything else is named by its tool.
+        return described == name ? "Running \(name)…" : "Running `\(clipped(described, 70))`…"
+    }
+
+    /// One short line about a tool's result: how it failed, how long it was, or its first line.
+    static func resultSummary(_ result: ChatMessage) -> String {
+        let line = firstLine(of: result.text)
+        let lines = result.text.split(whereSeparator: \.isNewline).count
+        if result.isError { return line.isEmpty ? "Failed" : "Failed · " + line }
+        if lines > 3 { return "\(lines) lines" }
+        return line
     }
 
     /// Pulls a string value out of JSON that was cut short and no longer parses.
@@ -1002,13 +1204,29 @@ private struct ChatTable: View {
 
 // MARK: - Inline text
 
+private final class ChatInlineBox {
+    let value: AttributedString
+    init(_ value: AttributedString) { self.value = value }
+}
+
 enum ChatInline {
     /// Emphasis, code spans and links come from `AttributedString`; anything it cannot parse
     /// falls back to the literal text rather than vanishing.
     static func attributed(_ content: String) -> AttributedString {
-        (try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+        // Parsed once per text: a redraw (every poll that brings news) does not parse each line again (GITKITTIE-202).
+        let key = content as NSString
+        if let hit = cache.object(forKey: key) { return hit.value }
+        let parsed = (try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(content)
+        cache.setObject(ChatInlineBox(parsed), forKey: key)
+        return parsed
     }
+
+    private static let cache: NSCache<NSString, ChatInlineBox> = {
+        let cache = NSCache<NSString, ChatInlineBox>()
+        cache.countLimit = 2000
+        return cache
+    }()
 
     static func plain(_ content: String) -> AttributedString { AttributedString(content) }
 }
@@ -1106,3 +1324,7 @@ private struct ChatSelectableText: UIViewRepresentable {
     }
 }
 #endif
+
+private extension String {
+    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+}

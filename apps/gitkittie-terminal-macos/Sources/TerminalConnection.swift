@@ -20,6 +20,11 @@ struct TerminalAttachmentRecovery {
 
 @MainActor
 @Observable final class TerminalConnection {
+    nonisolated static let takeInputOnTypingKey = "terminal.takeInputOnTyping"
+    /// Take input when the session is focused (opened, brought to the front, clicked or tapped),
+    /// also from another device that has it.
+    nonisolated static let takeInputOnFocusKey = "terminal.takeInputOnFocus"
+
     private(set) var controller: String?
     private(set) var youControl = false
     private(set) var restoreInput = false
@@ -27,6 +32,9 @@ struct TerminalAttachmentRecovery {
     private(set) var mayRestart = false
     private(set) var connected = false
     private(set) var wasConnected = false
+    /// The host ended this attachment because the session carries on as a new one (an account switch): retrying the
+    /// same session cannot work, the pane has to find its successor.
+    private(set) var replaced = false
     private(set) var problem: String?
     private(set) var hasViewport = false
     private(set) var screenCapture: Data?
@@ -36,6 +44,8 @@ struct TerminalAttachmentRecovery {
     @ObservationIgnored private var writer: Task<Bool, Never>?
     @ObservationIgnored private var livenessProbe: UUID?
     @ObservationIgnored private var revision = -1
+    @ObservationIgnored private var pendingTyping = Data()
+    @ObservationIgnored private var typingTimeout: Task<Void, Never>?
     /// Asks the rendering terminal whether its program accepts a bracketed paste; set by the renderer.
     @ObservationIgnored var acceptsBracketedPaste: (() -> Bool)?
     @ObservationIgnored private var columns = 80
@@ -49,8 +59,11 @@ struct TerminalAttachmentRecovery {
         let may_restart: Bool?
     }
 
+    /// The close reason the host gives when it ends attachments because the session continues as another one.
+    nonisolated static let replacedReason = "session-replaced"
+
     func run(host: TerminalHost, target: TerminalSession, requestInput: Bool = false) async {
-        let session = TerminalHTTP.client(for: host)
+        let session = TerminalHTTP.dedicatedClient(for: host)
         defer { if host.certificateSHA256 != nil { session.invalidateAndCancel() } }
         let stream: URLSessionWebSocketTask
         do {
@@ -61,6 +74,7 @@ struct TerminalAttachmentRecovery {
             return
         }
         if target.isNativeITerm { stream.maximumMessageSize = 16 * 1024 * 1024 }
+        cancelTypingHandoff()
         socket = stream
         revision = -1
         controller = nil
@@ -69,10 +83,12 @@ struct TerminalAttachmentRecovery {
         mayControl = false
         mayRestart = false
         problem = nil
+        replaced = false
         stream.resume()
         defer {
             stream.cancel(with: .goingAway, reason: nil)
             if socket === stream {
+                cancelTypingHandoff()
                 writer?.cancel()
                 writer = nil
                 socket = nil
@@ -110,6 +126,13 @@ struct TerminalAttachmentRecovery {
                         youControl = state.you_control
                         mayControl = state.may_control
                         mayRestart = state.may_restart ?? false
+                        if !mayControl {
+                            cancelTypingHandoff()
+                        } else if youControl, !pendingTyping.isEmpty {
+                            let queued = pendingTyping
+                            cancelTypingHandoff()
+                            type(queued)
+                        }
                         if firstState {
                             sendViewport()
                             if requestInput && state.may_control && state.name == nil {
@@ -121,7 +144,10 @@ struct TerminalAttachmentRecovery {
                 }
             }
         } catch {
-            if !Task.isCancelled, socket === stream, problem == nil {
+            if !Task.isCancelled, socket === stream, stream.closeCode == .goingAway,
+               stream.closeReason.map({ String(decoding: $0, as: UTF8.self) }) == Self.replacedReason {
+                replaced = true
+            } else if !Task.isCancelled, socket === stream, problem == nil {
                 problem = "Attachment ended. \(error.localizedDescription)"
             }
         }
@@ -135,11 +161,22 @@ struct TerminalAttachmentRecovery {
         }
     }
 
+    /// Set by the session view: takes a clicked link and returns true when it points at the session's own machine
+    /// (localhost) and so is the view's to open, as a preview.
+    @ObservationIgnored var openLocalLink: ((URL) -> Bool)?
+
     var signInURL: URL?
     var signInDeviceCode: String?
 
     func takeControl() { sendControl(["type": "take_control"]) }
+
+    /// The session was focused: take input unless it is already this device's or may not be.
+    func takeControlOnFocus() {
+        guard connected, mayControl, !youControl else { return }
+        takeControl()
+    }
     func releaseControl() {
+        cancelTypingHandoff()
         restoreInput = false
         sendControl(["type": "release_control"])
     }
@@ -180,11 +217,35 @@ struct TerminalAttachmentRecovery {
         sendControl(["type": "resize", "columns": columns, "rows": rows])
     }
 
-    func type(_ bytes: Data) {
-        guard youControl, !bytes.isEmpty else { return }
+    func type(_ bytes: Data, takeInputOnTyping: Bool = false) {
+        guard !bytes.isEmpty else { return }
+        guard youControl else {
+            if takeInputOnTyping && connected && mayControl { requestTypingHandoff(for: bytes) }
+            return
+        }
         for offset in stride(from: 0, to: bytes.count, by: 8192) {
             send(.data(bytes.subdata(in: offset..<min(offset + 8192, bytes.count))), requiresControl: true)
         }
+    }
+
+    private func requestTypingHandoff(for bytes: Data) {
+        let remaining = 8192 - pendingTyping.count
+        // Drop the buffer rather than send a partial key sequence or bracketed paste.
+        guard bytes.count <= remaining else { cancelTypingHandoff(); return }
+        pendingTyping.append(bytes)
+        guard typingTimeout == nil else { return }
+        takeControl()
+        typingTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) }
+            catch { return }
+            self?.cancelTypingHandoff()
+        }
+    }
+
+    func cancelTypingHandoff() {
+        typingTimeout?.cancel()
+        typingTimeout = nil
+        pendingTyping.removeAll(keepingCapacity: false)
     }
 
     private func sendControl(_ message: [String: Any], requiresControl: Bool = false) {

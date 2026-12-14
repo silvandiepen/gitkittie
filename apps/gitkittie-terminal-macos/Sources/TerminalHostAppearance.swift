@@ -150,7 +150,7 @@ struct DeviceStatsView: View {
             if let edit { Button("Edit Appearance", systemImage: "paintpalette", action: edit) }
             Button("Done") { dismiss() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         }
-        .frame(width: 430, height: 365)
+        .frame(width: 430, height: 440)
         #else
         NavigationStack {
             summary.mobileTerminalForm().navigationTitle("Device Stats").toolbar {
@@ -182,6 +182,7 @@ struct DeviceStatsView: View {
                     }
                 }
                 if let stats {
+                    versions(stats)
                     HStack(spacing: 12) {
                         Text("CPU load").foregroundStyle(.secondary)
                         Text(stats.load_one_minute, format: .number.precision(.fractionLength(2))).monospacedDigit()
@@ -209,6 +210,20 @@ struct DeviceStatsView: View {
             .padding(22)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    @ViewBuilder private func versions(_ stats: TerminalDeviceStats) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let reported = stats.terminal_host {
+                LabeledContent("Terminal host", value: reported.description)
+            } else {
+                LabeledContent("Terminal host", value: "No version reported")
+                Text(TerminalHostVersion.olderHostHint).font(.caption).foregroundStyle(.orange)
+            }
+            LabeledContent("This app", value: TerminalHostVersion.thisApp)
+        }
+        .font(.callout)
+        .textSelection(.enabled)
     }
 
     private func capacity(_ label: String, total: Int64, available: Int64) -> some View {

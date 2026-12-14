@@ -17,7 +17,10 @@ LAUNCH_PID = "GITKITTIE_CODEX_LAUNCH_PID"
 LAUNCH_STARTED = "GITKITTIE_CODEX_LAUNCH_STARTED"
 COMMON_EVENTS = ("SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionEnd")
 AGENT_EVENTS = {"codex": (*COMMON_EVENTS, "Interrupt"),
-                "claude": (*COMMON_EVENTS, "StopFailure", "PreToolUse", "PostToolUse")}
+                "claude": (*COMMON_EVENTS, "StopFailure", "PreToolUse", "PostToolUse", "PermissionRequest")}
+# Events whose absence means activity reporting is off. PermissionRequest only adds the exact command to a request
+# the host already reads from the screen, so a setup made before it existed still counts as on.
+OPTIONAL_EVENTS = {"claude": ("PermissionRequest",)}
 # Only calls to the Agent tool start subagents, so Claude's tool events are limited to it.
 HOOK_MATCHERS = {"claude": {"PreToolUse": "Agent", "PostToolUse": "Agent"}}
 AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
@@ -153,6 +156,12 @@ def call_data(task, model, parent, call):
     return data
 
 
+def hook_approval(event):
+    # Imported late: the validation lives with the rest of the approval code.
+    import agent_approval
+    return agent_approval.hook_request(event)
+
+
 def pre_agent_call(current, event):
     tool_input = event.get("tool_input")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
@@ -243,6 +252,19 @@ def update(current, event, process=None, *, agent="codex"):
     transcript = event.get("transcript_path")
     if agent == "claude" and isinstance(transcript, str) and transcript.startswith("/") and len(transcript) <= 1024:
         current["transcript"] = transcript
+    # Claude Code names its permission mode in every hook. It is as old as the event, so the screen wins when both exist.
+    mode = event.get("permission_mode")
+    if agent == "claude" and isinstance(mode, str) and re.fullmatch(r"[A-Za-z]{1,24}", mode):
+        current["permission_mode"] = mode
+    if agent == "claude" and kind == "PermissionRequest":
+        # What Claude Code is about to ask. Terminal uses it only while the same dialog is on the pane's screen.
+        request = hook_approval(event)
+        if request is None:
+            current.pop("approval", None)
+        else:
+            current["approval"] = {**request, "timestamp": int(time.time())}
+    elif kind in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "SessionStart"):
+        current.pop("approval", None)
     if kind == "UserPromptSubmit":
         current["state"] = "running"
         prompt = event.get("prompt")

@@ -26,10 +26,23 @@ extension View {
 }
 #endif
 
+extension View {
+    /// The surface of a plain sidebar row on iOS; a session row sets its own, so the selected one can take a tint.
+    @ViewBuilder func terminalRowSurface() -> some View {
+        #if os(iOS)
+        listRowBackground(MobileTerminalTheme.surface)
+        #else
+        self
+        #endif
+    }
+}
+
 @main
 struct GitKittieTerminalApp: App {
     #if os(macOS)
     @NSApplicationDelegateAdaptor(TerminalMacAppDelegate.self) private var appDelegate
+    #else
+    init() { TerminalNotifications.shared.activate() }
     #endif
 
     var body: some Scene {
@@ -37,10 +50,12 @@ struct GitKittieTerminalApp: App {
         WindowGroup {
             if #available(macOS 15, *) {
                 TerminalBrowser().environment(appDelegate.serverMode)
+                    .thinScrollers()
                     .containerBackground(TerminalChrome.chrome, for: .window)
                     .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
             } else {
                 TerminalBrowser().environment(appDelegate.serverMode)
+                    .thinScrollers()
                     .toolbarBackground(TerminalChrome.chrome, for: .windowToolbar)
             }
         }
@@ -138,7 +153,16 @@ private struct TerminalSessionNavigationKey: FocusedValueKey {
     typealias Value = (Int) -> Void
 }
 
+private struct TerminalPaletteKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 private extension FocusedValues {
+    var openTerminalPalette: (() -> Void)? {
+        get { self[TerminalPaletteKey.self] }
+        set { self[TerminalPaletteKey.self] = newValue }
+    }
+
     var navigateTerminalSessions: ((Int) -> Void)? {
         get { self[TerminalSessionNavigationKey.self] }
         set { self[TerminalSessionNavigationKey.self] = newValue }
@@ -148,11 +172,18 @@ private extension FocusedValues {
 private struct TerminalSessionCommands: Commands {
     static let autoInputKey = "terminal.autoInput"
     @FocusedValue(\.navigateTerminalSessions) private var navigate
+    @FocusedValue(\.openTerminalPalette) private var openPalette
     @AppStorage(TerminalTextSize.preferenceKey) private var fontSize = TerminalTextSize.standard
     @AppStorage(Self.autoInputKey) private var autoInput = true
+    @AppStorage(TerminalConnection.takeInputOnFocusKey) private var takeInputOnFocus = true
+    @AppStorage(TerminalConnection.takeInputOnTypingKey) private var takeInputOnTyping = false
 
     var body: some Commands {
         CommandMenu("Sessions") {
+            Button("Command Palette…") { openPalette?() }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(openPalette == nil)
+            Divider()
             Button("Previous Session") { navigate?(-1) }
                 .keyboardShortcut(.upArrow, modifiers: [.command, .option])
                 .disabled(navigate == nil)
@@ -160,6 +191,8 @@ private struct TerminalSessionCommands: Commands {
                 .keyboardShortcut(.downArrow, modifiers: [.command, .option])
                 .disabled(navigate == nil)
             Toggle("Take Input When Opening Sessions", isOn: $autoInput)
+            Toggle("Take Input When Focused", isOn: $takeInputOnFocus)
+            Toggle("Take Input When Typing", isOn: $takeInputOnTyping)
             Divider()
             Button("Make Terminal Text Larger") { fontSize = TerminalTextSize.clamped(fontSize + 1) }
                 .keyboardShortcut("=", modifiers: .command)
@@ -223,6 +256,7 @@ struct TerminalSheet<Content: View, SecondaryActions: View, PrimaryActions: View
             secondary
             primary
         }
+        .thinScrollers()
         #else
         NavigationStack {
             content
@@ -259,6 +293,23 @@ private struct HostViewState: Codable {
     var sessionClose: Bool?
     var sharedAppearance: TerminalHostAppearance?
     var mayEditAppearance: Bool?
+    var autoRestore: Bool?
+    var accountFallbacks: [String: TerminalAccountFallback]?
+    var mayEditHostSettings: Bool?
+    var unattendedRestart: TerminalUnattendedRestart?
+    /// Where this host puts session worktrees, and whether this device may use git in sessions.
+    var worktreeRoot: String?
+    var worktreeRootCustom: Bool?
+    var worktreeRootDefault: String?
+    var gitSessions: Bool?
+    /// This host can take part in moving a session to or from another host. Older hosts send none.
+    var sessionMove: Bool?
+    /// This host can switch a session to another account on demand, and this device may ask for it.
+    var accountSwitch: Bool?
+    /// The host stores the sidebar's folders and order for every paired device (nil on older hosts, where they stay on
+    /// this device), and whether this device may change them.
+    var sidebarShared: Bool?
+    var sidebarMayEdit: Bool?
 
     var canGroupByProject: Bool {
         sessions.count >= 6 && sessions.contains { $0.projectID != nil }
@@ -276,6 +327,13 @@ private struct HostViewState: Codable {
     func canAttach(to session: TerminalSession) -> Bool {
         lastSeen != nil && issue(for: session) == nil
     }
+
+    /// Whether a click on the session's row opens it. A host-wide problem (a refresh that failed, "Connecting to host…")
+    /// does not stop that: the pane then tries to attach and shows what is wrong. Only a problem of the
+    /// session's own source does.
+    func canOpen(_ session: TerminalSession) -> Bool {
+        socketErrors[session.socket] == nil
+    }
 }
 
 struct TerminalBrowser: View {
@@ -283,6 +341,13 @@ struct TerminalBrowser: View {
         let id = UUID()
         let host: TerminalHost
         let session: TerminalSession
+    }
+    /// A sidebar change made here that the host has not confirmed yet. It is applied again on top of whatever the host
+    /// has when another device got there first.
+    private struct PendingSidebarEdit {
+        let id = UUID()
+        let apply: (inout TerminalSidebarOrder) -> Void
+        var migration = false
     }
     private struct ProjectGroup: Hashable {
         let hostID: UUID
@@ -296,7 +361,13 @@ struct TerminalBrowser: View {
     @State private var states: [UUID: HostViewState] = [:]
     @State private var deviceStats: [UUID: TerminalDeviceStats] = [:]
     @State private var selection: SessionSelection?
+    /// The restore chain of the selected session. A session that continues on another account (or is restored) is a new
+    /// tmux session with a new id, so the selection follows the chain rather than the id.
+    @State private var selectionLineage: String?
+    @State private var followingReplacement = false
     @State private var requestedInput: SessionSelection?
+    /// A session whose mode panel was asked for from the sidebar; its pane opens the panel once.
+    @State private var modeRequest: SessionSelection?
     #if os(iOS)
     @State private var terminalDrafts: [SessionSelection: String] = [:]
     private enum SidebarReordering { case devices, sessions }
@@ -309,10 +380,19 @@ struct TerminalBrowser: View {
     @State private var starting: NewSessionDestinations?
     @State private var restartTarget: SessionTarget?
     @State private var renameTarget: SessionTarget?
+    @State private var accountTarget: SessionTarget?
+    @State private var moveTarget: SessionTarget?
+    @State private var movePreferred: UUID?
     @State private var closeTarget: SessionTarget?
+    @State private var folderEdit: TerminalFolderEdit?
     @State private var showingStats: TerminalHost?
     @State private var editingAppearance: TerminalHost?
     @State private var settingUpAgents: TerminalHost?
+    @State private var usage = TerminalUsageModel()
+    @State private var usageBar = TerminalUsageBarController()
+    @State private var showingUsage = false
+    @State private var showingCrews = false
+    @State private var afterUsage: (() -> Void)?
     @State private var editingWakeRelay: TerminalHost?
     private enum WakePhase: String {
         case requesting = "Contacting wake relay…"
@@ -320,15 +400,32 @@ struct TerminalBrowser: View {
     }
     @State private var wakingHosts: [UUID: WakePhase] = [:]
     @State private var wakeProblems: [UUID: String] = [:]
+    @State private var retryingHosts: Set<UUID> = []
+    @State private var connectionRetries: [UUID: Int] = [:]
+    @State private var restoringHosts: Set<UUID> = []
+    @State private var restoreProblems: [UUID: String] = [:]
     @State private var appearanceAfterStats: TerminalHost?
     @State private var preferredCompactColumn = NavigationSplitViewColumn.sidebar
     @State private var inventoryRevision: [UUID: Int] = [:]
     @State private var sessionLinkRequest: URL?
     @State private var sessionLinkWork: Task<Void, Never>?
     @State private var problem: String?
+    @State private var paletteRegistry = TerminalPaletteRegistry()
+    @State private var showingPalette = false
+    @State private var paletteRecents: [String] = []
+    /// Runs once the iOS palette sheet has gone, so the sheet a command opens is not presented over it.
+    @State private var afterPalette: (() -> Void)?
     #if os(iOS)
     @Environment(\.scenePhase) private var browserScenePhase
     #endif
+    /// Sessions whose pane is still attaching: their sidebar rows show a spinner.
+    @State private var connectingSessions: Set<SessionSelection> = []
+    /// Sessions being moved to another account right now; their rows show a spinner.
+    @State private var switchingAccounts: Set<SessionSelection> = []
+    /// The sidebar layout each host last confirmed, the edits not yet confirmed, and the hosts being written to.
+    @State private var sidebarBase: [UUID: TerminalRemoteSidebar] = [:]
+    @State private var sidebarPending: [UUID: [PendingSidebarEdit]] = [:]
+    @State private var sidebarFlushing: Set<UUID> = []
     #if os(macOS)
     @Environment(MacServerMode.self) private var serverMode
     @State private var sidebarVisibility: NavigationSplitViewVisibility = .automatic
@@ -337,7 +434,12 @@ struct TerminalBrowser: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draggedHost: UUID?
     @State private var draggedSession: TerminalSidebarSessionDrag?
+    @State private var draggedFolder: TerminalSidebarFolderDrag?
+    @State private var hoveredFolder: UUID?
+    @State private var hoveredHost: UUID?
+    @State private var hoveredProjectGroup: ProjectGroup?
     @State private var selectedInitialSession = false
+    @State private var hoveredSession: SessionSelection?
     @AppStorage("terminal.favoriteSessions") private var storedFavorites = Data()
     @AppStorage(TerminalStartupSettings.reopenKey) private var reopenLastSession = false
     @AppStorage("terminal.lastOpenedSession") private var lastOpenedSession = Data()
@@ -369,7 +471,59 @@ struct TerminalBrowser: View {
                                       loginTools: (state.loginTools ?? []).compactMap(TerminalLoginTool.init(rawValue:)),
                                       folderBrowser: state.folderBrowser == true, recentFolders: state.recentFolders ?? [],
                                       agents: state.agents ?? [],
-                                      agentSetup: agentSetupContext(for: host))
+                                      agentSetup: agentSetupContext(for: host),
+                                      worktrees: state.gitSessions == true && state.folderBrowser == true,
+                                      worktreeRoot: state.worktreeRoot)
+        }
+    }
+
+    /// Connected hosts that have agents installed, whose subscription usage is worth asking for.
+    /// Every Claude Code and Codex session on the hosts that answer: who can be in a crew (Crews panel).
+    private var crewAgents: [CrewAgent] {
+        hosts.flatMap { host -> [CrewAgent] in
+            guard let state = states[host.id], state.problem == nil else { return [] }
+            return state.sessions
+                .filter { CrewRole.tools.contains($0.agent_name ?? "") && !$0.isLogin && !$0.isNativeITerm && $0.job_id == nil }
+                .map { CrewAgent(host: host, session: $0) }
+        }
+    }
+
+    /// Give an agent a crew role (or take it out), telling the crew's master about the new line-up.
+    private func changeCrew(_ agent: CrewAgent, role: String?, board: String) async throws {
+        let agents = crewAgents
+        if role != nil, let conflict = CrewPlanner.conflict(for: agent, board: board, among: agents) {
+            throw TerminalHostError.detail(conflict)
+        }
+        // The target first: the host picks its handle (a second claude-pro is claude-pro-2), and the master and a
+        // replaced master then hear that handle.
+        var planned = CrewPlanner.instructions(for: agent, role: role, board: board, among: agents)
+        var index = 0
+        while index < planned.count {
+            let instruction = planned[index]
+            let reply = try await TerminalHTTP.changeCrew(instruction.agent.session, on: instruction.agent.host,
+                                                          change: instruction.change)
+            if index == 0, role != nil, let given = reply.session.agent_handle, given != agent.handle {
+                planned = [instruction] + CrewPlanner.instructions(for: agent, role: role, board: board, among: agents,
+                                                                   targetHandle: given).dropFirst()
+            }
+            index += 1
+            let hostID = instruction.agent.host.id
+            inventoryRevision[hostID, default: 0] += 1
+            if let index = states[hostID]?.sessions.firstIndex(where: { $0.stableIdentity == reply.session.stableIdentity }) {
+                var updated = reply.session
+                // The reply reflects the host's record; a session Terminal did not start keeps its role only here.
+                if updated.crew == nil, case .join(let crew) = instruction.change { updated.crew = crew }
+                if case .leave = instruction.change { updated.crew = nil }
+                states[hostID]?.sessions[index] = updated
+            }
+        }
+        saveInventory()
+    }
+
+    private var usageHosts: [TerminalHost] {
+        hosts.filter { host in
+            guard let state = states[host.id], state.problem == nil else { return false }
+            return !(state.agents ?? []).isEmpty
         }
     }
 
@@ -382,10 +536,63 @@ struct TerminalBrowser: View {
             return theirRevision != revision
         }.map(\.name)
         return AgentSetupContext(instructions: state?.agentInstructions, maySetup: state?.maySetupAgents == true,
-                                 differingHosts: differing) { agents in
+                                 differingHosts: differing,
+                                 autoRestore: state?.autoRestore == true,
+                                 mayEditHostSettings: state?.mayEditHostSettings == true,
+                                 unattendedRestart: state?.unattendedRestart,
+                                 worktreeRoot: state?.worktreeRoot, worktreeRootCustom: state?.worktreeRootCustom == true,
+                                 worktreeRootDefault: state?.worktreeRootDefault,
+                                 applyWorktreeRoot: { root, custom in
+            inventoryRevision[host.id, default: 0] += 1
+            states[host.id]?.worktreeRoot = root
+            states[host.id]?.worktreeRootCustom = custom
+            saveInventory()
+        },
+                                 applyAutoRestore: { enabled in
+            inventoryRevision[host.id, default: 0] += 1
+            states[host.id]?.autoRestore = enabled
+            saveInventory()
+        },
+                                 accountFallbacks: state?.accountFallbacks ?? [:],
+                                 applyAccountFallbacks: { settings in
+            inventoryRevision[host.id, default: 0] += 1
+            states[host.id]?.accountFallbacks = settings
+            saveInventory()
+        }) { agents in
             inventoryRevision[host.id, default: 0] += 1
             states[host.id]?.agents = agents
             saveInventory()
+        }
+    }
+
+    private func restoreAll(on host: TerminalHost) async {
+        guard !restoringHosts.contains(host.id) else { return }
+        restoringHosts.insert(host.id)
+        restoreProblems[host.id] = nil
+        defer { restoringHosts.remove(host.id) }
+        do {
+            let results = try await TerminalHTTP.restoreAll(on: host)
+            let failed = results.filter { $0.state != "created" }
+            if !failed.isEmpty {
+                restoreProblems[host.id] = failed.map { "\($0.name): \($0.message ?? "Could not be restored.")" }
+                    .joined(separator: "\n")
+            }
+        } catch {
+            restoreProblems[host.id] = "Restore All failed. \(error.localizedDescription)"
+        }
+        await refresh([host])
+    }
+
+    /// "New Folder…" for the only host, or a list of hosts to make it under.
+    @ViewBuilder private var newFolderAction: some View {
+        if hosts.count == 1, let host = hosts.first {
+            Button("New Folder…", systemImage: "folder.badge.plus") { folderEdit = TerminalFolderEdit(hostID: host.id) }
+        } else if hosts.count > 1 {
+            Menu("New Folder", systemImage: "folder.badge.plus") {
+                ForEach(hosts) { host in
+                    Button(host.name, systemImage: host.displayIcon) { folderEdit = TerminalFolderEdit(hostID: host.id) }
+                }
+            }
         }
     }
 
@@ -444,7 +651,7 @@ struct TerminalBrowser: View {
         let deviceOrder = devices.map(\.id)
         ForEach(devices) { host in
             #if os(macOS)
-            hostHeader(host, canReorder: deviceOrder.count > 1)
+            hostHeader(host, canReorder: deviceOrder.count > 1, isFirst: host.id == deviceOrder.first)
                 .selectionDisabled()
                 .modifier(TerminalSidebarDrop(type: TerminalSidebarSessionDrag.deviceType,
                                               edge: insertionEdge(draggedHost, onto: host.id, in: deviceOrder)) {
@@ -458,7 +665,7 @@ struct TerminalBrowser: View {
             #else
             Section {
                 if !collapsed.contains(host.id) {
-                    rows(for: host).listRowBackground(MobileTerminalTheme.surface)
+                    rows(for: host)
                 }
             } header: {
                 hostHeader(host)
@@ -467,49 +674,60 @@ struct TerminalBrowser: View {
         }
     }
 
-    private func hostHeader(_ host: TerminalHost, canReorder: Bool = false) -> some View {
+    private func hostHeader(_ host: TerminalHost, canReorder: Bool = false, isFirst: Bool = false) -> some View {
         HStack(spacing: 8) {
             Button {
                 if collapsed.remove(host.id) == nil { collapsed.insert(host.id) }
             } label: {
+                #if os(macOS)
+                TerminalSidebarHostTitle(name: host.name, icon: host.displayIcon, color: host.displayColor,
+                                         collapsed: collapsed.contains(host.id))
+                #else
                 HStack(spacing: 9) {
                     Image(systemName: host.displayIcon).foregroundStyle(host.displayColor)
                     Text(host.name)
                         .lineLimit(1)
-                        #if os(macOS)
-                        .foregroundStyle(.secondary)
-                        .truncationMode(.middle)
-                        #else
                         .foregroundStyle(.primary)
-                        #endif
-                    #if os(macOS)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(collapsed.contains(host.id) ? -90 : 0))
-                    #else
                     Image(systemName: collapsed.contains(host.id) ? "chevron.right" : "chevron.down")
                         .font(.caption2).foregroundStyle(.secondary)
-                    #endif
                 }
-                #if os(macOS)
-                .font(.callout)
-                #else
                 .font(.subheadline.weight(.semibold))
-                #endif
                 .textCase(nil)
                 .contentShape(Rectangle())
+                #endif
             }
+            .accessibilityAddTraits(.isHeader)
             .contextMenu { hostActions(for: host) }
             #if os(macOS)
             .modifier(TerminalSidebarDrag(type: TerminalSidebarSessionDrag.deviceType, item: host.id,
                                           title: host.name, icon: host.displayIcon, tint: host.displayColor, enabled: canReorder) {
                 draggedHost = host.id
             })
+            .modifier(TerminalHostSessionDrop { source in
+                removeFromFolder(source, on: host)
+                draggedSession = nil
+            })
             #endif
             #if os(iOS)
             Spacer()
             #endif
+            if retryingHosts.contains(host.id) {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Retrying \(host.name)")
+            } else if let state = states[host.id], state.problem != nil || !state.socketErrors.isEmpty {
+                Button {
+                    Task { await retryConnection(to: host) }
+                } label: {
+                    Image(systemName: "arrow.clockwise.circle")
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+                .disabled(wakingHosts[host.id] != nil)
+                .accessibilityLabel("Retry Connection to \(host.name)")
+                .accessibilityIdentifier("terminal-retry-host")
+                .help("Retry Connection")
+            }
             Menu {
                 hostActions(for: host)
             } label: {
@@ -520,11 +738,21 @@ struct TerminalBrowser: View {
             #if os(macOS)
             .menuIndicator(.hidden)
             .fixedSize()
+            // The actions button shows while the pointer is on the host; it stays reachable to VoiceOver and the keyboard.
+            .opacity(hoveredHost == host.id ? 1 : 0)
             #endif
         }
         .buttonStyle(.plain)
         #if os(macOS)
-        .padding(.vertical, 3)
+        .padding(.leading, TerminalSidebarMetrics.base)
+        .padding(.top, isFirst ? 2 : TerminalSidebarMetrics.hostGap)
+        .padding(.bottom, 2)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { hoveredHost = host.id }
+            else if hoveredHost == host.id { hoveredHost = nil }
+        }
+        .animation(.easeOut(duration: 0.12), value: hoveredHost == host.id)
         #endif
     }
 
@@ -534,6 +762,13 @@ struct TerminalBrowser: View {
                 starting = NewSessionDestinations(choices: destinations, preferredHost: host.id)
             }
         }
+        Button("New Folder…", systemImage: "folder.badge.plus") {
+            folderEdit = TerminalFolderEdit(hostID: host.id)
+        }
+        Button("Retry Connection", systemImage: "arrow.clockwise") {
+            Task { await retryConnection(to: host) }
+        }
+        .disabled(retryingHosts.contains(host.id) || wakingHosts[host.id] != nil)
         Button("Device Stats", systemImage: "gauge.with.dots.needle.33percent") { showingStats = host }
         if canEditAppearance(host) {
             Button("Edit Host Appearance", systemImage: "paintpalette") { editingAppearance = host }
@@ -549,7 +784,7 @@ struct TerminalBrowser: View {
         if !host.isLocal {
             if host.wakeRelayURL != nil, states[host.id]?.problem != nil {
                 Button("Wake Host", systemImage: "bolt") { Task { await wake(host) } }
-                    .disabled(wakingHosts[host.id] != nil)
+                    .disabled(wakingHosts[host.id] != nil || retryingHosts.contains(host.id))
             }
             Button("Wake Relay Settings", systemImage: "bolt.horizontal.circle") { editingWakeRelay = host }
         }
@@ -557,9 +792,17 @@ struct TerminalBrowser: View {
     }
 
     @ViewBuilder private func recoveryMenu(_ title: String, sessions: [RecoverableTerminalSession],
-                                           host: TerminalHost, projects: [TerminalProject]) -> some View {
+                                           host: TerminalHost, projects: [TerminalProject],
+                                           offersRestoreAll: Bool = false) -> some View {
         if !sessions.isEmpty {
             Menu(title, systemImage: "clock.arrow.circlepath") {
+                if offersRestoreAll && sessions.count > 1 {
+                    Button("Restore All", systemImage: "arrow.clockwise.circle") {
+                        Task { await restoreAll(on: host) }
+                    }
+                    .disabled(restoringHosts.contains(host.id))
+                    Divider()
+                }
                 ForEach(sessions) { source in
                     Button {
                         starting = NewSessionDestinations(choices: [
@@ -586,12 +829,56 @@ struct TerminalBrowser: View {
                         reachable: state.canAttach(to: target), availabilityIssue: state.issue(for: target),
                         imageUploads: state.imageUploads == true,
                         lastConfirmedAt: state.sourceLastSeen?[target.socket],
+                        connectionRetry: connectionRetries[host.id, default: 0],
                         requestInitialInput: selection == requestedInput,
+                        connecting: { isConnecting in
+                            if isConnecting { connectingSessions.insert(selection) }
+                            else { connectingSessions.remove(selection) }
+                        },
                         resolveParent: parentLink, taskLink: taskLink(for: target, on: host), detach: detachSelection,
                         renameSession: canRename(target, in: state) ? {
                             renameTarget = SessionTarget(host: host, session: target)
                         } : nil,
-                        showRestart: { restartTarget = SessionTarget(host: host, session: target) })
+                        agentOptions: target.agentActivity?.name.flatMap { name in
+                            state.agents?.first { $0.id == name.rawValue }
+                        },
+                        modeChanged: { updated in
+                            if let index = states[host.id]?.sessions.firstIndex(where: { $0.stableIdentity == updated.stableIdentity }) {
+                                states[host.id]?.sessions[index].agent_permission = updated.agent_permission
+                                states[host.id]?.sessions[index].agent_permission_source = updated.agent_permission_source
+                                states[host.id]?.sessions[index].agent_model = updated.agent_model
+                                states[host.id]?.sessions[index].agent_model_label = updated.agent_model_label
+                                states[host.id]?.sessions[index].pending_approval = updated.pending_approval
+                                states[host.id]?.sessions[index].pending_questions = updated.pending_questions
+                                saveInventory()
+                            }
+                        },
+                        requestModePanel: selection == modeRequest,
+                        modePanelShown: { modeRequest = nil },
+                        showRestart: { restartTarget = SessionTarget(host: host, session: target) },
+                        continueOnAccount: canContinueOnAccount(target, in: state) ? {
+                            accountTarget = SessionTarget(host: host, session: target)
+                        } : nil,
+                        limitAnswered: { answer in applyLimitAnswer(answer, to: target, on: host) },
+                        sessionReplaced: { followReplacement(on: host) },
+                        accountChoices: target.offersAccountSwitch(hostSupports: state.accountSwitch == true,
+                                                                   reachable: state.canAttach(to: target))
+                            ? usage.reports[host.id] ?? [] : nil,
+                        accountSwitching: switchingAccounts.contains(selection),
+                        switchAccount: { account in switchAccount(target, on: host, to: account) },
+                        cancelAccountSwitch: { cancelQueuedSwitch(target, on: host) },
+                        moveSession: canMove(target, from: host, in: state) ? {
+                            movePreferred = nil
+                            moveTarget = SessionTarget(host: host, session: target)
+                        } : nil,
+                        git: state.gitSessions == true && target.branch != nil && !target.isLogin && target.job_id == nil
+                            && !target.isNativeITerm ? SessionGit(canRemoveWorktree: state.sessionClose == true) {
+                            states[host.id]?.sessions.removeAll { $0.stableIdentity == target.stableIdentity }
+                            inventoryRevision[host.id, default: 0] += 1
+                            detachSelection()
+                            saveInventory()
+                            Task { await refresh([host]) }
+                        } : nil)
                 .id(selection)
                 #if os(iOS)
                 .environment(\.terminalDraft, Binding(
@@ -601,9 +888,14 @@ struct TerminalBrowser: View {
                 #endif
         } else {
             VStack(spacing: 0) {
-                ContentUnavailableView("Choose a Session", systemImage: "terminal",
-                                       description: Text("Open a running terminal from the sidebar."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if followingReplacement {
+                    ProgressView("Continuing the session…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView("Choose a Session", systemImage: "terminal",
+                                           description: Text("Open a running terminal from the sidebar."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
     }
@@ -633,6 +925,7 @@ struct TerminalBrowser: View {
             .navigationTitle("Terminal")
             .navigationBarTitleDisplayMode(.inline)
             .navigationSplitViewColumnWidth(min: 220, ideal: 268)
+            .safeAreaInset(edge: .bottom, spacing: 0) { sidebarBar }
             .toolbar {
                 if sidebarReordering != nil {
                     ToolbarItem {
@@ -647,6 +940,10 @@ struct TerminalBrowser: View {
                                 .disabled(!states.values.contains { $0.sessions.count >= 2 })
                         }
                     }
+                }
+                ToolbarItem {
+                    Button("Command Palette", systemImage: "magnifyingglass", action: togglePalette)
+                        .accessibilityIdentifier("terminal-palette-button")
                 }
                 if states.values.contains(where: \.canGroupByProject) {
                     ToolbarItem {
@@ -674,6 +971,7 @@ struct TerminalBrowser: View {
                                 starting = NewSessionDestinations(choices: destinations)
                             }
                             signInAction
+                            newFolderAction
                             Button("Add Host", systemImage: "desktopcomputer") { adding = true }
                         } label: {
                             Image(systemName: "plus")
@@ -689,20 +987,11 @@ struct TerminalBrowser: View {
         .tint(MobileTerminalTheme.accent)
     }
     #else
-    private var macSelection: Binding<SessionSelection?> {
-        Binding(get: { selection }, set: { target in
-            guard let target, target != selection,
-                  let host = hosts.first(where: { $0.id == target.hostID }),
-                  let state = states[host.id],
-                  let session = state.sessions.first(where: { SessionSelection(hostID: host.id, session: $0) == target }),
-                  state.canAttach(to: session) else { return }
-            select(session, on: host)
-        })
-    }
-
     private var macWorkspace: some View {
         NavigationSplitView(columnVisibility: $sidebarVisibility) {
-            List(selection: macSelection) {
+            // Rows are buttons that select themselves (see `sessionRow`), so the list keeps no selection of its own: its grey
+            // highlight and its click handling are what made rows ignore clicks.
+            List {
                 Section {
                     Button {
                         showingFavorites = false
@@ -746,7 +1035,7 @@ struct TerminalBrowser: View {
             .scrollContentBackground(.hidden)
             .background(Theme.sidebar.ignoresSafeArea())
             .navigationSplitViewColumnWidth(min: 200, ideal: 240)
-            .safeAreaInset(edge: .bottom, spacing: 0) { macSidebarFooter }
+            .safeAreaInset(edge: .bottom, spacing: 0) { sidebarBar }
             .toolbar(removing: .sidebarToggle)
             .toolbar {
                 ToolbarItem(placement: .automatic) {
@@ -779,49 +1068,6 @@ struct TerminalBrowser: View {
         .frame(minWidth: 780, minHeight: 500)
     }
 
-    private var macSidebarFooter: some View {
-        HStack {
-            Menu {
-                if !destinations.isEmpty {
-                    Button("New Session", systemImage: "terminal") {
-                        starting = NewSessionDestinations(choices: destinations)
-                    }
-                    signInAction
-                }
-                Button("Add Host", systemImage: "desktopcomputer") { adding = true }
-                if states.values.contains(where: \.canGroupByProject) {
-                    Button(groupByProject ? "Show Flat List" : "Group by Project",
-                           systemImage: "folder") { groupByProject.toggle() }
-                }
-                if let recentRestart {
-                    Button("Last Restart", systemImage: "clock.arrow.circlepath") { restartTarget = recentRestart }
-                }
-            } label: {
-                Label(destinations.isEmpty ? "Add Host" : "New Session", systemImage: "plus").font(.callout)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityIdentifier("terminal-add-menu")
-
-            Spacer()
-
-            Button {
-                showingServerMode = true
-            } label: {
-                Image(systemName: "server.rack").font(.callout)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Server Mode")
-            .accessibilityIdentifier("terminal-server-mode")
-            .help("Server Mode")
-        }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Theme.sidebar)
-    }
-
     private func favoriteKey(_ target: TerminalSession, on host: TerminalHost) -> [String] {
         [host.id.uuidString, target.socket, target.id, target.generation]
     }
@@ -837,19 +1083,147 @@ struct TerminalBrowser: View {
     }
     #endif
 
-    var body: some View {
+    /// The floating bar over the foot of the sidebar: usage gauges, the menu of ways to add things, device stats.
+    @ViewBuilder private var sidebarBar: some View {
+        if usageBar.placement == .docked { usageBarView(docked: true) }
+    }
+
+    /// The bar's content, docked at the foot of the sidebar or inside the notch's panel.
+    private func usageBarView(docked: Bool) -> some View {
+        #if os(macOS)
+        // One compact row: the add menu, the usage at a glance (the full per-account view is the usage panel behind it), then
+        // Stats and Server Mode as icons.
+        TerminalFloatingBar {
+            HStack(spacing: 8) {
+                addMenu
+                Spacer(minLength: 0)
+                TerminalUsageSummary(model: usage, hosts: usageHosts, open: { usageBar.expanded = false; showingUsage = true },
+                                     controller: usageBar)
+                statsLink
+                Button {
+                    showingServerMode = true
+                } label: {
+                    Image(systemName: "server.rack").font(.callout)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Server Mode")
+                .accessibilityIdentifier("terminal-server-mode")
+                .help("Server Mode")
+            }
+            .foregroundStyle(.secondary)
+        }
+        #else
+        TerminalFloatingBar(controller: docked ? usageBar : nil) {
+            TerminalUsageGauges(model: usage, hosts: usageHosts) { usageBar.expanded = false; showingUsage = true }
+            HStack(spacing: 14) {
+                addMenu
+                Spacer(minLength: 0)
+                statsLink
+            }
+            .foregroundStyle(.secondary)
+        }
+        #endif
+    }
+
+    private var addMenu: some View {
+        Menu {
+            if !destinations.isEmpty {
+                Button("New Session", systemImage: "terminal") {
+                    starting = NewSessionDestinations(choices: destinations)
+                }
+                signInAction
+            }
+            newFolderAction
+            Button("Add Host", systemImage: "desktopcomputer") { adding = true }
+            if states.values.contains(where: \.canGroupByProject) {
+                Button(groupByProject ? "Show Flat List" : "Group by Project",
+                       systemImage: "folder") { groupByProject.toggle() }
+            }
+            if let recentRestart {
+                Button("Last Restart", systemImage: "clock.arrow.circlepath") { restartTarget = recentRestart }
+            }
+        } label: {
+            Label(destinations.isEmpty ? "Add Host" : "New", systemImage: "plus.circle.fill")
+                .font(.callout.weight(.semibold))
+                #if os(macOS)
+                .foregroundStyle(.primary)
+                #endif
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .accessibilityIdentifier("terminal-add-menu")
+        #else
+        .accessibilityIdentifier("terminal-sidebar-menu")
+        #endif
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("New session, sign in to a tool, add a host and more")
+        .accessibilityLabel(destinations.isEmpty ? "Add Host" : "New Session and More")
+    }
+
+    /// A link to the Device Stats of the host of the open session, or of the only host; a menu with several.
+    @ViewBuilder private var statsLink: some View {
+        let connected = hosts.filter { states[$0.id]?.problem == nil }
+        let current = connected.first { $0.id == selection?.hostID } ?? (connected.count == 1 ? connected.first : nil)
+        if let current {
+            Button { showingStats = current } label: {
+                Label("Stats", systemImage: "gauge.with.dots.needle.33percent").font(.callout)
+                    #if os(macOS)
+                    .labelStyle(.iconOnly)
+                    #endif
+            }
+            .buttonStyle(.plain)
+            .help("Device Stats for \(current.name)")
+            .accessibilityLabel("Device Stats for \(current.name)")
+            .accessibilityIdentifier("terminal-device-stats")
+        } else if connected.count > 1 {
+            Menu {
+                ForEach(connected) { host in
+                    Button(host.name, systemImage: host.displayIcon) { showingStats = host }
+                }
+            } label: {
+                Label("Stats", systemImage: "gauge.with.dots.needle.33percent").font(.callout)
+                    #if os(macOS)
+                    .labelStyle(.iconOnly)
+                    #endif
+            }
+            .menuIndicator(.hidden)
+            .fixedSize()
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            #endif
+            .accessibilityLabel("Device Stats")
+            .accessibilityIdentifier("terminal-device-stats")
+        }
+    }
+
+    /// The workspace with its overlays and window-level state; `body` adds the sheets. Two parts, so each type-checks.
+    private var frame: some View {
         #if os(macOS)
         let workspace = macWorkspace
         #else
         let workspace = mobileWorkspace
         #endif
-        workspace
+        return workspace
+        .overlay {
+            TerminalUsageBarLayer(controller: usageBar, model: usage, hosts: usageHosts,
+                                  needsApproval: states.values.contains { $0.sessions.contains { $0.pending_approval != nil } }) {
+                usageBarView(docked: false)
+            }
+        }
+        .onChange(of: showingUsage || starting != nil || adding) { _, presented in
+            if presented { usageBar.expanded = false }
+        }
         .preferredColorScheme(.dark)
+        .modifier(TerminalPalettePresenter(showing: $showingPalette, afterDismiss: $afterPalette,
+                                           registry: paletteRegistry, recents: paletteRecents,
+                                           commands: { paletteCommands }, run: runPalette, toggle: togglePalette))
         .onChange(of: selection) { _, selected in
             if selected != requestedInput { requestedInput = nil }
         }
         #if os(macOS)
         .focusedSceneValue(\.navigateTerminalSessions, navigateSessions)
+        .focusedSceneValue(\.openTerminalPalette, togglePalette)
         .sheet(isPresented: $showingServerMode) {
             MacServerModeView(server: serverMode)
         }
@@ -865,6 +1239,10 @@ struct TerminalBrowser: View {
             }
         }
         #endif
+    }
+
+    var body: some View {
+        frame
         .sheet(isPresented: $adding) { AddTerminalHost { host, token in try add(host, token: token) } }
         .sheet(item: $showingStats, onDismiss: {
             editingAppearance = appearanceAfterStats
@@ -893,15 +1271,51 @@ struct TerminalBrowser: View {
         .sheet(item: $settingUpAgents) { host in
             AgentSetupView(host: host, agents: states[host.id]?.agents ?? [], context: agentSetupContext(for: host))
         }
+        .sheet(isPresented: $showingUsage, onDismiss: {
+            afterUsage?()
+            afterUsage = nil
+        }) {
+            TerminalUsagePanel(model: usage, hosts: usageHosts,
+                               maySetUp: { states[$0.id]?.maySetupAgents == true },
+                               setupSheet: { host in
+                AnyView(AgentSetupView(host: host, agents: states[host.id]?.agents ?? [],
+                                       context: agentSetupContext(for: host)))
+            },
+                               signIn: {
+                afterUsage = {
+                    let supported = destinations.filter { !$0.loginTools.isEmpty }
+                    if !supported.isEmpty { starting = NewSessionDestinations(choices: supported, signIn: true) }
+                }
+            },
+                               startSession: { host, agent, account in
+                afterUsage = {
+                    let startable = destinations
+                    if !startable.isEmpty {
+                        starting = NewSessionDestinations(choices: startable, preferredHost: host.id,
+                                                          preset: AgentLaunch(tool: agent, account: account))
+                    }
+                }
+            })
+        }
         .sheet(item: $starting) { menu in
             NewTerminalSession(destinations: menu.choices, preferredHost: menu.preferredHost,
-                               recovery: menu.recovery, signIn: menu.signIn,
+                               recovery: menu.recovery, signIn: menu.signIn, preset: menu.preset,
                                openExisting: openExistingSession) { host, session in
                 if let source = menu.recovery {
                     states[host.id]?.recoverable?.removeAll { $0.id == source.id }
                 }
                 didCreate(host, session)
             }
+        }
+        .sheet(item: $folderEdit) { edit in
+            TerminalFolderNameSheet(edit: edit, shared: states[edit.hostID]?.sidebarShared == true) { name in
+                saveFolder(edit, name: String(name.prefix(80)))
+            }
+        }
+        .sheet(isPresented: $showingCrews) {
+            TerminalCrewsPanel(agents: crewAgents,
+                               change: { agent, role, board in try await changeCrew(agent, role: role, board: board) },
+                               open: { agent in select(agent.session, on: agent.host) })
         }
         .sheet(item: $renameTarget) { target in
             RenameTerminalSession(host: target.host, session: target.session) { updated in
@@ -911,6 +1325,25 @@ struct TerminalBrowser: View {
                     saveInventory()
                 }
             }
+        }
+        .sheet(item: $accountTarget) { target in
+            ContinueOnAccountView(host: target.host, session: target.session,
+                                  accounts: claudeAccounts(in: states[target.host.id])) { replacement in
+                states[target.host.id]?.sessions.removeAll { $0.stableIdentity == target.session.stableIdentity }
+                didCreate(target.host, replacement)
+            }
+        }
+        .sheet(item: $moveTarget) { target in
+            MoveSessionView(session: target.session, source: target.host,
+                            targets: moveTargets(for: target.session, from: target.host), preferred: movePreferred,
+                            moved: { replacement, destination, movedTo in
+                if let index = states[target.host.id]?.sessions.firstIndex(where: { $0.stableIdentity == target.session.stableIdentity }) {
+                    states[target.host.id]?.sessions[index].moved_to = movedTo
+                }
+                didCreate(destination, replacement)
+            }, endSource: { removeWorktree, force in
+                await endMovedSource(target, removeWorktree: removeWorktree, force: force)
+            })
         }
         .sheet(item: $restartTarget) { target in
             RestartPaneView(host: target.host, terminal: target.session) { replacement in
@@ -941,11 +1374,19 @@ struct TerminalBrowser: View {
         #if os(macOS)
         .onChange(of: TerminalNotifications.shared.pendingOpen, initial: true) { _, _ in openNotificationTarget() }
         #endif
+        .onChange(of: TerminalNotifications.shared.pendingAnswer, initial: true) { _, _ in answerNotificationRequest() }
+        .onChange(of: TerminalNotifications.shared.pendingLimit, initial: true) { _, _ in answerLimitRequest() }
         .task(id: stored) {
             restoreInventory()
             while !Task.isCancelled {
                 await refresh(hosts)
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            }
+        }
+        .task(id: usageHosts.map(\.id)) {
+            while !Task.isCancelled {
+                await usage.refresh(usageHosts)
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
         #if os(iOS)
@@ -989,6 +1430,50 @@ struct TerminalBrowser: View {
         }
         #endif
         return nil
+    }
+
+    /// Carries out an Approve or Decline tapped on a notification once the host's live inventory is known. A failure
+    /// is never silent: it becomes a notification of its own with the reason.
+    @MainActor private func answerNotificationRequest() {
+        let notifications = TerminalNotifications.shared
+        guard let request = notifications.pendingAnswer else { return }
+        guard let host = hosts.first(where: { $0.id == request.hostID }) else {
+            notifications.pendingAnswer = nil
+            notifications.postAnswerFailure("This host is no longer paired.", sessionName: "Terminal", hostName: "",
+                                            hostID: request.hostID, identity: request.identity)
+            return
+        }
+        guard let state = states[host.id], state.problem == nil else { return }
+        notifications.pendingAnswer = nil
+        guard let session = state.sessions.first(where: { $0.stableIdentity == request.identity }) else {
+            notifications.postAnswerFailure("The session is no longer available.", sessionName: "Terminal",
+                                            hostName: host.name, hostID: host.id, identity: request.identity)
+            return
+        }
+        Task { @MainActor in
+            @MainActor func fail(_ reason: String) {
+                notifications.postAnswerFailure(reason, sessionName: session.name, hostName: host.name,
+                                                hostID: host.id, identity: session.stableIdentity)
+            }
+            guard state.canAttach(to: session) else { return fail("The session can’t be reached.") }
+            guard let approval = session.pending_approval, approval.id == request.approvalID else {
+                return fail("The request is no longer open.")
+            }
+            guard let choice = request.approve ? approval.allow : approval.deny else {
+                return fail("This request doesn’t offer that choice.")
+            }
+            do {
+                let updated = try await TerminalApprovalResponder.answer(session, on: host, approvalID: approval.id,
+                                                                         choice: choice.id)
+                if let index = states[host.id]?.sessions.firstIndex(where: { $0.stableIdentity == updated.stableIdentity }) {
+                    states[host.id]?.sessions[index].pending_approval = updated.pending_approval
+                    states[host.id]?.sessions[index].pending_questions = updated.pending_questions
+                }
+                notifications.clearApproval(hostID: host.id, identity: session.stableIdentity)
+            } catch {
+                fail(error.localizedDescription)
+            }
+        }
     }
 
     #if os(macOS)
@@ -1074,9 +1559,23 @@ struct TerminalBrowser: View {
     @ViewBuilder private func allRows(for host: TerminalHost) -> some View {
         if let state = states[host.id] {
             sessionRows(on: host, state: state)
+            hostRows(for: host, state: state)
+        } else {
+            ProgressView().controlSize(.small).terminalRowSurface()
+        }
+    }
+
+    @ViewBuilder private func hostRows(for host: TerminalHost, state: HostViewState) -> some View {
+        Group {
+            if restoringHosts.contains(host.id) {
+                ProgressView("Restoring sessions…").controlSize(.small)
+            }
+            if let restoreIssue = restoreProblems[host.id] {
+                Text(restoreIssue).font(.caption).foregroundStyle(.orange)
+            }
             if let issue = state.problem {
                 availabilityRow(issue, lastSeen: state.lastSeen)
-                if host.wakeRelayURL != nil {
+                if host.wakeRelayURL != nil, !host.isLocal {
                     if let phase = wakingHosts[host.id] {
                         ProgressView(phase.rawValue).controlSize(.small)
                     } else {
@@ -1084,18 +1583,14 @@ struct TerminalBrowser: View {
                             Task { await wake(host) }
                         }
                         .buttonStyle(.borderless)
+                        .disabled(retryingHosts.contains(host.id))
                     }
                     if let wakeIssue = wakeProblems[host.id] {
                         Text(wakeIssue).font(.caption).foregroundStyle(.orange)
                     }
                 }
                 #if os(macOS)
-                if MacServerMode.manages(host), serverMode.problem != nil {
-                    Button("Retry Local Service", systemImage: "arrow.clockwise") {
-                        Task { await serverMode.restore() }
-                    }
-                    .buttonStyle(.borderless)
-                } else if state.needsKeychainAccess == true {
+                if state.needsKeychainAccess == true {
                     Button("Allow Keychain Access", systemImage: "key") {
                         Task { await recoverKeychainAccess(on: host) }
                     }
@@ -1112,7 +1607,8 @@ struct TerminalBrowser: View {
                 let recoverable = state.recoverable ?? []
                 let interrupted = recoverable.filter { $0.interrupted_by_reboot == true }
                 if let projects = state.projects, !interrupted.isEmpty {
-                    recoveryMenu("Restore Previous Sessions", sessions: interrupted, host: host, projects: projects)
+                    recoveryMenu("Restore Previous Sessions", sessions: interrupted, host: host, projects: projects,
+                                 offersRestoreAll: true)
                         .buttonStyle(.borderless)
                 } else if state.sessions.isEmpty {
                     if let projects = state.projects, !recoverable.isEmpty {
@@ -1123,46 +1619,174 @@ struct TerminalBrowser: View {
                     }
                 }
             }
-        } else {
-            ProgressView().controlSize(.small)
+        }
+        .terminalRowSurface()
+    }
+
+    /// One top-level entry of a host's sidebar: a folder with its sessions, or a session in none.
+    private enum SidebarItem: Identifiable {
+        case folder(TerminalSidebarFolder, [TerminalSession])
+        case session(TerminalSession)
+
+        var id: [String] {
+            switch self {
+            case .folder(let folder, _): folder.token
+            case .session(let session): session.stableIdentity
+            }
         }
     }
 
+    private struct FolderEntry {
+        let folder: TerminalSidebarFolder
+        let sessions: [TerminalSession]
+    }
+
+    private struct HostLayout {
+        var items: [SidebarItem] = []
+        var folders: [FolderEntry] = []
+        var ungrouped: [TerminalSession] = []
+        /// Every folder and session of the host as one list, in saved order.
+        var arrangement: [[String]] = []
+    }
+
+    private func hostLayout(on host: TerminalHost, state: HostViewState) -> HostLayout {
+        let order = sidebarOrder
+        let all = order.orderedSessions(state.sessions, on: host.id)
+        var layout = HostLayout(arrangement: order.arrangement(of: all, on: host.id))
+        let byID = Dictionary(all.map { ($0.stableIdentity, $0) }, uniquingKeysWith: { first, _ in first })
+        let folders = Dictionary(order.folders(on: host.id).map { ($0.token, $0) }, uniquingKeysWith: { first, _ in first })
+        var members: [UUID: [TerminalSession]] = [:]
+        for token in layout.arrangement {
+            guard let session = byID[token] else { continue }
+            if let folder = order.folder(of: session, on: host.id) { members[folder, default: []].append(session) }
+            else { layout.ungrouped.append(session) }
+        }
+        for token in layout.arrangement {
+            if let folder = folders[token] {
+                let sessions = members[folder.id, default: []]
+                layout.folders.append(FolderEntry(folder: folder, sessions: sessions))
+                layout.items.append(.folder(folder, sessions))
+            } else if let session = byID[token], order.folder(of: session, on: host.id) == nil {
+                layout.items.append(.session(session))
+            }
+        }
+        return layout
+    }
+
     @ViewBuilder private func sessionRows(on host: TerminalHost, state: HostViewState) -> some View {
-        let sessions = orderedSessions(on: host, state: state)
-        if groupByProject && state.canGroupByProject {
+        let layout = hostLayout(on: host, state: state)
+        let byProject = groupByProject && state.canGroupByProject
+        #if os(iOS)
+        if sidebarReordering == .sessions && !layout.folders.isEmpty && !byProject {
+            // Folders and ungrouped sessions are reordered as one list; what is inside a folder keeps its order.
+            ForEach(layout.items) { item in
+                switch item {
+                case .folder(let folder, let sessions):
+                    Label(folder.name, systemImage: "folder.fill")
+                        .foregroundStyle(folder.color?.color ?? .primary)
+                        .badge(sessions.count)
+                        .listRowBackground(MobileTerminalTheme.surface)
+                case .session(let session):
+                    Label(session.name, systemImage: "terminal").listRowBackground(MobileTerminalTheme.surface)
+                }
+            }
+            .onMove { offsets, destination in
+                var moved = layout.items.map(\.id)
+                moved.move(fromOffsets: offsets, toOffset: destination)
+                updateSharedSidebar(on: host.id) { $0.setArrangement(moved, within: state.sessions, on: host.id) }
+            }
+        } else {
+            sessionLists(layout, byProject: byProject, on: host, state: state)
+        }
+        #else
+        sessionLists(layout, byProject: byProject, on: host, state: state)
+        #endif
+    }
+
+    @ViewBuilder private func sessionLists(_ layout: HostLayout, byProject: Bool,
+                                           on host: TerminalHost, state: HostViewState) -> some View {
+        if layout.folders.isEmpty {
+            projectOrFlatRows(layout.ungrouped, byProject: byProject, on: host, state: state)
+        } else if byProject {
+            // Folders stay on top; project grouping applies to the sessions in no folder.
+            ForEach(layout.folders, id: \.folder.id) { entry in
+                folderBlock(entry.folder, entry.sessions, on: host, state: state)
+            }
+            projectOrFlatRows(layout.ungrouped, byProject: true, on: host, state: state)
+        } else {
+            ForEach(layout.items) { item in
+                switch item {
+                case .folder(let folder, let sessions): folderBlock(folder, sessions, on: host, state: state)
+                case .session(let session): sessionRowItem(session, in: layout.arrangement, on: host, state: state)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func projectOrFlatRows(_ sessions: [TerminalSession], byProject: Bool,
+                                                on host: TerminalHost, state: HostViewState) -> some View {
+        if byProject {
             let groups = Dictionary(grouping: sessions, by: \.projectID)
             sessionRows(groups[nil, default: []], on: host, state: state)
-            ForEach(orderedProjectIDs(in: state), id: \.self) { id in
+            ForEach(orderedProjectIDs(in: state, among: sessions), id: \.self) { id in
                 let group = ProjectGroup(hostID: host.id, projectID: id)
-                DisclosureGroup(isExpanded: Binding(
-                    get: { !collapsedProjects.contains(group) },
-                    set: { expanded in
-                        if expanded { collapsedProjects.remove(group) }
-                        else { collapsedProjects.insert(group) }
-                    }
-                )) {
-                    sessionRows(groups[id, default: []], on: host, state: state, inProjectGroup: true)
-                } label: {
-                    Label(state.projectName(for: id), systemImage: "folder")
+                let members = groups[id, default: []]
+                let collapsed = collapsedProjects.contains(group)
+                #if os(macOS)
+                // Every header and agent is a List row of its own (one tall row per group made the table keep stale heights);
+                // the guide line is drawn per agent row so it still reads as one line.
+                projectGroupHeader(group, name: state.projectName(for: id), sessions: members, collapsed: collapsed, state: state)
+                    .padding(.bottom, collapsed || members.isEmpty ? TerminalSidebarMetrics.groupGap : TerminalSidebarMetrics.agentGap)
+                if !collapsed {
+                    sessionRows(members, on: host, state: state, inProjectGroup: true)
                 }
+                #else
+                projectGroupHeader(group, name: state.projectName(for: id), sessions: members, collapsed: collapsed, state: state)
+                if !collapsed {
+                    sessionRows(members, on: host, state: state, inProjectGroup: true)
+                }
+                #endif
             }
         } else {
             sessionRows(sessions, on: host, state: state)
         }
     }
 
+    /// A project group's row, drawn like a folder's (the system's disclosure row took a grey selection fill and, on iOS,
+    /// the list's default row colour). It is a heading only: nothing is saved about it but whether it is collapsed.
+    private func projectGroupHeader(_ group: ProjectGroup, name: String, sessions: [TerminalSession],
+                                    collapsed: Bool, state: HostViewState) -> some View {
+        let label = TerminalFolderLabel(folder: TerminalSidebarFolder(name: name, color: nil), count: sessions.count,
+                                        rollup: folderRollup(sessions, state: state), collapsed: collapsed)
+        let toggle = {
+            if collapsed { collapsedProjects.remove(group) } else { collapsedProjects.insert(group) }
+        }
+        #if os(macOS)
+        return Button(action: toggle) { label.font(.body.weight(.medium)) }
+            .buttonStyle(TerminalSidebarRowStyle(selected: false, hovered: hoveredProjectGroup == group, tint: Theme.accent))
+            .onHover { inside in
+                if inside { hoveredProjectGroup = group }
+                else if hoveredProjectGroup == group { hoveredProjectGroup = nil }
+            }
+            .modifier(TerminalPointerCursor())
+            .padding(.leading, TerminalSidebarMetrics.base)
+            .selectionDisabled()
+            .accessibilityIdentifier("terminal-project-\(name)")
+        #else
+        return Button(action: toggle) { label.font(.body.weight(.medium)) }
+            .buttonStyle(.plain)
+            .listRowBackground(MobileTerminalTheme.surface)
+            .accessibilityIdentifier("terminal-project-\(name)")
+        #endif
+    }
+
     private func sessionRows(_ sessions: [TerminalSession], on host: TerminalHost,
-                             state: HostViewState, inProjectGroup: Bool = false) -> some View {
-        let groupOrder = sessions.map(\.stableIdentity)
+                             state: HostViewState, inProjectGroup: Bool = false, inFolder: Bool = false) -> some View {
+        let arrangement = sidebarOrder.arrangement(of: state.sessions, on: host.id)
         return ForEach(sessions, id: \.stableIdentity) { target in
-            sessionWithSubagents(target, on: host, state: state, inProjectGroup: inProjectGroup, groupOrder: groupOrder)
-            #if os(macOS)
-                .tag(SessionSelection(hostID: host.id, session: target))
-                .selectionDisabled(!state.canAttach(to: target))
-            #else
-                .moveDisabled(sessions.count < 2)
-            #endif
+            sessionRowItem(target, in: arrangement, on: host, state: state,
+                           inProjectGroup: inProjectGroup, inFolder: inFolder, listCount: sessions.count,
+                           endsGroup: target.stableIdentity == sessions.last?.stableIdentity)
         }
         #if os(iOS)
         .onMove { offsets, destination in
@@ -1173,14 +1797,160 @@ struct TerminalBrowser: View {
         #endif
     }
 
-    private func sessionWithSubagents(_ target: TerminalSession, on host: TerminalHost,
-                                      state: HostViewState, inProjectGroup: Bool, groupOrder: [[String]]) -> some View {
+    private func sessionRowItem(_ target: TerminalSession, in arrangement: [[String]], on host: TerminalHost,
+                                state: HostViewState, inProjectGroup: Bool = false, inFolder: Bool = false,
+                                listCount: Int = 2, endsGroup: Bool = false) -> some View {
+        sessionWithSubagents(target, on: host, state: state, inProjectGroup: inProjectGroup,
+                             inFolder: inFolder, groupOrder: arrangement, endsGroup: endsGroup)
+        #if os(macOS)
+            .selectionDisabled()
+        #else
+            .moveDisabled(listCount < 2)
+            .listRowBackground(sessionRowBackground(target, on: host, state: state))
+        #endif
+    }
+
+    // MARK: Folders
+
+    private func folderRollup(_ sessions: [TerminalSession], state: HostViewState) -> TerminalFolderRollup {
+        .of(sessions.map { session in
+            let activity = state.canAttach(to: session) && !session.isLogin ? session.agentActivity : nil
+            let reachable = state.canAttach(to: session)
+            return (activity != nil && (session.approval(reachable: reachable) != nil
+                                        || session.questions(reachable: reachable) != nil), activity?.state)
+        })
+    }
+
+    @ViewBuilder private func folderBlock(_ folder: TerminalSidebarFolder, _ sessions: [TerminalSession],
+                                          on host: TerminalHost, state: HostViewState) -> some View {
+        let collapsed = sidebarOrder.collapsedFolders.contains(folder.id)
+        #if os(macOS)
+        folderHeader(folder, sessions: sessions, collapsed: collapsed, on: host, state: state)
+            .padding(.bottom, collapsed || sessions.isEmpty ? TerminalSidebarMetrics.groupGap : TerminalSidebarMetrics.agentGap)
+        if !collapsed {
+            sessionRows(sessions, on: host, state: state, inFolder: true)
+        }
+        #else
+        folderHeader(folder, sessions: sessions, collapsed: collapsed, on: host, state: state)
+        if !collapsed {
+            sessionRows(sessions, on: host, state: state, inFolder: true)
+        }
+        #endif
+    }
+
+    private func folderHeader(_ folder: TerminalSidebarFolder, sessions: [TerminalSession], collapsed: Bool,
+                              on host: TerminalHost, state: HostViewState) -> some View {
+        let label = TerminalFolderLabel(folder: folder, count: sessions.count,
+                                        rollup: folderRollup(sessions, state: state), collapsed: collapsed)
+        let toggle = { updateSidebarOrder { $0.toggleCollapsed(folder.id) } }
+        let menu = TerminalFolderMenu(folder: folder,
+                                      rename: { folderEdit = TerminalFolderEdit(hostID: host.id, folder: folder.id, name: folder.name) },
+                                      recolor: { color in updateSharedSidebar(on: host.id) { $0.colorFolder(folder.id, color, on: host.id) } },
+                                      delete: { updateSharedSidebar(on: host.id) { $0.deleteFolder(folder.id, on: host.id) } })
+        #if os(macOS)
+        let tint = folder.color?.color ?? Theme.accent
+        let source = draggedFolder?.hostID == host.id ? draggedFolder?.folderID : nil
+        let arrangement = sidebarOrder.arrangement(of: state.sessions, on: host.id)
+        return Button(action: toggle) { label.font(.body.weight(.medium)) }
+            .buttonStyle(TerminalSidebarRowStyle(selected: false, hovered: hoveredFolder == folder.id, tint: tint))
+            .onHover { inside in
+                if inside { hoveredFolder = folder.id }
+                else if hoveredFolder == folder.id { hoveredFolder = nil }
+            }
+            .modifier(TerminalPointerCursor())
+            .contextMenu { menu }
+            .padding(.leading, TerminalSidebarMetrics.base)
+            .selectionDisabled()
+            .accessibilityIdentifier("terminal-folder-\(folder.name)")
+            .modifier(TerminalSidebarDrag(type: TerminalSidebarFolderDrag.type,
+                                          item: TerminalSidebarFolderDrag(hostID: host.id, folderID: folder.id),
+                                          title: folder.name, icon: "folder.fill", tint: folder.color?.color ?? .primary,
+                                          enabled: true) {
+                draggedFolder = TerminalSidebarFolderDrag(hostID: host.id, folderID: folder.id)
+            })
+            .modifier(TerminalFolderDrop(
+                tint: tint,
+                folderEdge: insertionEdge(source.map { TerminalSidebarOrder.token($0) }, onto: folder.token, in: arrangement),
+                moveSession: { dragged in
+                    moveSession(dragged, into: folder.id, on: host)
+                    draggedSession = nil
+                },
+                moveFolder: { dragged in
+                    placeFolder(dragged, onto: folder.token, on: host)
+                    draggedFolder = nil
+                }))
+        #else
+        return Button(action: toggle) { label.font(.body.weight(.medium)) }
+            .buttonStyle(.plain)
+            .contextMenu { menu }
+            .listRowBackground(MobileTerminalTheme.surface)
+            .accessibilityIdentifier("terminal-folder-\(folder.name)")
+        #endif
+    }
+
+    private func saveFolder(_ edit: TerminalFolderEdit, name: String) {
+        if let folder = edit.folder {
+            updateSharedSidebar(on: edit.hostID) { $0.renameFolder(folder, to: name, on: edit.hostID) }
+            return
+        }
+        let moving = edit.moving
+        updateSharedSidebar(on: edit.hostID) { order in
+            let folder = order.addFolder(named: name, on: edit.hostID)
+            if let session = moving { order.assign(session, to: folder, on: edit.hostID) }
+        }
+    }
+
+    private func moveSession(_ session: TerminalSession, to folder: UUID?, on host: TerminalHost) {
+        updateSharedSidebar(on: host.id) { $0.assign(session, to: folder, on: host.id) }
+    }
+
+    @ViewBuilder private func moveToFolderMenu(_ session: TerminalSession, on host: TerminalHost) -> some View {
+        let order = sidebarOrder
+        let folders = order.folders(on: host.id)
+        let current = order.folder(of: session, on: host.id)
+        Menu("Move to Folder", systemImage: "folder") {
+            ForEach(folders) { folder in
+                Button {
+                    moveSession(session, to: folder.id, on: host)
+                } label: {
+                    Label(folder.name, systemImage: current == folder.id ? "checkmark" : "folder")
+                }
+            }
+            if !folders.isEmpty { Divider() }
+            Button("New Folder…", systemImage: "folder.badge.plus") {
+                folderEdit = TerminalFolderEdit(hostID: host.id, moving: session)
+            }
+            if current != nil {
+                Button("Remove from Folder", systemImage: "arrow.up.left.square") {
+                    moveSession(session, to: nil, on: host)
+                }
+            }
+        }
+    }
+
+    #if os(iOS)
+    /// The selected row takes its agent's colour (the accent when it has none), in place of the system's grey.
+    private func sessionRowBackground(_ target: TerminalSession, on host: TerminalHost, state: HostViewState) -> Color {
+        guard selection == SessionSelection(hostID: host.id, session: target) else { return MobileTerminalTheme.surface }
+        let name = state.canAttach(to: target) && !target.isLogin ? target.agentActivity?.name : nil
+        return (name?.tint ?? MobileTerminalTheme.accent).opacity(0.26)
+    }
+    #endif
+
+    private func sessionWithSubagents(_ target: TerminalSession, on host: TerminalHost, state: HostViewState,
+                                      inProjectGroup: Bool, inFolder: Bool, groupOrder: [[String]],
+                                      endsGroup: Bool = false) -> some View {
         let key = SessionSelection(hostID: host.id, session: target)
         let activity = state.canAttach(to: target) && !target.isLogin ? target.agentActivity : nil
         let expanded = expandedSubagents.contains(key)
+        #if os(macOS)
+        // A folder's sessions step in so their icons sit in the column of the folder's icon; loose ones align with folders.
+        let indent = TerminalSidebarMetrics.indent(nested: inFolder || inProjectGroup)
+        #endif
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
-                sessionRow(target, on: host, state: state, inProjectGroup: inProjectGroup, groupOrder: groupOrder)
+                sessionRow(target, on: host, state: state, inProjectGroup: inProjectGroup, inFolder: inFolder,
+                           groupOrder: groupOrder)
                 if let activity, let summary = activity.subagentsLabel {
                     if activity.roster.isEmpty {
                         subagentCount(activity).accessibilityLabel(summary)
@@ -1218,7 +1988,12 @@ struct TerminalBrowser: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    #if os(macOS)
+                    // One step in from the agent's own row, then one more per level.
+                    .padding(.leading, TerminalSidebarMetrics.rowPadding + TerminalSidebarMetrics.step * CGFloat(row.depth + 1))
+                    #else
                     .padding(.leading, 27 + CGFloat(row.depth) * 14)
+                    #endif
                     .padding(.trailing, 5)
                     .padding(.vertical, 2)
                     .accessibilityElement(children: .ignore)
@@ -1226,6 +2001,12 @@ struct TerminalBrowser: View {
                 }
             }
         }
+        #if os(macOS)
+        .padding(.leading, indent)
+        .padding(.bottom, inFolder || inProjectGroup
+                 ? TerminalSidebarMetrics.agentGap + (endsGroup ? TerminalSidebarMetrics.groupGap : 0) : 0)
+        .modifier(TerminalSidebarGuide(active: inFolder || inProjectGroup))
+        #endif
     }
 
     private func subagentCount(_ activity: TerminalAgentActivity) -> some View {
@@ -1253,12 +2034,100 @@ struct TerminalBrowser: View {
         }
     }
 
+    // MARK: Sharing the sidebar through the host
+
+    /// A change to what the host shares (folders, members, colour, order). With a host that stores the layout it is
+    /// applied here at once and then written to the host; if that fails it is taken back. On an older host it only
+    /// changes this device.
+    private func updateSharedSidebar(on hostID: UUID, _ update: @escaping (inout TerminalSidebarOrder) -> Void) {
+        guard states[hostID]?.sidebarShared == true, sidebarBase[hostID] != nil else {
+            updateSidebarOrder(update)
+            return
+        }
+        guard states[hostID]?.sidebarMayEdit != false else {
+            problem = "This device can only look at the sidebar this host shares. Ask the host's owner to let it control sessions."
+            return
+        }
+        sidebarPending[hostID, default: []].append(PendingSidebarEdit(apply: update))
+        rebuildSidebar(hostID)
+        flushSidebar(hostID)
+    }
+
+    /// Shows the host's confirmed layout with the edits still waiting on top of it.
+    private func rebuildSidebar(_ hostID: UUID) {
+        guard let base = sidebarBase[hostID] else { return }
+        let pending = sidebarPending[hostID] ?? []
+        updateSidebarOrder { order in
+            order.adopt(base, on: hostID)
+            for edit in pending { edit.apply(&order) }
+        }
+    }
+
+    /// The host's layout arrived with the inventory. Another device's change shows up here on the next refresh.
+    private func receiveSidebar(_ remote: TerminalRemoteSidebar, hostID: UUID) {
+        let firstContact = sidebarBase[hostID] == nil
+        let changed = firstContact || sidebarBase[hostID]?.revision != remote.revision
+        if changed { sidebarBase[hostID] = remote }
+        let order = sidebarOrder
+        if firstContact, !order.migratedHosts.contains(hostID) {
+            // Folders made on this device before the host stored them join the host's, without duplicates.
+            let legacy = order.remoteLayout(on: hostID)
+            if remote.may_edit != false, !legacy.folders.isEmpty || !legacy.order.isEmpty {
+                var edit = PendingSidebarEdit(apply: { $0.merge(legacy: legacy, on: hostID) })
+                edit.migration = true
+                sidebarPending[hostID, default: []].append(edit)
+            } else if remote.may_edit != false {
+                updateSidebarOrder { $0.migratedHosts.insert(hostID) }
+            }
+        }
+        if changed || !(sidebarPending[hostID] ?? []).isEmpty { rebuildSidebar(hostID) }
+        flushSidebar(hostID)
+    }
+
+    private func flushSidebar(_ hostID: UUID) {
+        guard !sidebarFlushing.contains(hostID), !(sidebarPending[hostID] ?? []).isEmpty,
+              let host = hosts.first(where: { $0.id == hostID }) else { return }
+        sidebarFlushing.insert(hostID)
+        Task { @MainActor in
+            defer { sidebarFlushing.remove(hostID) }
+            var conflicts = 0
+            while let batch = sidebarPending[hostID], !batch.isEmpty, var layout = sidebarBase[hostID] {
+                let sent = Set(batch.map(\.id))
+                var attempt = TerminalSidebarOrder()
+                attempt.adopt(layout, on: hostID)
+                for edit in batch { edit.apply(&attempt) }
+                let revision = layout.revision
+                layout = attempt.remoteLayout(on: hostID)
+                layout.revision = revision
+                do {
+                    switch try await TerminalHTTP.saveSidebar(layout, on: host) {
+                    case .saved(let saved):
+                        sidebarBase[hostID] = saved
+                        sidebarPending[hostID]?.removeAll { sent.contains($0.id) }
+                        if batch.contains(where: \.migration) { updateSidebarOrder { $0.migratedHosts.insert(hostID) } }
+                    case .conflict(let current):
+                        // Another device changed the sidebar first: apply these edits to what it has and try again.
+                        conflicts += 1
+                        guard conflicts < 6 else { throw TerminalHostError.detail("The sidebar keeps changing on another device.") }
+                        sidebarBase[hostID] = current
+                    }
+                } catch {
+                    sidebarPending[hostID] = nil
+                    rebuildSidebar(hostID)
+                    problem = "The sidebar change was not saved: \(error.localizedDescription)"
+                    return
+                }
+                rebuildSidebar(hostID)
+            }
+        }
+    }
+
     private func saveSessionOrder(_ moved: [TerminalSession], on host: TerminalHost) {
         guard let state = states[host.id] else { return }
         let all = orderedSessions(on: host, state: state)
         let available = Set(all.map(\.stableIdentity))
         let live = moved.filter { available.contains($0.stableIdentity) }
-        updateSidebarOrder { $0.setSessions(live, within: all, on: host.id) }
+        updateSharedSidebar(on: host.id) { $0.setSessions(live, within: all, on: host.id) }
     }
 
     private func moveDevices(fromOffsets offsets: IndexSet, toOffset destination: Int) {
@@ -1267,8 +2136,8 @@ struct TerminalBrowser: View {
         updateSidebarOrder { $0.devices = order }
     }
 
-    private func orderedProjectIDs(in state: HostViewState) -> [String] {
-        Set(state.sessions.compactMap(\.projectID)).sorted {
+    private func orderedProjectIDs(in state: HostViewState, among sessions: [TerminalSession]? = nil) -> [String] {
+        Set((sessions ?? state.sessions).compactMap(\.projectID)).sorted {
             let order = state.projectName(for: $0).localizedStandardCompare(state.projectName(for: $1))
             return order == .orderedSame ? $0 < $1 : order == .orderedAscending
         }
@@ -1288,27 +2157,36 @@ struct TerminalBrowser: View {
         moveDevices(fromOffsets: IndexSet(integer: from), toOffset: from < to ? to + 1 : to)
     }
 
+    /// A session dropped on another row takes that row's place in the host's order and joins its folder (or none).
     private func dropSession(_ source: TerminalSidebarSessionDrag, onto target: TerminalSession, on host: TerminalHost) {
-        guard source.hostID == host.id, source.sessionID != target.stableIdentity,
-              let state = states[host.id] else { return }
-        var sessions = reorderableSessions(on: host, state: state, matching: target)
-        guard let from = sessions.firstIndex(where: { $0.stableIdentity == source.sessionID }),
-              let to = sessions.firstIndex(where: { $0.stableIdentity == target.stableIdentity }) else { return }
-        sessions.move(fromOffsets: IndexSet(integer: from), toOffset: from < to ? to + 1 : to)
-        saveSessionOrder(sessions, on: host)
+        guard source.hostID == host.id, source.sessionID != target.stableIdentity, let state = states[host.id],
+              let dragged = state.sessions.first(where: { $0.stableIdentity == source.sessionID }) else { return }
+        let all = orderedSessions(on: host, state: state)
+        let grouping = !showingFavorites
+        updateSharedSidebar(on: host.id) { order in
+            order.place(source.sessionID, onto: target.stableIdentity, within: all, on: host.id)
+            // The favourites list shows no folders, so reordering there leaves folders alone.
+            if grouping { order.assign(dragged, to: order.folder(of: target, on: host.id), on: host.id) }
+        }
     }
 
-    private func reorderableSessions(on host: TerminalHost, state: HostViewState,
-                                     matching target: TerminalSession) -> [TerminalSession] {
-        let sessions = orderedSessions(on: host, state: state)
-        if showingFavorites {
-            let favorites = favoriteSessions
-            return sessions.filter { favorites.contains(favoriteKey($0, on: host)) }
+    private func moveSession(_ source: TerminalSidebarSessionDrag, into folder: UUID, on host: TerminalHost) {
+        guard source.hostID == host.id, let dragged = states[host.id]?.sessions.first(where: { $0.stableIdentity == source.sessionID })
+        else { return }
+        moveSession(dragged, to: folder, on: host)
+    }
+
+    private func removeFromFolder(_ source: TerminalSidebarSessionDrag, on host: TerminalHost) {
+        guard source.hostID == host.id, let dragged = states[host.id]?.sessions.first(where: { $0.stableIdentity == source.sessionID })
+        else { return }
+        moveSession(dragged, to: nil, on: host)
+    }
+
+    private func placeFolder(_ source: TerminalSidebarFolderDrag, onto target: [String], on host: TerminalHost) {
+        guard source.hostID == host.id, let state = states[host.id] else { return }
+        updateSharedSidebar(on: host.id) {
+            $0.place(TerminalSidebarOrder.token(source.folderID), onto: target, within: state.sessions, on: host.id)
         }
-        if groupByProject && state.canGroupByProject {
-            return sessions.filter { $0.projectID == target.projectID }
-        }
-        return sessions
     }
 
     private func navigateSessions(_ offset: Int) {
@@ -1320,12 +2198,26 @@ struct TerminalBrowser: View {
             var sessions = orderedSessions(on: host, state: state)
             if showingFavorites {
                 sessions = sessions.filter { favorites.contains(favoriteKey($0, on: host)) }
-            } else if groupByProject && state.canGroupByProject {
-                let grouped = Dictionary(grouping: sessions, by: \.projectID)
-                sessions = grouped[nil, default: []]
-                for project in orderedProjectIDs(in: state)
-                    where !collapsedProjects.contains(ProjectGroup(hostID: host.id, projectID: project)) {
-                    sessions += grouped[project, default: []]
+            } else {
+                // The order the sidebar shows: folders (collapsed ones hide their sessions), then the rest.
+                let layout = hostLayout(on: host, state: state)
+                let collapsedFolders = sidebarOrder.collapsedFolders
+                var ungrouped = layout.ungrouped
+                if groupByProject && state.canGroupByProject {
+                    let grouped = Dictionary(grouping: ungrouped, by: \.projectID)
+                    ungrouped = grouped[nil, default: []]
+                    for project in orderedProjectIDs(in: state, among: layout.ungrouped)
+                        where !collapsedProjects.contains(ProjectGroup(hostID: host.id, projectID: project)) {
+                        ungrouped += grouped[project, default: []]
+                    }
+                    sessions = layout.folders.filter { !collapsedFolders.contains($0.folder.id) }.flatMap(\.sessions) + ungrouped
+                } else {
+                    sessions = layout.items.flatMap { item -> [TerminalSession] in
+                        switch item {
+                        case .folder(let folder, let inside): collapsedFolders.contains(folder.id) ? [] : inside
+                        case .session(let session): [session]
+                        }
+                    }
                 }
             }
             return sessions.filter { state.canAttach(to: $0) }.map { (host, $0) }
@@ -1341,44 +2233,89 @@ struct TerminalBrowser: View {
     }
     #endif
 
-    private func sessionRow(_ target: TerminalSession, on host: TerminalHost,
-                            state: HostViewState, inProjectGroup: Bool, groupOrder: [[String]]) -> some View {
+    private func sessionRow(_ target: TerminalSession, on host: TerminalHost, state: HostViewState,
+                            inProjectGroup: Bool, inFolder: Bool, groupOrder: [[String]]) -> some View {
         let projectName = inProjectGroup ? nil : target.projectID.map { state.projectName(for: $0) }
         let windows = target.windows == 1 ? "1 window" : "\(target.windows) windows"
         let subtitle = target.isNativeITerm ? "iTerm2 pane · Live preview" :
             projectName ?? "\(windows) · \(target.clients) attached"
         let activity = state.canAttach(to: target) && !target.isLogin ? target.agentActivity : nil
+        let needsApproval = activity != nil && target.approval(reachable: state.canAttach(to: target)) != nil
+        let needsAnswer = !needsApproval && activity != nil && target.questions(reachable: state.canAttach(to: target)) != nil
         #if os(macOS)
         let row = SessionSelection(hostID: host.id, session: target)
         let isSelected = selection == row
         let key = favoriteKey(target, on: host)
         let dragItem = TerminalSidebarSessionDrag(hostID: host.id, sessionID: target.stableIdentity)
         let dragSource = draggedSession?.hostID == host.id ? draggedSession?.sessionID : nil
-        return HStack(spacing: 10) {
-            if let name = activity?.name {
-                TerminalAgentMark(name: name, size: 17).frame(width: 20)
-            } else {
-                Image(systemName: "terminal").foregroundStyle(Theme.accent).frame(width: 20)
-            }
-            Text(target.name).font(.body).lineLimit(1)
-            Spacer(minLength: 4)
-            if let activity {
-                TerminalSidebarAgentStatus(activity: activity, selected: isSelected)
+        let tint = activity?.name?.tint ?? Theme.accent
+        let loading = connectingSessions.contains(row) || switchingAccounts.contains(row)
+        let open = state.canOpen(target)
+        var spokenParts: [String] = loading ? ["Connecting"] : []
+        if let activity { spokenParts += [activity.name?.label, activity.state?.label ?? "Status not reported"].compactMap { $0 } }
+        if needsApproval { spokenParts.append("Needs approval") }
+        if needsAnswer { spokenParts.append("Needs answer") }
+        if let queued = target.pending_account_switch { spokenParts.append("Switching to \(queued.to_title ?? "another account") after this task") }
+        if activity != nil, let mode = target.agentPermissionLabel, target.supportsAgentMode { spokenParts.append("Permission mode \(mode)") }
+        if let branch = target.branch { spokenParts.append((target.worktree == true ? "Worktree branch " : "Branch ") + branch) }
+        let spoken = spokenParts.joined(separator: " · ")
+        let showBranch = hoveredSession == row && target.branch != nil
+        return Button {
+            select(target, on: host)
+        } label: {
+            HStack(spacing: TerminalSidebarMetrics.gap) {
+                if let name = activity?.name {
+                    TerminalAgentMark(name: name, size: 17)
+                        .frame(width: TerminalSidebarMetrics.icon, height: TerminalSidebarMetrics.icon)
+                } else {
+                    Image(systemName: "terminal").foregroundStyle(Theme.accent)
+                        .frame(width: TerminalSidebarMetrics.icon, height: TerminalSidebarMetrics.icon)
+                }
+                Text(target.name).font(.body).lineLimit(1)
+                Spacer(minLength: 4)
+                // The branch (and the worktree mark) shows only while the pointer is on the row.
+                if showBranch, let branch = target.branch {
+                    TerminalBranchLabel(branch: branch, worktree: target.worktree == true)
+                        .frame(maxWidth: 110, alignment: .trailing)
+                        .transition(.opacity)
+                }
+                if loading { TerminalRowSpinner() }
+                if let crew = target.crew { TerminalCrewBadge(crew: crew) }
+                if activity != nil { TerminalAgentModeBadge(session: target) }
+                if let queued = target.pending_account_switch {
+                    Image(systemName: "clock.arrow.circlepath").font(.caption).foregroundStyle(.secondary)
+                        .help("Will continue on \(queued.to_title ?? "another account") when the task is done")
+                        .accessibilityHidden(true)
+                }
+                if needsApproval {
+                    TerminalApprovalBadge(selected: isSelected)
+                } else if needsAnswer {
+                    TerminalQuestionsBadge(selected: isSelected)
+                } else if let activity {
+                    TerminalSidebarAgentStatus(activity: activity, selected: isSelected)
+                }
             }
         }
+        .buttonStyle(TerminalSidebarRowStyle(selected: isSelected, hovered: hoveredSession == row && open, tint: tint))
+        .disabled(!open)
+        .onHover { inside in
+            if inside { hoveredSession = row }
+            else if hoveredSession == row { hoveredSession = nil }
+        }
+        .modifier(TerminalPointerCursor())
+        .help(open ? (state.issue(for: target).map { "\($0) Click to try anyway." } ?? sessionHelp(target)) : (state.socketErrors[target.socket] ?? ""))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(target.name)
-        .accessibilityValue(activity.map { [$0.name?.label, $0.state?.label ?? "Status not reported"]
-        .compactMap { $0 }.joined(separator: " · ") } ?? "")
+        .accessibilityValue(spoken)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier("terminal-session-\(target.name)")
-        .padding(.leading, inProjectGroup ? 0 : 14)
-        .padding(.vertical, 2)
         .contextMenu {
             sessionActions(target, host: host, state: state)
+            moveToFolderMenu(target, on: host)
             Button(favoriteSessions.contains(key) ? "Remove from Favorites" : "Add to Favorites",
                    systemImage: "star") { toggleFavorite(key) }
         }
-        .foregroundStyle(state.canAttach(to: target) ? .primary : .secondary)
+        .foregroundStyle(open ? .primary : .secondary)
         .modifier(TerminalSidebarDrag(type: TerminalSidebarSessionDrag.type, item: dragItem,
                                       title: target.name, icon: "terminal", tint: .primary, enabled: groupOrder.count > 1) {
             draggedSession = dragItem
@@ -1389,9 +2326,28 @@ struct TerminalBrowser: View {
             dropSession(source, onto: target, on: host)
             draggedSession = nil
         })
+        .modifier(TerminalSidebarDrop(type: TerminalSidebarFolderDrag.type,
+                                      edge: inFolder ? nil : insertionEdge(draggedFolder?.hostID == host.id
+                                                                            ? draggedFolder.map { TerminalSidebarOrder.token($0.folderID) } : nil,
+                                                                            onto: target.stableIdentity, in: groupOrder)) {
+            (source: TerminalSidebarFolderDrag) in
+            placeFolder(source, onto: target.stableIdentity, on: host)
+            draggedFolder = nil
+        })
         #else
-        return NavigationLink(value: SessionSelection(hostID: host.id, session: target)) {
+        let row = SessionSelection(hostID: host.id, session: target)
+        let loading = connectingSessions.contains(row) || switchingAccounts.contains(row)
+        var spoken: [String] = loading ? ["Connecting"] : []
+        if let activity { spoken += [activity.name?.label, activity.state?.label ?? "Status not reported"].compactMap { $0 } }
+        if needsApproval { spoken.append("Needs approval") }
+        if needsAnswer { spoken.append("Needs answer") }
+        if let queued = target.pending_account_switch { spoken.append("Switching to \(queued.to_title ?? "another account") after this task") }
+        if activity != nil, let mode = target.agentPermissionLabel, target.supportsAgentMode { spoken.append("Permission mode \(mode)") }
+        if let branch = target.branch { spoken.append((target.worktree == true ? "Worktree branch " : "Branch ") + branch) }
+        let spokenValue = spoken.joined(separator: " · ")
+        return NavigationLink(value: row) {
             HStack(spacing: 11) {
+                if inFolder || inProjectGroup { Color.clear.frame(width: 22, height: 1).accessibilityHidden(true) }
                 if let name = activity?.name {
                     TerminalAgentMark(name: name, size: 34)
                 } else {
@@ -1405,24 +2361,207 @@ struct TerminalBrowser: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(target.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                     if let activity {
-                        TerminalSidebarAgentStatus(activity: activity)
+                        HStack(spacing: 6) {
+                            if needsApproval { TerminalApprovalBadge() }
+                            else if needsAnswer { TerminalQuestionsBadge() }
+                            else { TerminalSidebarAgentStatus(activity: activity) }
+                            TerminalAgentModeBadge(session: target)
+                            if target.pending_account_switch != nil {
+                                Image(systemName: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                     } else {
                         Text(subtitle).font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                if loading {
+                    Spacer(minLength: 4)
+                    TerminalRowSpinner()
+                }
             }
-            .accessibilityValue(activity.map { [$0.name?.label, $0.state?.label ?? "Status not reported"]
-            .compactMap { $0 }.joined(separator: " · ") } ?? "")
+            .accessibilityValue(spokenValue)
             .padding(.vertical, 4)
         }
         .accessibilityIdentifier("terminal-session-\(target.name)")
-        .contextMenu { sessionActions(target, host: host, state: state) }
-        .disabled(!state.canAttach(to: target))
+        .contextMenu {
+            if let branch = target.branch {
+                Section {
+                    Label(branch, systemImage: target.worktree == true ? "arrow.triangle.branch" : "point.3.connected.trianglepath.dotted")
+                }
+            }
+            sessionActions(target, host: host, state: state)
+            moveToFolderMenu(target, on: host)
+        }
+        .disabled(!state.canOpen(target))
         #endif
+    }
+
+    /// The row's tooltip: where the session is, and its permission mode.
+    private func sessionHelp(_ session: TerminalSession) -> String {
+        var parts: [String] = []
+        if let branch = session.branch { parts.append((session.worktree == true ? "Worktree branch " : "Branch ") + branch) }
+        if session.supportsAgentMode, let mode = session.agentPermissionLabel { parts.append("Permission mode: \(mode)") }
+        return parts.joined(separator: "\n")
     }
 
     private func canRename(_ session: TerminalSession, in state: HostViewState) -> Bool {
         state.sessionRename == true && state.canAttach(to: session) && !session.isLogin
+    }
+
+    /// Every other host, with the reason it cannot take this session (nil when it can).
+    private func moveTargets(for session: TerminalSession, from source: TerminalHost) -> [TerminalMoveTarget] {
+        let agent = session.agentActivity?.name
+        return hosts.filter { $0.id != source.id }.map { host in
+            guard let state = states[host.id], state.lastSeen != nil, state.problem == nil else {
+                return TerminalMoveTarget(host: host, reason: "Not connected")
+            }
+            if state.sessionMove == nil {
+                return TerminalMoveTarget(host: host, reason: "Update Terminal on this host to move sessions to it")
+            }
+            if state.sessionMove == false {
+                return TerminalMoveTarget(host: host, reason: "This device cannot control sessions on this host")
+            }
+            if let agent, let agents = state.agents, !agents.contains(where: { $0.id == agent.rawValue }) {
+                return TerminalMoveTarget(host: host, reason: "\(agent.label) is not installed on this host")
+            }
+            return TerminalMoveTarget(host: host, reason: nil)
+        }
+    }
+
+    /// The host's options for the agent running in a session, with its feature flags.
+    private func agentOption(for session: TerminalSession, in state: HostViewState) -> TerminalAgentOption? {
+        session.agentActivity?.name.flatMap { name in state.agents?.first { $0.id == name.rawValue } }
+    }
+
+    /// Whether the open session could be moved to some host, judged from what this device knows. The host decides.
+    private func canMove(_ session: TerminalSession, from host: TerminalHost, in state: HostViewState) -> Bool {
+        session.offersMove(options: agentOption(for: session, in: state)) && state.sessionMove == true && state.canAttach(to: session)
+    }
+
+    private func endMovedSource(_ target: SessionTarget, removeWorktree: Bool, force: Bool) async -> MoveEndOutcome {
+        do {
+            if removeWorktree {
+                let outcome = try await TerminalHTTP.removeWorktree(of: target.session, on: target.host, force: force,
+                                                                    deleteBranch: false, confirmUnpushed: false)
+                if case .needsConfirmation(let refusal) = outcome { return .needsForce(refusal.message) }
+            } else {
+                try await TerminalHTTP.closeSession(target.session, on: target.host)
+            }
+            updateSharedSidebar(on: target.host.id) { $0.forget(target.session, on: target.host.id) }
+            inventoryRevision[target.host.id, default: 0] += 1
+            states[target.host.id]?.sessions.removeAll { $0.stableIdentity == target.session.stableIdentity }
+            if selection == SessionSelection(hostID: target.host.id, session: target.session) { detachSelection() }
+            saveInventory()
+            await refresh([target.host])
+            return .ended
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// A limit offer was answered from the banner or a notification: a switch replaces the session (the host keeps its
+    /// place in the sidebar), "Not Now" hides the offer until the limit resets.
+    /// Continues the session on another account of its agent. The host checks again that it is idle and ours to move.
+    @MainActor private func switchAccount(_ session: TerminalSession, on host: TerminalHost, to account: String) {
+        let row = SessionSelection(hostID: host.id, session: session)
+        guard !switchingAccounts.contains(row) else { return }
+        switchingAccounts.insert(row)
+        Task { @MainActor in
+            defer { switchingAccounts.remove(row) }
+            do {
+                let result = try await TerminalHTTP.switchAccount(session, on: host, to: account)
+                if result.queued == true {
+                    // Nothing moved: the host switches when the task is done. Show it until the next inventory says so itself.
+                    setQueuedSwitch(result.pending_account_switch, for: session, on: host)
+                    return
+                }
+                guard var replacement = result.session else { return }
+                // The notice the new session shows until the next inventory brings the host's own.
+                replacement.account_switch = TerminalAccountSwitch(
+                    from: result.from ?? session.account ?? "", to: result.to ?? account, window: nil,
+                    at: Date.now.timeIntervalSince1970, kind: "manual", from_title: result.from_title,
+                    to_title: result.to_title)
+                applyLimitAnswer(.switched(replacement), to: session, on: host)
+                if result.shared_login == true {
+                    problem = "\(result.to_title ?? "That account") is signed in as the same person as \(result.from_title ?? "the previous account"), so they share one usage limit."
+                }
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor private func setQueuedSwitch(_ queued: TerminalPendingAccountSwitch?, for session: TerminalSession,
+                                            on host: TerminalHost) {
+        guard let index = states[host.id]?.sessions.firstIndex(where: { $0.stableIdentity == session.stableIdentity }) else { return }
+        inventoryRevision[host.id, default: 0] += 1
+        states[host.id]?.sessions[index].pending_account_switch = queued
+        saveInventory()
+    }
+
+    /// Cancels a switch queued while the agent was working.
+    @MainActor private func cancelQueuedSwitch(_ session: TerminalSession, on host: TerminalHost) {
+        Task { @MainActor in
+            do {
+                try await TerminalHTTP.cancelQueuedAccountSwitch(session, on: host)
+                setQueuedSwitch(nil, for: session, on: host)
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor private func applyLimitAnswer(_ answer: TerminalLimitAnswer, to session: TerminalSession, on host: TerminalHost) {
+        switch answer {
+        case .switched(let replacement):
+            states[host.id]?.sessions.removeAll { $0.stableIdentity == session.stableIdentity }
+            TerminalNotifications.shared.clearLimit(hostID: host.id, identity: session.stableIdentity)
+            didCreate(host, replacement)
+        case .dismissed:
+            if let index = states[host.id]?.sessions.firstIndex(where: { $0.stableIdentity == session.stableIdentity }) {
+                inventoryRevision[host.id, default: 0] += 1
+                states[host.id]?.sessions[index].limit_switch?.state = "dismissed"
+                saveInventory()
+            }
+            TerminalNotifications.shared.clearLimit(hostID: host.id, identity: session.stableIdentity)
+        }
+    }
+
+    /// Carries out Switch or Not Now tapped on a limit notification, once the host's live inventory is known.
+    @MainActor private func answerLimitRequest() {
+        let notifications = TerminalNotifications.shared
+        guard let request = notifications.pendingLimit else { return }
+        guard let host = hosts.first(where: { $0.id == request.hostID }) else {
+            notifications.pendingLimit = nil
+            return
+        }
+        guard let state = states[host.id], state.problem == nil else { return }
+        notifications.pendingLimit = nil
+        guard let session = state.sessions.first(where: { $0.stableIdentity == request.identity }),
+              state.canAttach(to: session), session.limit_switch?.state == "offer" else {
+            notifications.postAnswerFailure("The offer is no longer open.", sessionName: "Terminal", hostName: host.name,
+                                            hostID: host.id, identity: request.identity)
+            return
+        }
+        Task { @MainActor in
+            do {
+                let answer = try await TerminalHTTP.answerLimitSwitch(session, on: host, switchNow: request.switchNow)
+                applyLimitAnswer(answer, to: session, on: host)
+            } catch {
+                notifications.postAnswerFailure(error.localizedDescription, sessionName: session.name,
+                                                hostName: host.name, hostID: host.id, identity: session.stableIdentity)
+            }
+        }
+    }
+
+    private func claudeAccounts(in state: HostViewState?) -> [TerminalAgentAccount] {
+        state?.agents?.first { $0.id == "claude" }?.accounts ?? []
+    }
+
+    private func canContinueOnAccount(_ session: TerminalSession, in state: HostViewState) -> Bool {
+        session.agentActivity?.name == .claude && session.kind != "iterm2" && !session.isLogin
+            && session.job_id == nil && state.canAttach(to: session) && claudeAccounts(in: state).count > 1
     }
 
     @ViewBuilder private func sessionActions(_ session: TerminalSession, host: TerminalHost, state: HostViewState) -> some View {
@@ -1436,6 +2575,51 @@ struct TerminalBrowser: View {
                 renameTarget = SessionTarget(host: host, session: session)
             }
             .disabled(!canRename(session, in: state))
+
+            if session.offersAgentMode(options: agentOption(for: session, in: state)) {
+                Button("Agent Mode & Model…", systemImage: "slider.horizontal.3") {
+                    modeRequest = SessionSelection(hostID: host.id, session: session)
+                    select(session, on: host, requestInput: true)
+                }
+                .disabled(!state.canAttach(to: session) || !state.canOpen(session))
+            }
+
+            if CrewRole.tools.contains(session.agent_name ?? ""), !session.isNativeITerm, session.job_id == nil {
+                let agent = CrewAgent(host: host, session: session)
+                TerminalCrewMenu(agent: agent, boards: CrewPlanner.groups(crewAgents).map(\.board),
+                                 apply: { role, board in
+                    Task {
+                        do { try await changeCrew(agent, role: role, board: board) } catch {
+                            problem = error.localizedDescription
+                        }
+                    }
+                }, newCrew: { showingCrews = true })
+                Button("Show Crews…", systemImage: "person.3") { showingCrews = true }
+            }
+
+            if session.offersAccountSwitch(hostSupports: state.accountSwitch == true, reachable: state.canAttach(to: session)) {
+                TerminalSwitchAccountMenu(session: session, accounts: usage.reports[host.id] ?? [],
+                                          switching: switchingAccounts.contains(SessionSelection(hostID: host.id, session: session))) { account in
+                    switchAccount(session, on: host, to: account)
+                } cancelQueued: {
+                    cancelQueuedSwitch(session, on: host)
+                }
+            }
+
+            if session.offersMove(options: agentOption(for: session, in: state)) {
+                let targets = moveTargets(for: session, from: host)
+                Menu("Move to Another Host", systemImage: "arrow.right.circle") {
+                    ForEach(targets) { item in
+                        Button(item.reason.map { "\(item.host.name) — \($0)" } ?? "Move to \(item.host.name)…") {
+                            movePreferred = item.host.id
+                            moveTarget = SessionTarget(host: host, session: session)
+                        }
+                        .disabled(item.reason != nil)
+                    }
+                    if targets.isEmpty { Text("No other host is paired") }
+                }
+                .disabled(!canMove(session, from: host, in: state) || session.moveBlocker != nil)
+            }
 
             if session.job_id == nil {
                 Button("Close Session", systemImage: "xmark.circle", role: .destructive) {
@@ -1452,6 +2636,7 @@ struct TerminalBrowser: View {
     private func closeSession(_ target: SessionTarget) async {
         do {
             try await TerminalHTTP.closeSession(target.session, on: target.host)
+            updateSharedSidebar(on: target.host.id) { $0.forget(target.session, on: target.host.id) }
             inventoryRevision[target.host.id, default: 0] += 1
             states[target.host.id]?.sessions.removeAll { $0.stableIdentity == target.session.stableIdentity }
             if selection == SessionSelection(hostID: target.host.id, session: target.session) { detachSelection() }
@@ -1485,8 +2670,29 @@ struct TerminalBrowser: View {
     }
     #endif
 
+    private func retryConnection(to host: TerminalHost) async {
+        guard wakingHosts[host.id] == nil, retryingHosts.insert(host.id).inserted else { return }
+        wakeProblems[host.id] = nil
+        defer { retryingHosts.remove(host.id) }
+
+        await refresh([host], manual: true)
+        guard !Task.isCancelled, savedHosts.contains(where: { $0.id == host.id && $0.url == host.url }) else { return }
+        #if os(macOS)
+        // The helper and tmux servers are separate processes. Retry the loopback
+        // connection first so a transient timeout doesn't interrupt other clients.
+        if MacServerMode.manages(host), states[host.id]?.problem != nil {
+            await serverMode.restore()
+            await refresh([host], manual: true)
+        }
+        #endif
+        if states[host.id]?.lastSeen != nil, states[host.id]?.problem == nil {
+            connectionRetries[host.id, default: 0] += 1
+        }
+    }
+
     private func wake(_ host: TerminalHost) async {
-        guard let endpoint = host.wakeRelayURL, wakingHosts[host.id] == nil else { return }
+        guard !host.isLocal, let endpoint = host.wakeRelayURL, wakingHosts[host.id] == nil,
+              !retryingHosts.contains(host.id) else { return }
         wakingHosts[host.id] = .requesting
         wakeProblems[host.id] = nil
         defer { wakingHosts[host.id] = nil }
@@ -1507,9 +2713,9 @@ struct TerminalBrowser: View {
         }
     }
 
-    private func refresh(_ hosts: [TerminalHost]) async {
+    private func refresh(_ hosts: [TerminalHost], manual: Bool = false) async {
         await withTaskGroup(of: (UUID, Int, TerminalInventory?, String?, Bool).self) { tasks in
-            for host in hosts {
+            for host in hosts where manual || !retryingHosts.contains(host.id) {
                 inventoryRevision[host.id, default: 0] += 1
                 let revision = inventoryRevision[host.id, default: 0]
                 #if os(macOS)
@@ -1524,7 +2730,7 @@ struct TerminalBrowser: View {
                 }
                 #endif
                 tasks.addTask {
-                    do { return (host.id, revision, try await TerminalHTTP.inventory(on: host), nil, false) }
+                    do { return (host.id, revision, try await TerminalHTTP.inventory(on: host, freshConnection: manual), nil, false) }
                     catch TerminalHostError.credentials(let status) {
                         return (host.id, revision, nil, TerminalHostError.credentials(status).localizedDescription,
                                 status == errSecInteractionNotAllowed || status == errSecAuthFailed)
@@ -1551,12 +2757,13 @@ struct TerminalBrowser: View {
         #if os(macOS)
         openNotificationTarget()
         #endif
+        await answerNotificationRequest()
+        answerLimitRequest()
         saveInventory()
     }
 
     private func applyInventory(_ inventory: TerminalInventory, hostID id: UUID) {
         let previous = states[id]
-        #if os(macOS)
         if let host = hosts.first(where: { $0.id == id }) {
             // Only a previous successful refresh counts: cached or offline sessions carry no live status.
             let live = previous.flatMap { $0.problem == nil ? $0 : nil }
@@ -1565,7 +2772,6 @@ struct TerminalBrowser: View {
                 previous: (live?.sessions ?? []).filter { live?.socketErrors[$0.socket] == nil },
                 current: inventory.sessions, selected: selection)
         }
-        #endif
         let retained = (previous?.sessions ?? []).filter { inventory.errors[$0.socket] != nil }
         let timestamp = Date.now
         deviceStats[id] = inventory.device_stats
@@ -1579,11 +2785,54 @@ struct TerminalBrowser: View {
                                    recoverable: inventory.recoverable, sourceLastSeen: sourceLastSeen,
                                    reportedName: inventory.host_name ?? previous?.reportedName,
                                    loginTools: inventory.login_tools, folderBrowser: inventory.folder_browser,
-                                   recentFolders: inventory.recent_folders, agents: inventory.agents,
+                                   recentFolders: inventory.recent_folders, agents: inventory.agent_info == nil ? inventory.agents : inventory.agentOptions,
                                    agentInstructions: inventory.agent_instructions, maySetupAgents: inventory.may_setup_agents,
                                    imageUploads: inventory.image_uploads, sessionRename: inventory.session_rename,
                                    sessionClose: inventory.session_close, sharedAppearance: inventory.appearance,
-                                   mayEditAppearance: inventory.may_edit_appearance)
+                                   mayEditAppearance: inventory.may_edit_appearance,
+                                   autoRestore: inventory.auto_restore,
+                                   accountFallbacks: inventory.account_fallbacks,
+                                   mayEditHostSettings: inventory.may_edit_host_settings,
+                                   unattendedRestart: inventory.unattended_restart,
+                                   worktreeRoot: inventory.worktree_root,
+                                   worktreeRootCustom: inventory.worktree_root_custom,
+                                   worktreeRootDefault: inventory.worktree_root_default,
+                                   gitSessions: inventory.git_sessions,
+                                   sessionMove: inventory.session_move,
+                                   accountSwitch: inventory.account_switch,
+                                   sidebarShared: inventory.sidebar == nil ? nil : true,
+                                   sidebarMayEdit: inventory.sidebar?.may_edit)
+        if let remote = inventory.sidebar { receiveSidebar(remote, hostID: id) }
+        followSelectionToSuccessor(in: inventory.sessions, hostID: id)
+    }
+
+    /// When the selected session is gone but another one of its restore chain is live, show that one: the old attachment
+    /// is dead and the pane would otherwise sit on a frozen screen, or on nothing.
+    private func followSelectionToSuccessor(in sessions: [TerminalSession], hostID id: UUID) {
+        guard let current = selection, current.hostID == id,
+              let host = hosts.first(where: { $0.id == id }) else { return }
+        if let live = sessions.first(where: { SessionSelection(hostID: id, session: $0) == current }) {
+            selectionLineage = live.lineage
+            return
+        }
+        guard let lineage = selectionLineage,
+              let next = sessions.first(where: { $0.socket == current.socket && $0.lineage == lineage }) else { return }
+        select(next, on: host, requestInput: true)
+    }
+
+    /// The selected session ended because it continues as a new one. The host starts that one a moment later, so ask
+    /// until the inventory shows it (the selection then moves by itself, see `followSelectionToSuccessor`).
+    private func followReplacement(on host: TerminalHost) {
+        guard !followingReplacement, let started = selection else { return }
+        followingReplacement = true
+        Task { @MainActor in
+            defer { followingReplacement = false }
+            for _ in 0..<30 {
+                await refresh([host], manual: true)
+                guard selection == started else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
     }
 
     private func canEditAppearance(_ host: TerminalHost) -> Bool {
@@ -1687,6 +2936,7 @@ struct TerminalBrowser: View {
         }
         #endif
         requestedInput = requestInput ? target : nil
+        selectionLineage = session.lineage
         selection = target
         preferredCompactColumn = .detail
     }
@@ -1761,6 +3011,7 @@ struct TerminalBrowser: View {
             inventoryRevision[host.id, default: 0] += 1
             states[host.id] = nil
             deviceStats[host.id] = nil
+            connectionRetries[host.id] = nil
             updateSidebarOrder { $0.removeDevice(host.id) }
             saveInventory()
             stored = next
@@ -2247,18 +3498,21 @@ private struct TerminalSubagentsPanel: View {
     }
 }
 
-private struct TerminalAgentMark: View {
+struct TerminalAgentMark: View {
     let name: TerminalAgentName
     let size: CGFloat
 
-    private var style: (symbol: String, color: Color) {
+    static func symbol(_ name: TerminalAgentName) -> String {
         switch name {
-        case .claude: ("asterisk", Color(red: 1, green: 0.63, blue: 0.46))
-        case .codex: ("chevron.left.forwardslash.chevron.right", Color(red: 0.56, green: 0.83, blue: 1))
-        case .gemini: ("sparkle", Color(red: 0.64, green: 0.67, blue: 1))
-        case .opencode: ("square.dashed", Color(red: 0.68, green: 0.88, blue: 0.77))
+        case .claude: "asterisk"
+        case .codex: "chevron.left.forwardslash.chevron.right"
+        case .gemini: "sparkle"
+        case .opencode: "square.dashed"
+        case .grok: "bolt.horizontal"
         }
     }
+
+    private var style: (symbol: String, color: Color) { (Self.symbol(name), name.tint) }
 
     var body: some View {
         Image(systemName: style.symbol)
@@ -2385,12 +3639,38 @@ private struct SessionPane: View {
     let availabilityIssue: String?
     let imageUploads: Bool
     let lastConfirmedAt: Date?
+    let connectionRetry: Int
     let requestInitialInput: Bool
+    /// Tells the sidebar whether this pane is still attaching, so the session's row can show it.
+    let connecting: (Bool) -> Void
     let resolveParent: (String) -> (name: String, open: () -> Void)?
     let taskLink: URL?
     let detach: () -> Void
     let renameSession: (() -> Void)?
+    let agentOptions: TerminalAgentOption?
+    /// Gives the sidebar the host's confirmed mode and model after a change.
+    let modeChanged: (TerminalSession) -> Void
+    let requestModePanel: Bool
+    let modePanelShown: () -> Void
     let showRestart: () -> Void
+    let continueOnAccount: (() -> Void)?
+    /// The person answered the limit banner: the session moved to a fallback account, or "Not Now".
+    let limitAnswered: (TerminalLimitAnswer) -> Void
+    /// The host ended the attachment because the session continues as a new one (an account switch, here or on another
+    /// device): the workspace follows it to the successor.
+    let sessionReplaced: () -> Void
+    /// The agent's accounts with their usage when this session can be switched to another account (nil when it cannot).
+    let accountChoices: [TerminalUsageAccount]?
+    let accountSwitching: Bool
+    let switchAccount: (String) -> Void
+    let cancelAccountSwitch: () -> Void
+    /// Opens the Move Session sheet; nil when this session cannot be offered for a move.
+    let moveSession: (() -> Void)?
+    /// Present for a session in a git repository when this device may use git there.
+    let git: SessionGit?
+    @State private var showingChanges = false
+    @AppStorage(TerminalConnection.takeInputOnTypingKey) private var takeInputOnTyping = false
+    @AppStorage(TerminalConnection.takeInputOnFocusKey) private var takeInputOnFocus = true
     @AppStorage(TerminalTextSize.preferenceKey) private var fontSize = TerminalTextSize.standard
     @AppStorage(TerminalCommandFolds.preferenceKey) private var collapseCommands = true
     @State private var commandFolds = TerminalCommandFolds()
@@ -2420,6 +3700,36 @@ private struct SessionPane: View {
     @State private var historyDrag: TerminalHistoryDrag?
     #endif
     @State private var showingTextSize = false
+    @State private var showingMode = false
+    @State private var agentMode = TerminalAgentModeModel()
+    @State private var approvalModel = TerminalApprovalModel()
+    @State private var questionsModel = TerminalQuestionsModel()
+    @State private var limitWorking = false
+    @State private var limitIssue: String?
+    @State private var dismissedSwitch: TimeInterval?
+    @State private var previewTarget: PreviewTarget?
+    @State private var linkRequest: URL?
+    @State private var removalRequest = false
+    @State private var paletteOwner = UUID()
+    @Environment(TerminalPaletteRegistry.self) private var palette
+
+    private struct PreviewTarget: Hashable {
+        let port: Int
+        let path: String
+    }
+
+    /// The session came into focus: with Take Input When Focused, this device takes input, also
+    /// from another device. Only on these moments, so two open devices never take it back and forth.
+    private func focused() {
+        guard takeInputOnFocus, !terminal.isLogin, !showsChat, !showsChanges else { return }
+        connection.takeControlOnFocus()
+    }
+
+    private var canTakeInputOnTyping: Bool {
+        takeInputOnTyping && connection.connected && connection.mayControl && !showsChat && !showsChanges
+    }
+
+    private var isConnecting: Bool { !connection.connected && connection.problem == nil }
 
     private var inputStatus: String {
         if !connection.connected {
@@ -2436,10 +3746,36 @@ private struct SessionPane: View {
 
     private var canFoldCommands: Bool { !terminal.isNativeITerm && !terminal.isLogin }
 
-    private var showsChat: Bool { terminal.conversation == true && TerminalChatChoices.shared.showsChat(terminal) }
+    private var chatSupported: Bool {
+        guard let name = terminal.agentActivity?.name else { return true }
+        return (agentOptions?.capabilities ?? name.builtinCapabilities).chat
+    }
+    private var showsChat: Bool { terminal.conversation == true && chatSupported && TerminalChatChoices.shared.showsChat(terminal) }
+
+    /// The Changes view covers the terminal and the chat while it is open.
+    private var showsChanges: Bool { showingChanges && git != nil }
+
+    @ViewBuilder private var changesOverlay: some View {
+        if showsChanges, let git {
+            TerminalChangesView(host: host, session: terminal, git: git, removalRequest: $removalRequest) {
+                showingChanges = false
+            }
+        }
+    }
+
+    @ViewBuilder private var changesSwitch: some View {
+        if git != nil {
+            Toggle(isOn: $showingChanges) {
+                Label("Changes", systemImage: "plus.forwardslash.minus")
+            }
+            .toggleStyle(.button)
+            .help("Show the changes, commit, push and open a pull request")
+            .accessibilityIdentifier("terminal-changes-switch")
+        }
+    }
 
     @ViewBuilder private var chatSwitch: some View {
-        if terminal.conversation == true {
+        if terminal.conversation == true, chatSupported {
             // The system's own segmented control, so it sits level with the other toolbar buttons.
             Picker("Session view", selection: Binding(get: { showsChat },
                                                       set: { TerminalChatChoices.shared.set($0, for: terminal) })) {
@@ -2476,9 +3812,68 @@ private struct SessionPane: View {
         return activity.state == .running || (activity.subagentsWorking ?? 0) > 0
     }
 
+    /// The permission request the chat shows above its composer, answered like the terminal's own card.
+    private var chatApproval: TerminalApproval? { terminal.approval(reachable: reachable && connection.connected) }
+
+    /// The approval and questions cards, both in a dock that animates them in and out.
+    private var chatApprovalCard: AnyView? { AnyView(requestDocks) }
+
+    private var requestDocks: some View {
+        Group { requestDockViews }
+            .onChange(of: terminal.pending_approval?.id) { _, id in
+                approvalModel.error = nil
+                approvalModel.noting = false
+                approvalModel.note = ""
+                if id != nil { approvalModel.outcome = nil }
+            }
+            .onChange(of: terminal.pending_questions?.id) { _, id in
+                questionsModel.error = nil
+                if id != nil { questionsModel.outcome = nil }
+            }
+            .onChange(of: terminal.pending_questions?.current?.id) { _, _ in questionsModel.text = "" }
+    }
+
+    @ViewBuilder private var requestDockViews: some View {
+        let live = reachable && connection.connected
+        TerminalFloatingDock(item: terminal.approval(reachable: live), outcome: approvalModel.outcome) { approval, outcome in
+            TerminalApprovalCard(approval: approval, model: approvalModel, unavailable: approvalUnavailable,
+                                 outcome: outcome) { choice, note in
+                answerApproval(approval, choice: choice, note: note)
+            }
+        }
+        TerminalFloatingDock(item: terminal.questions(reachable: live), outcome: questionsModel.outcome) { asked, outcome in
+            TerminalQuestionsCard(questions: asked, model: questionsModel, unavailable: approvalUnavailable,
+                                  outcome: outcome) { action in
+                answerQuestions(asked, action)
+            }
+        }
+    }
+
+    private var chatCanChangeMode: Bool {
+        reachable && connection.connected && terminal.offersAgentMode(options: agentOptions)
+    }
+
+    /// Escape: interrupts Claude Code and Codex alike. Takes input first when this device does not hold it.
+    private func interruptAgent() async throws {
+        let attachment = try await holdInput(retry: "interrupt again")
+        attachment.type(Data([0x1b]))
+    }
+
     /// Types a chat message into the session and submits it, taking input first when this device
     /// does not have it. The same delivery as the iOS Compose sheet's "send and submit".
     private func sendChatMessage(_ text: String) async throws {
+        let attachment = try await holdInput(retry: "send again")
+        #if os(iOS)
+        try await sendMobileDraft(text, submit: true)
+        #else
+        let payload = try TerminalDraftPayload.make(
+            text, submit: true, bracketed: !terminal.isNativeITerm && attachment.acceptsBracketedPaste?() == true)
+        guard await attachment.sendDraft(payload) else { throw TerminalDraftError.delivery }
+        #endif
+    }
+
+    /// This device's attachment holding input, taking it first when needed, as typing does.
+    private func holdInput(retry: String) async throws -> TerminalConnection {
         let attachment = connection
         if !attachment.youControl {
             guard attachment.connected, attachment.mayControl else {
@@ -2490,22 +3885,329 @@ private struct SessionPane: View {
                 try await Task.sleep(for: .milliseconds(100))
             }
             guard attachment.youControl, connection === attachment else {
-                throw TerminalHostError.detail("Couldn’t take input. Use Take Control, then send again.")
+                throw TerminalHostError.detail("Couldn’t take input. Use Take Control, then \(retry).")
             }
         }
-        #if os(iOS)
-        try await sendMobileDraft(text, submit: true)
+        return attachment
+    }
+
+    /// Ask the host to change the agent's mode or model. The session shows the host's confirmed state, never a guess.
+    private func changeAgentMode(permission: String?, model: String?) {
+        guard agentMode.busy == nil else { return }
+        agentMode.error = nil
+        agentMode.busy = permission ?? model
+        let target = terminal
+        Task {
+            defer { agentMode.busy = nil }
+            do {
+                _ = try await holdInput(retry: "try again")
+                let result = try await TerminalHTTP.changeAgentMode(target, on: host, permission: permission, model: model)
+                modeChanged(result.session)
+            } catch {
+                agentMode.error = error.localizedDescription
+            }
+        }
+    }
+
+    /// Answer the agent's request. The host checks that the same request is still on screen and confirms it has gone;
+    /// the card disappears only when the host reports that.
+    private func answerApproval(_ approval: TerminalApproval, choice: TerminalApproval.Choice, note: String?) {
+        guard approvalModel.busy == nil else { return }
+        approvalModel.error = nil
+        approvalModel.busy = choice.id
+        let target = terminal
+        Task {
+            defer { approvalModel.busy = nil }
+            do {
+                _ = try await holdInput(retry: "try again")
+                let result = try await TerminalHTTP.answerApproval(target, on: host, approvalID: approval.id,
+                                                                   choice: choice.id, note: note)
+                approvalModel.outcome = choice.kind == "deny" ? .declined : .approved
+                modeChanged(result.session)
+                approvalModel.noting = false
+                approvalModel.note = ""
+            } catch {
+                approvalModel.error = error.localizedDescription
+            }
+        }
+    }
+
+    /// Open, answer, skip or put away Codex's questions. The host checks that the same questions are still on Codex's
+    /// screen and confirms Codex has moved on; the card changes only when the host reports that.
+    private func answerQuestions(_ asked: TerminalQuestions, _ action: TerminalQuestionsCard.Action) {
+        guard questionsModel.busy == nil else { return }
+        questionsModel.error = nil
+        questionsModel.busy = asked.id
+        let target = terminal
+        Task {
+            defer { questionsModel.busy = nil }
+            do {
+                _ = try await holdInput(retry: "try again")
+                let result: TerminalHTTP.QuestionsAnswer
+                var done: TerminalDockOutcome?
+                switch action {
+                case .open:
+                    result = try await TerminalHTTP.answerQuestions(target, on: host, pendingID: asked.id, action: "open")
+                case .close:
+                    result = try await TerminalHTTP.answerQuestions(target, on: host, pendingID: asked.id, action: "close")
+                case .skip:
+                    result = try await TerminalHTTP.answerQuestions(target, on: host, pendingID: asked.id, action: "skip")
+                    done = .skipped
+                case .option(let number):
+                    result = try await TerminalHTTP.answerQuestions(target, on: host, pendingID: asked.id, action: "answer",
+                                                                    choice: number)
+                    done = .answered
+                case .text(let text):
+                    result = try await TerminalHTTP.answerQuestions(target, on: host, pendingID: asked.id, action: "answer",
+                                                                    text: text)
+                    done = .answered
+                }
+                // The result shows only when the last question is gone; the next question replaces the card's content.
+                questionsModel.outcome = result.session.pending_questions == nil ? done : nil
+                questionsModel.text = ""
+                modeChanged(result.session)
+            } catch {
+                questionsModel.error = error.localizedDescription
+            }
+        }
+    }
+
+    /// Switch to the fallback account, or hide the offer until the limit resets. The host re-checks that the agent still
+    /// shows the limit and is idle, so a late tap never switches a session that has moved on.
+    private func answerLimit(switchNow: Bool) {
+        guard !limitWorking else { return }
+        limitWorking = true
+        limitIssue = nil
+        let target = terminal
+        Task {
+            defer { limitWorking = false }
+            do {
+                limitAnswered(try await TerminalHTTP.answerLimitSwitch(target, on: host, switchNow: switchNow))
+            } catch {
+                limitIssue = error.localizedDescription
+            }
+        }
+    }
+
+    private var approvalUnavailable: String? {
+        if !reachable || !connection.connected { return "Connect to the session to answer." }
+        if !connection.mayControl { return "This device may not type in this session, so it cannot answer." }
+        return nil
+    }
+
+    private var modeUnavailable: String? {
+        if !reachable || !connection.connected { return "Connect to the session to change its mode." }
+        if !connection.mayControl { return "This device may not type in this session, so it cannot change the mode." }
+        return nil
+    }
+
+    private var previews: [TerminalPreview] { reachable ? terminal.previews ?? [] : [] }
+
+    private func openPreview(_ preview: TerminalPreview, path: String? = nil) {
+        previewTarget = PreviewTarget(port: preview.port, path: path ?? preview.startPath)
+    }
+
+    /// A clicked localhost link: a preview when the host found that server, otherwise the system's own handling.
+    private func openLocalLink(_ url: URL) {
+        let port = url.port ?? (url.scheme == "https" ? 443 : 80)
+        if let preview = previews.first(where: { $0.port == port }) {
+            let path = url.path(percentEncoded: true)
+            openPreview(preview, path: (path.isEmpty ? "/" : path) + (url.query(percentEncoded: true).map { "?\($0)" } ?? ""))
+            return
+        }
+        #if os(macOS)
+        NSWorkspace.shared.open(url)
         #else
-        let payload = try TerminalDraftPayload.make(
-            text, submit: true, bracketed: !terminal.isNativeITerm && attachment.acceptsBracketedPaste?() == true)
-        guard await attachment.sendDraft(payload) else { throw TerminalDraftError.delivery }
+        UIApplication.shared.open(url)
         #endif
     }
 
+    /// Open Preview: one button for one server, a menu for several. A capsule in the Mac status bar, an icon on iOS.
+    @ViewBuilder private func previewControl(compact: Bool) -> some View {
+        if !previews.isEmpty {
+            if previews.count == 1, let only = previews.first {
+                Button { openPreview(only) } label: { previewLabel(only.label, compact: compact) }
+                    .buttonStyle(.plain)
+                    .help("Open Preview of \(only.label)")
+                    .accessibilityLabel("Open Preview of \(only.label)")
+                    .accessibilityIdentifier("terminal-open-preview")
+            } else {
+                Menu {
+                    ForEach(previews) { preview in
+                        Button(preview.label + (preview.title.map { " · \($0)" } ?? "")) { openPreview(preview) }
+                    }
+                } label: { previewLabel("\(previews.count) previews", compact: compact) }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                    .help("Open Preview")
+                    .accessibilityLabel("Open Preview")
+                    .accessibilityIdentifier("terminal-open-preview")
+            }
+        }
+    }
+
+    @ViewBuilder private func previewLabel(_ text: String, compact: Bool) -> some View {
+        if compact {
+            Image(systemName: "globe")
+        } else {
+            Label(text, systemImage: "globe")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8).padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.15), in: Capsule())
+                .foregroundStyle(Color.accentColor)
+        }
+    }
+
+    @ViewBuilder private var previewInspector: some View {
+        if let target = previewTarget {
+            TerminalPreviewPane(host: host, session: terminal,
+                                preview: previews.first(where: { $0.port == target.port })
+                                    ?? TerminalPreview(port: target.port, scheme: nil, url_hint: nil, title: nil, exposed: nil, seen: nil),
+                                path: target.path) { previewTarget = nil }
+                .id(target)
+                .inspectorColumnWidth(min: 320, ideal: 560, max: 1400)
+        }
+    }
+
+    @ViewBuilder private var modeChip: some View {
+        TerminalAgentModeChip(session: terminal, busy: agentMode.busy != nil) { showingMode = true }
+    }
+
     var body: some View {
+        sessionContent
+            .inspector(isPresented: Binding(get: { previewTarget != nil }, set: { if !$0 { previewTarget = nil } })) {
+                previewInspector
+            }
+            .onChange(of: linkRequest) { _, url in
+                guard let url else { return }
+                linkRequest = nil
+                openLocalLink(url)
+            }
+            .onChange(of: paletteSignature, initial: true) { _, _ in
+                palette.setSessionCommands(paletteCommands, owner: paletteOwner)
+            }
+            .onChange(of: showingChanges) { _, shown in
+                if !shown { removalRequest = false }
+            }
+            .onDisappear { palette.clearSessionCommands(owner: paletteOwner) }
+    }
+
+    /// What the palette's commands for this session were built from. They are rebuilt when it changes; availability that
+    /// depends on the live connection is read when the palette lists them.
+    private struct PaletteSignature: Hashable {
+        let terminal: TerminalSession
+        let reachable: Bool
+        let showsChat: Bool
+        let showsChanges: Bool
+        let hasGit: Bool
+        let canRemoveWorktree: Bool
+        let options: TerminalAgentOption?
+    }
+
+    private var paletteSignature: PaletteSignature {
+        PaletteSignature(terminal: terminal, reachable: reachable, showsChat: showsChat, showsChanges: showingChanges,
+                         hasGit: git != nil, canRemoveWorktree: git?.canRemoveWorktree == true, options: agentOptions)
+    }
+
+    /// The commands only this pane can run, for the palette: the same actions as its toolbar and menus.
+    private var paletteCommands: [PaletteCommand] {
+        let name = terminal.name
+        var commands: [PaletteCommand] = []
+        func add(_ id: String, _ title: String, subtitle: String? = nil, icon: String, keywords: [String] = [],
+                 available: @escaping () -> Bool = { true }, perform: @escaping () -> Void) {
+            commands.append(PaletteCommand(id: "session.\(id)", title: title, subtitle: subtitle ?? name, icon: icon,
+                                           keywords: keywords + ["session", name], isAvailable: available, perform: perform))
+        }
+        let connection = connection, reachable = reachable
+        let live = { reachable && connection.connected }
+
+        if let approval = terminal.pending_approval {
+            let headline = approval.headline
+            let answerable = { [self] in approvalUnavailable == nil && approvalModel.busy == nil }
+            if let allow = approval.allow {
+                add("approve", "Approve", subtitle: "\(headline) · \(name)", icon: "checkmark.circle",
+                    keywords: ["allow", "yes", "permission", "request", allow.label], available: answerable) {
+                    answerApproval(approval, choice: allow, note: nil)
+                }
+            }
+            if let deny = approval.deny {
+                add("decline", "Decline", subtitle: "\(headline) · \(name)", icon: "xmark.circle",
+                    keywords: ["deny", "no", "reject", "permission", "request", deny.label], available: answerable) {
+                    answerApproval(approval, choice: deny, note: nil)
+                }
+            }
+        }
+
+        if terminal.offersAgentMode(options: agentOptions) {
+            add("mode", "Agent Mode & Model…", icon: "slider.horizontal.3",
+                keywords: ["permission", "plan", "accept edits", "auto", "bypass", "model", "opus", "sonnet"], available: live) {
+                showingMode = true
+            }
+            let agent = terminal.agentActivity?.name
+            for id in TerminalAgentPermission.choices(agent: agent, current: terminal.agent_permission, options: agentOptions)
+                where id != terminal.agent_permission {
+                let label = TerminalAgentPermission.label(id, agent: agent)
+                add("mode.\(id)", "Switch to \(label) Mode", subtitle: "\(TerminalAgentPermission.detail(id, agent: agent)) · \(name)",
+                    icon: TerminalAgentPermission.icon(id), keywords: ["permission", "mode", id],
+                    available: { [self] in live() && modeUnavailable == nil && agentMode.busy == nil }) {
+                    changeAgentMode(permission: id, model: nil)
+                }
+            }
+        }
+
+        for preview in previews {
+            add("preview.\(preview.port)", "Open Preview of \(preview.label)", subtitle: preview.title.map { "\($0) · \(name)" },
+                icon: "globe", keywords: ["dev server", "web", "browser", "localhost", String(preview.port)]) {
+                openPreview(preview)
+            }
+        }
+
+        if git != nil {
+            add("changes", showingChanges ? "Hide Changes" : "Show Changes", icon: "plus.forwardslash.minus",
+                keywords: ["git", "diff", "commit", "push", "pull request", "branch"]) {
+                showingChanges.toggle()
+            }
+            if git?.canRemoveWorktree == true, terminal.worktree == true {
+                add("remove-worktree", "Remove Worktree…", icon: "trash", keywords: ["git", "delete", "branch", "folder"]) {
+                    showingChanges = true
+                    removalRequest = true
+                }
+            }
+        }
+
+        if terminal.conversation == true, chatSupported {
+            let toChat = !showsChat
+            add("view", toChat ? "Show Chat" : "Show Terminal", icon: toChat ? "bubble.left.and.bubble.right" : "terminal",
+                keywords: ["chat", "terminal", "conversation", "switch", "toggle", "view"]) {
+                TerminalChatChoices.shared.set(toChat, for: terminal)
+            }
+        }
+
+        let restartTitle = terminal.isNativeITerm ? "Restart Pane…" : "Restart a Pane…"
+        add("restart", restartTitle, icon: "arrow.clockwise", keywords: ["restore", "relaunch", "reboot"],
+            available: { live() && connection.mayRestart }) {
+            showRestart()
+        }
+        return commands
+    }
+
+    private var sessionContent: some View {
         VStack(spacing: 0) {
             if uploadingImage {
                 ProgressView("Adding image…").controlSize(.small).padding(8)
+            }
+            if let movedTo = terminal.moved_to {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.right.circle.fill").foregroundStyle(.secondary)
+                    Text("Moved to \(movedTo.host)").font(.callout.weight(.semibold))
+                    if let reference = movedTo.reference, let link = resolveParent(reference) {
+                        Button("Open", action: link.open).buttonStyle(.borderless)
+                            .accessibilityIdentifier("moved-session-link")
+                    }
+                    Spacer(minLength: 0)
+                    Text("This session is still running here").font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .background(.thinMaterial)
             }
             #if os(iOS)
             if let screenshotIssue {
@@ -2552,12 +4254,14 @@ private struct SessionPane: View {
             ZStack(alignment: .topLeading) {
                 renderer
                     .id(attempt)
+                    // Clicking or tapping into the terminal is focusing it; the tap still reaches the terminal.
+                    .simultaneousGesture(TapGesture().onEnded { focused() })
                     #if os(iOS)
-                    .accessibilityHidden(terminal.isNativeITerm || historyDrag != nil || showsChat)
-                    .allowsHitTesting((historyDrag == nil || historyDrag?.isDragging == true) && !showsChat)
+                    .accessibilityHidden(terminal.isNativeITerm || historyDrag != nil || showsChat || showsChanges)
+                    .allowsHitTesting((historyDrag == nil || historyDrag?.isDragging == true) && !showsChat && !showsChanges)
                     #else
-                    .accessibilityHidden(terminal.isNativeITerm || showsChat)
-                    .allowsHitTesting((!terminal.isNativeITerm || connection.youControl) && !showsChat)
+                    .accessibilityHidden(terminal.isNativeITerm || showsChat || showsChanges)
+                    .allowsHitTesting((!terminal.isNativeITerm || connection.youControl || canTakeInputOnTyping) && !showsChat && !showsChanges)
                     #endif
                 if canFoldCommands && collapseCommands {
                     TerminalCommandFoldOverlay(folds: commandFolds, fontSize: fontSize)
@@ -2573,6 +4277,18 @@ private struct SessionPane: View {
                         #endif
                         .allowsHitTesting(false)
                 }
+                if isConnecting && !showsChat {
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.large)
+                        Text("Connecting to \(terminal.name)…").font(.callout).foregroundStyle(.secondary)
+                    }
+                    .padding(20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("terminal-connecting")
+                }
                 #if os(iOS)
                 if let historyDrag {
                     InlineTerminalHistory(host: host, session: terminal, fontSize: fontSize, distance: historyDrag.distance) {
@@ -2585,16 +4301,24 @@ private struct SessionPane: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // AppKit views no longer clip to their bounds: a terminal laid out taller than the pane (this one was sized to
+            // 166 rows) must not paint over the title bar.
+            .clipped()
             .overlay {
                 if showsChat {
                     TerminalChatView(chat: TerminalChatStore.shared.chat(host: host, session: terminal),
                                      access: chatAccess, waitingForTerminal: chatWaitingForTerminal,
                                      agentWorking: chatAgentWorking,
-                                     send: sendChatMessage) {
+                                     activity: reachable && !terminal.isLogin ? terminal.agentActivity : nil,
+                                     approval: chatApproval, approvalCard: chatApprovalCard,
+                                     send: sendChatMessage, interrupt: interruptAgent,
+                                     openMode: chatCanChangeMode ? { showingMode = true } : nil,
+                                     addImage: acceptsImage ? { showingImages = true } : nil) {
                         TerminalChatChoices.shared.set(false, for: terminal)
                     }
                 }
             }
+            .overlay { changesOverlay }
             #if os(iOS)
             .overlay(alignment: .bottom) {
                 if !showsChat, historyDrag == nil, !showingComposer, connection.youControl,
@@ -2614,13 +4338,24 @@ private struct SessionPane: View {
                 addImage(image)
                 return true
             }
+            if reachable, connection.mayControl, let queued = terminal.pending_account_switch {
+                TerminalQueuedSwitchNotice(queued: queued, cancel: cancelAccountSwitch)
+            }
+            if reachable, let banner = terminal.limitBanner {
+                TerminalLimitBanner(hit: banner.hit, offer: banner.offer, working: limitWorking, issue: limitIssue,
+                                    switchNow: { answerLimit(switchNow: true) }, notNow: { answerLimit(switchNow: false) })
+            } else if let change = terminal.account_switch, dismissedSwitch != change.at,
+                      Date.now.timeIntervalSince1970 - change.at < 30 * 60 {
+                TerminalAccountSwitchNotice(change: change) { dismissedSwitch = change.at }
+            }
+            if !showsChat { requestDocks }
             #if os(macOS)
             terminalStatus
             #else
-            if showsChat {
+            if showsChat || showsChanges {
                 EmptyView()
             } else if historyDrag == nil {
-                MobileTerminalControls(input: mobileInput, canType: connection.youControl,
+                MobileTerminalControls(input: mobileInput, canType: connection.youControl || canTakeInputOnTyping,
                                        hasDraft: !draft.wrappedValue.isEmpty) {
                     showingComposer = true
                 }
@@ -2647,6 +4382,11 @@ private struct SessionPane: View {
         } message: { _ in
             Text("This paste contains line breaks or control characters and may run commands.")
         }
+        .onChange(of: isConnecting, initial: true) { _, value in connecting(value) }
+        .onDisappear { connecting(false) }
+        .onChange(of: canTakeInputOnTyping) { _, enabled in
+            if !enabled { connection.cancelTypingHandoff() }
+        }
         .onChange(of: connection.youControl) { _, hasControl in
             if !hasControl { pendingPaste = nil }
         }
@@ -2661,6 +4401,17 @@ private struct SessionPane: View {
         .sheet(isPresented: $showingHistory) { TerminalHistoryView(host: host, session: terminal) }
         .sheet(isPresented: $showingImages) { TerminalImagePanel(choose: addImage) }
         .sheet(isPresented: $showingSubagents) { subagentsPanel }
+        .sheet(isPresented: $showingMode) {
+            TerminalAgentModePanel(session: terminal, options: agentOptions, model: agentMode,
+                                   unavailable: connection.connected && connection.mayControl && reachable ? nil : modeUnavailable,
+                                   change: changeAgentMode)
+                #if os(iOS)
+                .presentationDetents([.medium, .large])
+                #endif
+        }
+        .onChange(of: requestModePanel, initial: true) { _, requested in
+            if requested { showingMode = true; modePanelShown() }
+        }
         .sheet(isPresented: $showingJob) {
             if let id = terminal.job_id { TerminalJobDetails(host: host, id: id, resolveParent: resolveParent) }
         }
@@ -2675,14 +4426,29 @@ private struct SessionPane: View {
                 .presentationDragIndicator(.visible)
         }
         .task(id: scenePhase) {
-            if scenePhase == .active { await connection.verifyConnection() }
+            if scenePhase == .active {
+                focused()
+                await connection.verifyConnection()
+            }
         }
+        .onChange(of: connection.connected) { _, connected in
+            if connected { focused() }
+        }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in focused() }
+        #endif
         .task(id: ScreenshotDelivery(active: canReceiveSharedScreenshot, retry: screenshotRetry)) {
             if canReceiveSharedScreenshot { await deliverSharedScreenshots() }
         }
         #endif
         .task(id: Attachment(retry: attempt, hasViewport: connection.hasViewport)) {
             let current = connection
+            // Links to the session's own machine open in the preview; others take the system's route.
+            current.openLocalLink = { url in
+                guard TerminalPreviewAddress.isLoopback(url.host()) else { return false }
+                linkRequest = url
+                return true
+            }
             guard current.hasViewport else { return }
             let initialInput = requestInitialInput && attempt == 0
             var requestInput = initialInput || wantsRestoredInput
@@ -2691,10 +4457,21 @@ private struct SessionPane: View {
             #endif
             await current.run(host: host, target: terminal, requestInput: requestInput)
             guard !Task.isCancelled, connection === current else { return }
+            if current.replaced {
+                // Retrying this session cannot work: it no longer exists. Let the workspace find the one that continues it.
+                sessionReplaced()
+                return
+            }
             recovery.ended(wasConnected: current.wasConnected, at: .now)
         }
         .onChange(of: lastConfirmedAt) { _, confirmed in
             if recovery.confirmSession(at: confirmed, reachable: reachable) { reconnect() }
+        }
+        .onChange(of: connectionRetry) {
+            if reachable, !connection.connected, connection.problem != nil {
+                recovery = TerminalAttachmentRecovery()
+                reconnect()
+            }
         }
     }
 
@@ -2709,14 +4486,17 @@ private struct SessionPane: View {
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("terminal-session-heading")
         }
+        // The lock comes first so it never folds into the overflow. Changes, Preview and the agent mode
+        // live in the menu: the phone's top bar has no room for them.
         ToolbarItemGroup(placement: .primaryAction) {
+            inputAction
             chatSwitch
-            if !connection.youControl { inputAction }
             sessionMenu
         }
         #else
         ToolbarItemGroup(placement: .primaryAction) {
             chatSwitch
+            changesSwitch
             inputAction
             if terminal.job_id != nil && connection.connected {
                 Button("Job Details", systemImage: "list.bullet.rectangle") { showingJob = true }
@@ -2730,11 +4510,20 @@ private struct SessionPane: View {
 
     @ViewBuilder private var inputAction: some View {
         if connection.connected && connection.mayControl {
-            Button(connection.youControl ? "Release" : "Take Control",
-                   systemImage: connection.youControl ? "eye" : "keyboard") {
+            // An open lock: this device types. A closed lock: it only watches until it takes input.
+            Button(connection.youControl ? "Release Input" : "Take Input",
+                   systemImage: connection.youControl ? "lock.open" : "lock.fill") {
                 if connection.youControl { connection.releaseControl() } else { connection.takeControl() }
             }
+            .foregroundStyle(connection.youControl ? Color.primary : Color.orange)
+            .help(connection.youControl ? "You have input. Click to release it."
+                  : "Locked: \(connection.controller.map { "\($0) has input" } ?? "nobody has input"). Click to take input.")
             .accessibilityIdentifier("terminal-input-control")
+        } else if connection.connected {
+            Image(systemName: "lock.fill")
+                .foregroundStyle(.secondary)
+                .help("View only: this device may not type in this session.")
+                .accessibilityLabel("View only")
         } else if !connection.connected && connection.problem != nil {
             Button("Reconnect", systemImage: "arrow.clockwise") {
                 recovery = TerminalAttachmentRecovery()
@@ -2749,14 +4538,36 @@ private struct SessionPane: View {
             #if os(iOS)
             Text(inputStatus)
             if connection.youControl { inputAction }
+            Toggle("Take Input When Focused", isOn: $takeInputOnFocus)
+            Toggle("Take Input When Typing", isOn: $takeInputOnTyping)
+            Button("Command Palette", systemImage: "magnifyingglass") { palette.open?() }
             if let inputCapability { Text(inputCapability) }
             if reachable, !terminal.isLogin, let activity = terminal.agentActivity {
                 Text(activity.state == nil ? activity.label + " · Status not reported" : activity.label)
             }
             Divider()
+            if git != nil {
+                Toggle(isOn: $showingChanges) {
+                    Label("Changes", systemImage: "plus.forwardslash.minus")
+                }
+            }
+            ForEach(previews) { preview in
+                Button("Open Preview of \(preview.label)", systemImage: "globe") { openPreview(preview) }
+            }
+            if git != nil || !previews.isEmpty { Divider() }
             #endif
             if let renameSession {
                 Button("Rename Session", systemImage: "pencil", action: renameSession)
+            }
+            if let moveSession, terminal.moveBlocker == nil {
+                Button("Move to Another Host…", systemImage: "arrow.right.circle", action: moveSession)
+            }
+            if reachable, connection.connected, terminal.offersAgentMode(options: agentOptions) {
+                Button("Agent Mode & Model…", systemImage: "slider.horizontal.3") { showingMode = true }
+            }
+            if reachable, connection.connected, connection.mayControl, let accountChoices {
+                TerminalSwitchAccountMenu(session: terminal, accounts: accountChoices, switching: accountSwitching,
+                                          choose: switchAccount, cancelQueued: cancelAccountSwitch)
             }
             if !showsChat, !terminal.isNativeITerm {
                 Button("Text Size", systemImage: "textformat.size") { showingTextSize = true }
@@ -2778,6 +4589,10 @@ private struct SessionPane: View {
                 if connection.youControl {
                     if terminal.agentActivity?.name == .codex && !terminal.isNativeITerm {
                         Button("Copy Codex Resume Command", systemImage: "doc.on.doc", action: copyCodexResume)
+                    }
+                    if let continueOnAccount {
+                        Button("Continue on Another Account…", systemImage: "arrow.left.arrow.right",
+                               action: continueOnAccount)
                     }
                     if !showsChat {
                         Button("Send Ctrl-C", systemImage: "stop.circle") { connection.type(Data([0x03])) }
@@ -2962,13 +4777,13 @@ private struct SessionPane: View {
         TerminalRenderer(connection: connection, nativePaste: terminal.isNativeITerm ? pasteIntoNative : nil,
                          signIn: terminal.isLogin, fontSize: fontSize,
                          commandFolds: commandFolds, collapseCommands: canFoldCommands && collapseCommands,
-                         chatShown: showsChat)
+                         takeInputOnTyping: canTakeInputOnTyping, chatShown: showsChat)
         #else
         TerminalRenderer(connection: connection, nativePaste: terminal.isNativeITerm ? pasteIntoNative : nil,
                          signIn: terminal.isLogin, fontSize: fontSize,
                          commandFolds: commandFolds, collapseCommands: canFoldCommands && collapseCommands,
-                         mobileInput: mobileInput,
-                         isShowingHistory: historyDrag?.isDragging == false,
+                         takeInputOnTyping: canTakeInputOnTyping, mobileInput: mobileInput,
+                         isShowingHistory: historyDrag?.isDragging == false || showsChat,
                          onPinch: terminal.isNativeITerm ? nil : zoomText,
                          onHistoryDrag: connection.connected ? updateHistoryDrag : nil)
         #endif
@@ -2994,7 +4809,9 @@ private struct SessionPane: View {
             if reachable, !terminal.isLogin, let activity = terminal.agentActivity {
                 TerminalAgentBadge(activity: activity, showSubagents: false)
                 sessionSubagentCount(activity)
+                modeChip
             }
+            previewControl(compact: false)
             Spacer()
             HStack(spacing: 6) {
                 Circle().fill(connection.connected ? Color.green : Color.orange).frame(width: 6, height: 6)
@@ -3024,7 +4841,8 @@ private struct SessionPane: View {
 
     private var choicePromptAgent: TerminalAgentName? {
         guard connection.youControl, !terminal.isNativeITerm,
-              let agent = terminal.agentActivity?.name, agent == .codex || agent == .claude else { return nil }
+              let agent = terminal.agentActivity?.name,
+              (agentOptions?.capabilities ?? agent.builtinCapabilities).approvals else { return nil }
         return agent
     }
 
@@ -3074,5 +4892,231 @@ private struct SessionPane: View {
     private struct Attachment: Equatable {
         let retry: Int
         let hasViewport: Bool
+    }
+}
+
+// MARK: Command palette
+
+extension TerminalBrowser {
+    /// Opens the palette, or closes it. Ignored while a sheet of the browser is up, as the session shortcuts are.
+    fileprivate func togglePalette() {
+        if showingPalette { showingPalette = false; return }
+        #if os(macOS)
+        guard !adding, !showingServerMode, starting == nil, restartTarget == nil, renameTarget == nil, closeTarget == nil,
+              showingStats == nil, editingAppearance == nil, editingWakeRelay == nil, settingUpAgents == nil,
+              folderEdit == nil, !showingUsage else { return }
+        #endif
+        paletteRecents = PaletteRecents.load().ids
+        showingPalette = true
+    }
+
+    fileprivate func runPalette(_ command: PaletteCommand) {
+        PaletteRecents.load().recording(command.id).save()
+        showingPalette = false
+        #if os(iOS)
+        afterPalette = command.perform
+        #else
+        DispatchQueue.main.async(execute: command.perform)
+        #endif
+    }
+
+    /// Everything the palette can do from the browser's side: jump to a session, start one, host actions, and the
+    /// actions on the open session that the sidebar's context menu has. The open pane adds its own (see `SessionPane`).
+    fileprivate var paletteCommands: [PaletteCommand] {
+        var commands: [PaletteCommand] = []
+        let manyHosts = hosts.count > 1
+        let order = sidebarOrder
+
+        // The open session.
+        if let selection, let host = hosts.first(where: { $0.id == selection.hostID }), let state = states[host.id],
+           let session = state.sessions.first(where: { SessionSelection(hostID: host.id, session: $0) == selection }) {
+            let context = manyHosts ? "\(session.name) · \(host.name)" : session.name
+            if !session.isLogin, session.job_id == nil {
+                commands.append(PaletteCommand(
+                    id: "session.close", title: "Close Session", subtitle: context, icon: "xmark.circle",
+                    keywords: ["end", "kill", "quit", "session"],
+                    isAvailable: { state.sessionClose == true && state.canAttach(to: session) }) {
+                    closeTarget = SessionTarget(host: host, session: session)
+                })
+            }
+            if canMove(session, from: host, in: state) {
+                for item in moveTargets(for: session, from: host) where item.reason == nil {
+                    commands.append(PaletteCommand(
+                        id: "session.move-host.\(item.host.id.uuidString)", title: "Move to \(item.host.name)…", subtitle: context,
+                        icon: "arrow.right.circle", keywords: ["move", "transfer", "host", "send", "session", item.host.name],
+                        isAvailable: { session.moveBlocker == nil }) {
+                        movePreferred = item.host.id
+                        moveTarget = SessionTarget(host: host, session: session)
+                    })
+                }
+            }
+            let folders = order.folders(on: host.id)
+            let current = order.folder(of: session, on: host.id)
+            for folder in folders where folder.id != current {
+                commands.append(PaletteCommand(
+                    id: "session.move.\(folder.id.uuidString)", title: "Move to Folder “\(folder.name)”", subtitle: context,
+                    icon: "folder", keywords: ["move", "folder", "group", "sidebar", folder.name]) {
+                    moveSession(session, to: folder.id, on: host)
+                })
+            }
+            commands.append(PaletteCommand(
+                id: "session.move.new", title: "Move to New Folder…", subtitle: context, icon: "folder.badge.plus",
+                keywords: ["move", "folder", "group", "new", "sidebar"]) {
+                folderEdit = TerminalFolderEdit(hostID: host.id, moving: session)
+            })
+            if current != nil {
+                commands.append(PaletteCommand(
+                    id: "session.move.none", title: "Remove from Folder", subtitle: context, icon: "arrow.up.left.square",
+                    keywords: ["move", "folder", "ungroup", "sidebar"]) {
+                    moveSession(session, to: nil, on: host)
+                })
+            }
+        }
+
+        // New sessions.
+        let startable = destinations
+        if !startable.isEmpty {
+            commands.append(PaletteCommand(id: "new.session", title: "New Session", subtitle: nil, icon: "terminal",
+                                           keywords: ["start", "create", "open", "shell"]) {
+                starting = NewSessionDestinations(choices: startable)
+            })
+            for destination in startable {
+                for agent in destination.agents {
+                    let name = Self.agentName(agent)
+                    var variants: [(label: String?, launch: AgentLaunch)] = [(nil, AgentLaunch(tool: agent.id))]
+                    if agent.accounts.count > 1 {
+                        variants += agent.accounts.map { ($0.name, AgentLaunch(tool: agent.id, account: $0.id)) }
+                    }
+                    for variant in variants {
+                        let title = ["New", name, variant.label, "session"].compactMap { $0 }.joined(separator: " ")
+                        commands.append(PaletteCommand(
+                            id: "new.session.\(destination.id.uuidString).\(agent.id).\(variant.launch.account ?? "")",
+                            title: title, subtitle: manyHosts ? destination.host.name : nil, icon: "plus.circle",
+                            keywords: ["start", "create", agent.id, agent.name, destination.host.name] + (variant.label.map { [$0, "account"] } ?? [])) {
+                            starting = NewSessionDestinations(choices: startable, preferredHost: destination.id,
+                                                              preset: variant.launch)
+                        })
+                    }
+                }
+            }
+        }
+        if let recentRestart {
+            commands.append(PaletteCommand(
+                id: "restart.last", title: "Last Restart", subtitle: recentRestart.session.name, icon: "clock.arrow.circlepath",
+                keywords: ["restart", "again", "relaunch", "restore"]) {
+                restartTarget = recentRestart
+            })
+        }
+        for host in hosts {
+            guard let state = states[host.id], state.problem == nil, let projects = state.projects,
+                  let recovered = state.recoverable else { continue }
+            let closed = recovered.filter { $0.interrupted_by_reboot != true }
+                .sorted { ($0.last_used_at ?? 0) > ($1.last_used_at ?? 0) }.prefix(10)
+            for source in closed {
+                commands.append(PaletteCommand(
+                    id: "restore.\(host.id.uuidString).\(source.id)", title: "Restore \(source.name)",
+                    subtitle: manyHosts ? host.name : "Closed session", icon: "arrow.clockwise",
+                    keywords: ["closed", "reopen", "recover", "managed", host.name]) {
+                    starting = NewSessionDestinations(choices: [SessionDestination(host: host, projects: projects)],
+                                                      recovery: source)
+                })
+            }
+        }
+        commands.append(PaletteCommand(id: "folder.new", title: "New Folder…", subtitle: nil, icon: "folder.badge.plus",
+                                       keywords: ["group", "sidebar", "create"],
+                                       isAvailable: { !hosts.isEmpty }) {
+            if hosts.count == 1, let host = hosts.first {
+                folderEdit = TerminalFolderEdit(hostID: host.id)
+            } else if let host = hosts.first(where: { $0.id == selection?.hostID }) ?? hosts.first {
+                folderEdit = TerminalFolderEdit(hostID: host.id)
+            }
+        })
+
+        // Hosts.
+        for host in hosts {
+            let state = states[host.id]
+            let connected = state?.problem == nil
+            let subtitle = manyHosts ? host.name : nil
+            if connected, !(state?.agents ?? []).isEmpty {
+                commands.append(PaletteCommand(id: "host.setup.\(host.id.uuidString)", title: "Agent Setup", subtitle: subtitle,
+                                               icon: "person.badge.key",
+                                               keywords: ["claude", "codex", "hooks", "accounts", "instructions", host.name]) {
+                    settingUpAgents = host
+                })
+            }
+            if connected {
+                commands.append(PaletteCommand(id: "host.stats.\(host.id.uuidString)", title: "Device Stats", subtitle: subtitle,
+                                               icon: "gauge.with.dots.needle.33percent",
+                                               keywords: ["cpu", "memory", "disk", "battery", "version", host.name]) {
+                    showingStats = host
+                })
+            }
+        }
+        commands.append(PaletteCommand(id: "usage", title: "Agent Usage", subtitle: nil, icon: "chart.pie",
+                                       keywords: ["limits", "quota", "claude", "codex", "resets", "subscription"],
+                                       isAvailable: { !usageHosts.isEmpty }) {
+            usageBar.expanded = false
+            showingUsage = true
+        })
+        commands.append(PaletteCommand(id: "crews", title: "Crews", subtitle: nil, icon: "person.3",
+                                       keywords: ["crew", "master", "slave", "agents", "board", "team"],
+                                       isAvailable: { !crewAgents.isEmpty }) { showingCrews = true })
+        commands.append(PaletteCommand(id: "host.add", title: "Add Host", subtitle: nil, icon: "desktopcomputer",
+                                       keywords: ["pair", "connect", "server", "device"]) { adding = true })
+        #if os(macOS)
+        commands.append(PaletteCommand(id: "server-mode", title: "Server Mode", subtitle: nil, icon: "server.rack",
+                                       keywords: ["share", "this mac", "host", "remote", "pairing"]) { showingServerMode = true })
+        commands.append(PaletteCommand(id: "sessions.next", title: "Next Session", subtitle: nil, icon: "chevron.down",
+                                       keywords: ["switch", "down"], shortcut: "⌥⌘↓") { navigateSessions(1) })
+        commands.append(PaletteCommand(id: "sessions.previous", title: "Previous Session", subtitle: nil, icon: "chevron.up",
+                                       keywords: ["switch", "up"], shortcut: "⌥⌘↑") { navigateSessions(-1) })
+        #endif
+        commands.append(PaletteCommand(id: "group-by-project", title: groupByProject ? "Show Flat List" : "Group by Project",
+                                       subtitle: nil, icon: groupByProject ? "list.bullet" : "folder",
+                                       keywords: ["sidebar", "sessions", "projects", "flat", "list", "toggle"],
+                                       isAvailable: { states.values.contains(where: \.canGroupByProject) }) {
+            groupByProject.toggle()
+        })
+        let placement = usageBar.placement
+        commands.append(PaletteCommand(id: "usage-bar.dock", title: "Dock Usage Bar to Sidebar", subtitle: nil, icon: "sidebar.left",
+                                       keywords: ["notch", "gauges", "bar", "place", "dock"],
+                                       isAvailable: { placement != .docked }) { usageBar.move(to: .docked) })
+        commands.append(PaletteCommand(id: "usage-bar.left", title: "Move Usage Bar to Left Edge",
+                                       subtitle: nil, icon: "rectangle.lefthalf.inset.filled",
+                                       keywords: ["notch", "gauges", "bar", "place", "dock", "fold"],
+                                       isAvailable: { placement != .left }) { usageBar.move(to: .left) })
+        commands.append(PaletteCommand(id: "usage-bar.right", title: "Move Usage Bar to Right Edge",
+                                       subtitle: nil, icon: "rectangle.righthalf.inset.filled",
+                                       keywords: ["notch", "gauges", "bar", "place", "dock", "fold"],
+                                       isAvailable: { placement != .right }) { usageBar.move(to: .right) })
+
+        // Every session on every host, last: they are many, and the query is what finds them.
+        for host in hosts {
+            guard let state = states[host.id] else { continue }
+            let folders = order.folders(on: host.id)
+            for session in orderedSessions(on: host, state: state) {
+                let identity = SessionSelection(hostID: host.id, session: session)
+                let folder = order.folder(of: session, on: host.id).flatMap { id in folders.first { $0.id == id }?.name }
+                let project = session.projectID.flatMap { id in state.projects?.first { $0.id == id } }
+                let projectName = session.projectID.map { state.projectName(for: $0) }
+                let agent = session.agentActivity?.name?.label
+                let context = [host.name, folder, projectName, session.branch, agent].compactMap { $0 }
+                commands.append(PaletteCommand(
+                    id: "jump.\(host.id.uuidString).\(session.stableIdentity.joined(separator: "."))",
+                    title: session.name, subtitle: context.joined(separator: " · "), icon: session.isLogin ? "person.badge.key" : "terminal",
+                    keywords: context + [session.agent_name, project?.directory].compactMap { $0 },
+                    isAvailable: { selection != identity && state.canOpen(session) }) {
+                    select(session, on: host)
+                })
+            }
+        }
+        return commands
+    }
+
+    fileprivate static func agentName(_ agent: TerminalAgentOption) -> String {
+        switch agent.id {
+        case "claude": "Claude"
+        default: agent.name
+        }
     }
 }

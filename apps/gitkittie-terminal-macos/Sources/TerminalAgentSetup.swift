@@ -14,6 +14,18 @@ struct AgentSetupContext {
     var maySetup: Bool
     /// Names of other connected hosts whose instructions folder is at a different revision.
     var differingHosts: [String] = []
+    var autoRestore = false
+    var mayEditHostSettings = false
+    var unattendedRestart: TerminalUnattendedRestart?
+    /// Where the host puts session worktrees, whether that was chosen, and the default.
+    var worktreeRoot: String?
+    var worktreeRootCustom = false
+    var worktreeRootDefault: String?
+    var applyWorktreeRoot: (String, Bool) -> Void = { _, _ in }
+    var applyAutoRestore: (Bool) -> Void = { _ in }
+    /// Each account's fallback ("claude/.claude-work") and how a change is handed back to the inventory.
+    var accountFallbacks: [String: TerminalAccountFallback] = [:]
+    var applyAccountFallbacks: ([String: TerminalAccountFallback]) -> Void = { _ in }
     var apply: ([TerminalAgentOption]) -> Void = { _ in }
 }
 
@@ -113,6 +125,18 @@ struct AgentSetupView: View {
     @State private var refreshed: [TerminalAgentOption]?
     @State private var busy: String?
     @State private var issue: String?
+    @State private var autoRestore: Bool?
+    @State private var worktreeRoot = ""
+    @State private var worktreeRootLoaded = false
+    @State private var savedWorktreeRoot: (root: String, custom: Bool)?
+    @State private var savedFallbacks: [String: TerminalAccountFallback]?
+    @State private var fallbackTarget: FallbackTarget?
+
+    private struct FallbackTarget: Identifiable {
+        let agent: TerminalAgentOption
+        let account: TerminalAgentAccount
+        var id: String { "\(agent.id)/\(account.id)" }
+    }
 
     private struct SetupReply: Decodable { let agents: [TerminalAgentOption] }
     private struct SetupRequest: Encodable {
@@ -126,14 +150,28 @@ struct AgentSetupView: View {
     var body: some View {
         TerminalSheet(title: "Agent Setup") {
             List {
+                // What is happening and what went wrong come first: below a long list they were never seen.
+                if let busy { Section { ProgressView(busy) } }
+                if let issue {
+                    Section {
+                        Label(issue, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                }
+                if !context.maySetup {
+                    Section {
+                        Label("This device may look at the setup but not change it. Turn things on from Terminal on that Mac, or from a device allowed to manage it.",
+                              systemImage: "lock")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
                 instructionsSection
+                restartSection
+                worktreeSection
                 ForEach(shown) { agent in
                     Section(agent.name) {
                         ForEach(agent.accounts) { account in accountRows(agent, account) }
                     }
                 }
-                if let busy { Section { ProgressView(busy) } }
-                if let issue { Section { Text(issue).foregroundStyle(.orange) } }
             }
         } secondary: {
         } primary: {
@@ -142,7 +180,19 @@ struct AgentSetupView: View {
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 360)
         #endif
+        .sheet(item: $fallbackTarget) { target in
+            AccountFallbackSheet(
+                host: host, key: target.id, accountTitle: target.account.name,
+                choices: target.agent.accounts.filter { $0.id != target.account.id }
+                    .map { AccountFallbackSheet.Choice(id: $0.id, title: "\(target.agent.name) \($0.name)") },
+                current: fallbacks[target.id], canEdit: context.mayEditHostSettings) { settings in
+                savedFallbacks = settings
+                context.applyAccountFallbacks(settings)
+            }
+        }
     }
+
+    private var fallbacks: [String: TerminalAccountFallback] { savedFallbacks ?? context.accountFallbacks }
 
     @ViewBuilder private var instructionsSection: some View {
         Section("Global Instructions") {
@@ -160,6 +210,96 @@ struct AgentSetupView: View {
         }
     }
 
+    @ViewBuilder private var restartSection: some View {
+        Section("After a Restart") {
+            Toggle(isOn: Binding(get: { autoRestore ?? context.autoRestore }, set: setAutoRestore)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Restore Sessions Automatically")
+                    Text("Reopens the sessions that were running, with their agent conversations. Nothing is sent to the agents.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!context.mayEditHostSettings || busy != nil)
+            if let warning = context.unattendedRestart?.warning {
+                Text(warning).font(.callout).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var chosenWorktreeRoot: String {
+        let custom = savedWorktreeRoot?.custom ?? context.worktreeRootCustom
+        return custom ? savedWorktreeRoot?.root ?? context.worktreeRoot ?? "" : ""
+    }
+
+    @ViewBuilder private var worktreeSection: some View {
+        if context.worktreeRootDefault != nil {
+            Section("Worktrees") {
+                TextField("Location", text: $worktreeRoot, prompt: Text(context.worktreeRootDefault ?? ""))
+                    .font(.body.monospaced())
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+                    .disabled(!context.mayEditHostSettings || busy != nil)
+                    .onAppear {
+                        if !worktreeRootLoaded {
+                            worktreeRoot = chosenWorktreeRoot
+                            worktreeRootLoaded = true
+                        }
+                    }
+                    .onSubmit { saveWorktreeRoot(worktreeRoot) }
+                    .accessibilityIdentifier("worktree-location")
+                Text("A session started with its own worktree gets a folder here, named after the repository and the branch. Leave it empty to use \(context.worktreeRootDefault ?? "the default").")
+                    .font(.caption).foregroundStyle(.secondary)
+                if context.mayEditHostSettings {
+                    HStack {
+                        Button("Save Location") { saveWorktreeRoot(worktreeRoot) }
+                            .disabled(busy != nil || worktreeRoot == chosenWorktreeRoot)
+                        if !chosenWorktreeRoot.isEmpty {
+                            Button("Use Default") { worktreeRoot = ""; saveWorktreeRoot("") }.disabled(busy != nil)
+                        }
+                    }
+                } else {
+                    Text("Only a device that manages this host can change it.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func saveWorktreeRoot(_ path: String) {
+        guard busy == nil, context.mayEditHostSettings else { return }
+        busy = "Saving…"
+        issue = nil
+        Task {
+            defer { busy = nil }
+            do {
+                let saved = try await TerminalHTTP.saveWorktreeRoot(path.trimmingCharacters(in: .whitespacesAndNewlines), on: host)
+                context.applyWorktreeRoot(saved.root, saved.custom)
+                savedWorktreeRoot = saved
+                worktreeRoot = saved.custom ? saved.root : ""
+            } catch {
+                issue = error.localizedDescription
+            }
+        }
+    }
+
+    private func setAutoRestore(_ enabled: Bool) {
+        guard busy == nil else { return }
+        busy = "Saving…"
+        issue = nil
+        Task {
+            defer { busy = nil }
+            do {
+                let saved = try await TerminalHTTP.saveAutoRestore(enabled, on: host)
+                autoRestore = saved
+                context.applyAutoRestore(saved)
+            } catch {
+                issue = error.localizedDescription
+            }
+        }
+    }
+
     private func revisionLine(_ folder: TerminalAgentInstructions) -> String {
         guard let revision = folder.revision else { return "No revision recorded" }
         guard let committed = folder.committed_at else { return "Revision \(revision)" }
@@ -173,10 +313,53 @@ struct AgentSetupView: View {
         }
         statusRow("Reports activity to Terminal", value: account.hooks, on: "On", off: "Off",
                   unknown: "Not checked", action: "hooks", button: "Turn On", agent, account)
+        if account.usage != nil {
+            statusRow("Usage Limits", value: account.usage, on: "On", off: "Off",
+                      unknown: "Not checked", action: "usage", button: "Turn On", agent, account)
+            if account.usage == true {
+                HStack {
+                    Text("Limits appear after Claude's next reply on this account.").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if context.maySetup {
+                        Button("Turn Off") { run("usage-remove", agent, account) }
+                            .disabled(busy != nil)
+                            .accessibilityLabel("Turn off Usage Limits for \(agent.name), \(account.name)")
+                    }
+                }
+            }
+        } else if agent.id == "claude" {
+            // An older host does not report this at all: say so, instead of leaving the row out.
+            LabeledContent("Usage Limits") {
+                Text("Update Terminal on this host").foregroundStyle(.secondary)
+            }
+        }
         if account.instructions != nil {
             statusRow("Global instructions", value: account.instructions, on: "Linked", off: "Not linked",
                       unknown: "Not checked", action: "instructions", button: "Link", agent, account)
         }
+        if agent.accounts.count > 1 { fallbackRow(agent, account) }
+    }
+
+    /// What this account does when its limit runs out, and the way to change it.
+    private func fallbackRow(_ agent: TerminalAgentOption, _ account: TerminalAgentAccount) -> some View {
+        let setting = fallbacks["\(agent.id)/\(account.id)"]
+        let titles = (setting?.to ?? []).map { id in
+            agent.accounts.first { $0.id == id }.map { "\(agent.name) \($0.name)" } ?? id
+        }
+        return LabeledContent {
+            HStack(spacing: 10) {
+                Text(setting?.summary(titles: titles) ?? "Off")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                Button(context.mayEditHostSettings ? "Edit" : "View") {
+                    fallbackTarget = FallbackTarget(agent: agent, account: account)
+                }
+                .disabled(busy != nil)
+                .accessibilityLabel("Fallback for \(agent.name), \(account.name)")
+            }
+        } label: {
+            Text("Fallback")
+        }
+        .accessibilityIdentifier("fallback-row")
     }
 
     private func statusRow(_ title: String, value: Bool?, on: String, off: String, unknown: String,
@@ -199,7 +382,12 @@ struct AgentSetupView: View {
 
     private func run(_ action: String, _ agent: TerminalAgentOption, _ account: TerminalAgentAccount) {
         guard busy == nil else { return }
-        busy = action == "hooks" ? "Turning on activity reports…" : "Linking instructions…"
+        switch action {
+        case "hooks": busy = "Turning on activity reports…"
+        case "usage": busy = "Turning on usage limits…"
+        case "usage-remove": busy = "Turning off usage limits…"
+        default: busy = "Linking instructions…"
+        }
         issue = nil
         Task {
             defer { busy = nil }
@@ -209,9 +397,15 @@ struct AgentSetupView: View {
                 request.httpBody = try JSONEncoder().encode(SetupRequest(tool: agent.id, account: account.id, action: action))
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 let reply: SetupReply = try await TerminalHTTP.fetch(request, on: host)
-                refreshed = reply.agents
-                context.apply(reply.agents)
-                didRefresh(reply.agents)
+                // The reply carries no names or flags; they stay as the inventory gave them.
+                let options = reply.agents.map { option in
+                    var kept = option
+                    kept.info = agents.first { $0.id == option.id }?.info
+                    return kept
+                }
+                refreshed = options
+                context.apply(options)
+                didRefresh(options)
             } catch {
                 issue = error.localizedDescription
             }

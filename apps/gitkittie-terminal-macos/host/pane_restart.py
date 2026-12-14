@@ -8,6 +8,7 @@ import re
 import signal
 import sqlite3
 import stat
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import UUID
@@ -55,8 +56,11 @@ class Restart:
         return self.socket, self.session, self.generation
 
 
+LOCK_WAIT_SECONDS = 15
+
+
 class PaneRestarts:
-    def __init__(self, tmux, database: Path, *, grace_seconds=3):
+    def __init__(self, tmux, database: Path, *, grace_seconds=3, lock_wait=LOCK_WAIT_SECONDS):
         self.tmux = tmux
         self.grace_seconds = grace_seconds
         self.jobs = {}
@@ -65,7 +69,7 @@ class PaneRestarts:
         fd = os.open(lockfile, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             self.validate_private(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.acquire(fd, lock_wait)
             db_fd = os.open(database, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             try:
                 self.validate_private(db_fd)
@@ -84,6 +88,21 @@ class PaneRestarts:
         """)
         self.db.execute("CREATE TABLE IF NOT EXISTS retention (id TEXT PRIMARY KEY, original TEXT NOT NULL)")
         self.db.commit()
+
+    @staticmethod
+    def acquire(fd, wait):
+        """Take the restart lock. One host holds it at a time; a host that is starting while the
+        previous one is still shutting down (it awaits its restart jobs first) waits for it, up to
+        `wait` seconds, instead of failing at once with EAGAIN (GITKITTIE-206)."""
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Another Terminal host is still running on this state folder.") from None
+                time.sleep(0.1)
 
     @staticmethod
     def validate_private(fd):

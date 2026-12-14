@@ -1,6 +1,8 @@
 #if os(macOS)
 import AppKit
+import Darwin
 import Foundation
+import Network
 import Observation
 import SwiftUI
 
@@ -73,6 +75,9 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
     private var crashWatcher: Process?
     private(set) var crashWatchProblem: String?
     private var pairingMonitor: Task<Void, Never>?
+    /// Watches the network, so Server Mode comes up once there is one and follows a new address.
+    private var pathMonitor: NWPathMonitor?
+    private var networkRetry: Task<Void, Never>?
 
     let agentSleepPrevention = MacAgentSleepPrevention()
     private(set) var keepAwakeForAgents = UserDefaults.standard.bool(forKey: keepAwakeKey)
@@ -98,6 +103,73 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
     func restoreAtLaunch() async {
         await restore()
         await retryMissingService()
+        watchNetwork()
+    }
+
+    /// Server Mode is on, but the network side isn't running: the Mac had no address when it
+    /// started (just after login, before Wi-Fi joined), so only "This Mac" is served.
+    var waitsForNetwork: Bool { UserDefaults.standard.bool(forKey: Self.enabledKey) && !enabled }
+
+    /// When the network comes up or changes, bring Server Mode's network side up, or move it to
+    /// the Mac's new address. Without this a Mac that started before its Wi-Fi stays local-only
+    /// until Server Mode is switched off and on by hand.
+    private func watchNetwork() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor [weak self] in self?.networkChanged() }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: .main)
+        // Also once now: the network may have come up between the start and the watch.
+        networkChanged()
+    }
+
+    private func networkChanged() {
+        networkRetry?.cancel()
+        networkRetry = Task { [weak self] in
+            // An interface is up before DHCP has given it an address: look again a few times.
+            for delay in [1, 4, 10, 30] {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, !self.quitting, self.available else { return }
+                if self.busy { continue }
+                guard let address = Self.lanAddress() else { continue }
+                if self.waitsForNetwork {
+                    await self.change(enabled: true)
+                    // Still no network side: keep "This Mac" served and try again later.
+                    if self.profile == nil { await self.change(enabled: false); UserDefaults.standard.set(true, forKey: Self.enabledKey) }
+                    if self.enabled { return }
+                } else if self.enabled, let current = self.profile?.lan_url?.host, current != address {
+                    // A new address: the service is bound to the old one.
+                    await self.change(enabled: true)
+                    if self.enabled { return }
+                } else {
+                    return
+                }
+            }
+        }
+    }
+
+    /// The Mac's local network address as the host helper picks it (`local_interface` in
+    /// desktop_host.py): the first `en` interface that is up, IPv4, not link-local.
+    private static func lanAddress() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+        var found: [(String, String)] = []
+        for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let entry = pointer.pointee
+            let name = String(cString: entry.ifa_name)
+            guard name.hasPrefix("en"), entry.ifa_flags & UInt32(IFF_UP) != 0,
+                  let address = entry.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let text = String(cString: host)
+            if !text.hasPrefix("169.254.") { found.append((name, text)) }
+        }
+        return found.sorted { $0.0 < $1.0 }.first?.1
     }
 
     private func retryMissingService() async {
@@ -162,6 +234,10 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             try await waitForLocalHost(updated, service: service)
             serviceReadyAt = .now
             profile = updated
+            // A host is up: a failure from an earlier start (another host still holding the state,
+            // no network yet) no longer describes it (GITKITTIE-206).
+            problem = nil
+            discoveryProblem = nil
             monitorAgentSleep()
             enabled = requested
             UserDefaults.standard.set(requested, forKey: Self.enabledKey)
@@ -360,6 +436,8 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
     func stopOnQuit() {
         quitting = true
         recoveryTask?.cancel()
+        networkRetry?.cancel()
+        pathMonitor?.cancel()
         agentSleepPrevention.stop()
         watchForCrash(false)
         stopAdvertising()
@@ -495,6 +573,13 @@ struct MacServerModeView: View {
                 }))
                 .accessibilityIdentifier("terminal-server-mode-toggle")
                 .disabled(server.busy || !server.available)
+                if server.waitsForNetwork, !server.busy {
+                    // On, but started before this Mac had a network: it opens up by itself once it has one.
+                    Label("Waiting for a network. Other devices can connect as soon as this Mac has one.",
+                          systemImage: "wifi.exclamationmark")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("terminal-server-mode-waiting")
+                }
                 if server.enabled {
                     if let name = server.advertisedName {
                         LabeledContent("Visible on your network as", value: name)
