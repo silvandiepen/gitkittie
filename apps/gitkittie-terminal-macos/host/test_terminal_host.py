@@ -629,6 +629,13 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/v1/attach", params=target, headers=self.headers("a"))
         self.assertEqual(response.status, 409)
 
+    async def test_ping_answers_known_devices_only(self):
+        self.assertEqual((await self.client.get("/v1/ping")).status, 401)
+        self.assertEqual((await self.client.get("/v1/ping", headers={"Authorization": "Bearer " + "z" * 32})).status, 401)
+        response = await self.client.get("/v1/ping", headers=self.headers("c"))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), {"ok": True})
+
     async def test_inventory_works_with_an_ascii_locale(self):
         expected = await self.context()
         with patch.dict(os.environ, {"LANG": "C", "LC_ALL": "C", "LC_CTYPE": "C"}):

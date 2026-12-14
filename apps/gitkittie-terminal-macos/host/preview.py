@@ -83,13 +83,54 @@ def listeners_from(connections, name="") -> list[Listener]:
     return found
 
 
-def listening(root_pid: int) -> list[Listener]:
+def process_tree() -> dict[int, list[int]]:
+    """Every process's children, from one pass over the process table.
+
+    `Process.children()` scans the whole table on each call. Asking it once per session made the
+    inventory slow enough that the app gave up on its own host and restarted it (GKTERM-058).
+    """
+    tree: dict[int, list[int]] = {}
+    for process in psutil.process_iter(["ppid"]):
+        parent = process.info.get("ppid")
+        if parent is not None:
+            tree.setdefault(parent, []).append(process.pid)
+    return tree
+
+
+def descendants(root_pid: int, tree: dict[int, list[int]]) -> list[int]:
+    found, pending, seen = [], [root_pid], {root_pid}
+    while pending:
+        for child in tree.get(pending.pop(), ()):
+            if child not in seen:
+                seen.add(child)
+                found.append(child)
+                pending.append(child)
+    return found
+
+
+def listening_many(root_pids) -> dict[int, list[Listener]]:
+    """`listening` for several process trees, sharing one look at the process table."""
+    roots = list(dict.fromkeys(root_pids))
+    if not roots:
+        return {}
+    tree = process_tree()
+    return {pid: listening(pid, tree) for pid in roots}
+
+
+def listening(root_pid: int, tree: dict[int, list[int]] | None = None) -> list[Listener]:
     """Listening loopback/wildcard TCP ports of a process and everything it started, one entry per port."""
     try:
         root = psutil.Process(root_pid)
-        processes = [root, *root.children(recursive=True)]
     except psutil.Error:
         return []
+    if tree is None:
+        tree = process_tree()
+    processes = [root]
+    for pid in descendants(root_pid, tree):
+        try:
+            processes.append(psutil.Process(pid))
+        except psutil.Error:
+            continue
     ports: dict[int, Listener] = {}
     for process in processes:
         try:
@@ -150,16 +191,51 @@ class Previews:
         self.ttl = ttl
         self.detected: dict[tuple, tuple[float, list[dict], dict[int, Listener]]] = {}
         self.client: ClientSession | None = None
+        self.scanning = asyncio.Lock()
+
+    @staticmethod
+    def key(session):
+        return session.socket, session.id, session.generation
+
+    @staticmethod
+    def detectable(session):
+        return session.kind == "tmux" and not session.job_id and session.pane_pid
+
+    def cached(self, session, now):
+        found = self.detected.get(self.key(session))
+        return found if found and now - found[0] < self.ttl else None
 
     async def for_session(self, tmux, session, *, fresh=False) -> tuple[list[dict], dict[int, Listener]]:
-        if session.kind != "tmux" or session.job_id or not session.pane_pid:
+        if not self.detectable(session):
             return [], {}
-        key = (session.socket, session.id, session.generation)
-        now = time.monotonic()
-        cached = self.detected.get(key)
-        if cached and not fresh and now - cached[0] < self.ttl:
+        cached = None if fresh else self.cached(session, time.monotonic())
+        if cached:
             return cached[1], cached[2]
         found = await asyncio.to_thread(listening, session.pane_pid)
+        return await self.remember(tmux, session, found)
+
+    async def for_sessions(self, tmux, sessions) -> list[tuple[list[dict], dict[int, Listener]]]:
+        """`for_session` for a whole inventory: one look at the process table for every session.
+
+        Concurrent inventories wait for the look in progress and then share its result from the cache,
+        instead of each starting their own.
+        """
+        async with self.scanning:
+            now = time.monotonic()
+            missing = [session for session in sessions
+                       if self.detectable(session) and not self.cached(session, now)]
+            if missing:
+                found = await asyncio.to_thread(listening_many, [session.pane_pid for session in missing])
+                await asyncio.gather(*(self.remember(tmux, session, found.get(session.pane_pid, []))
+                                       for session in missing), return_exceptions=True)
+        now = time.monotonic()
+        results = []
+        for session in sessions:
+            cached = self.cached(session, now) if self.detectable(session) else None
+            results.append((cached[1], cached[2]) if cached else ([], {}))
+        return results
+
+    async def remember(self, tmux, session, found):
         seen = []
         if found and re.fullmatch(r"%[0-9]+", session.pane or ""):
             try:
@@ -171,7 +247,8 @@ class Previews:
                 seen = urls_in_output(screen.decode("utf-8", errors="replace"))
         previews = describe(found, seen)
         allowed = {listener.port: listener for listener in found if listener.port in {p["port"] for p in previews}}
-        self.detected[key] = (now, previews, allowed)
+        now = time.monotonic()
+        self.detected[self.key(session)] = (now, previews, allowed)
         for stale in [other for other, value in self.detected.items() if now - value[0] > 60]:
             del self.detected[stale]
         return previews, allowed

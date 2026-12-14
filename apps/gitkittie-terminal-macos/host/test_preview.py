@@ -6,9 +6,12 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from collections import namedtuple
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import psutil
 from aiohttp import ClientSession, WSMsgType, web
@@ -96,6 +99,29 @@ class ListenerParsingTests(unittest.TestCase):
         self.assertNotIn(port, [item.port for item in preview.listening(child.pid + 0) if False])
         self.assertEqual(preview.listening(2 ** 30), [])
 
+    def test_listening_many_looks_at_the_process_table_once(self):
+        script = ("import socket,sys,time;s=socket.socket();s.bind(('127.0.0.1',0));s.listen();"
+                  "print(s.getsockname()[1],flush=True);time.sleep(30)")
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        sibling = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
+        self.addCleanup(sibling.wait)
+        self.addCleanup(sibling.kill)
+        port = int(child.stdout.readline())
+        with patch.object(preview, "process_tree", wraps=preview.process_tree) as tree:
+            found = preview.listening_many([os.getpid(), sibling.pid, os.getpid(), 2 ** 30])
+        self.assertEqual(tree.call_count, 1)
+        self.assertEqual(set(found), {os.getpid(), sibling.pid, 2 ** 30})
+        self.assertIn(port, [item.port for item in found[os.getpid()]])
+        self.assertNotIn(port, [item.port for item in found[sibling.pid]])
+        self.assertEqual(found[2 ** 30], [])
+
+    def test_descendants_walks_the_whole_tree(self):
+        tree = {1: [2, 3], 2: [4], 4: [5], 9: [10]}
+        self.assertEqual(sorted(preview.descendants(1, tree)), [2, 3, 4, 5])
+        self.assertEqual(preview.descendants(10, tree), [])
+
     def test_unrelated_process_tree_does_not_see_it(self):
         sibling = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
         self.addCleanup(sibling.wait)
@@ -177,6 +203,35 @@ SERVER = textwrap.dedent('''
 
     asyncio.run(main())
 ''')
+
+
+class SessionBatchTests(unittest.IsolatedAsyncioTestCase):
+    def session(self, pid, number):
+        return SimpleNamespace(kind="tmux", job_id=None, pane_pid=pid, pane=f"%{number}",
+                               socket="test", id=f"${number}", generation="g")
+
+    async def test_concurrent_inventories_share_one_look(self):
+        previews = preview.Previews()
+        sessions = [self.session(100 + number, number) for number in range(5)]
+        calls = []
+
+        def scan(pids):
+            calls.append(list(pids))
+            time.sleep(0.2)
+            return {pid: [] for pid in pids}
+
+        with patch.object(preview, "listening_many", side_effect=scan):
+            first, second = await asyncio.gather(previews.for_sessions(None, sessions),
+                                                 previews.for_sessions(None, sessions))
+        self.assertEqual(calls, [[100, 101, 102, 103, 104]])
+        self.assertEqual(first, [([], {})] * 5)
+        self.assertEqual(second, first)
+
+    async def test_sessions_without_a_pane_process_are_skipped(self):
+        previews = preview.Previews()
+        job = SimpleNamespace(kind="tmux", job_id="job", pane_pid=5, pane="%1", socket="t", id="$1", generation="g")
+        with patch.object(preview, "listening_many", side_effect=AssertionError("no scan expected")):
+            self.assertEqual(await previews.for_sessions(None, [job]), [([], {})])
 
 
 class ProxyTests(unittest.IsolatedAsyncioTestCase):
