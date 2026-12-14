@@ -388,6 +388,7 @@ struct TerminalUsagePanel: View {
     @State private var settingUp: TerminalHost?
     @State private var fallbackTarget: FallbackTarget?
     @State private var tool = "claude"
+    @State private var showingStats = false
 
     private struct FallbackTarget: Identifiable {
         let host: TerminalHost
@@ -428,6 +429,7 @@ struct TerminalUsagePanel: View {
             }
         } secondary: {
             Button("Refresh") { Task { await model.refresh(hosts) } }.disabled(model.refreshing)
+            Button("Stats", systemImage: "chart.bar.xaxis") { showingStats = true }
         } primary: {
             Button("Done") { dismiss() }
         }
@@ -436,6 +438,7 @@ struct TerminalUsagePanel: View {
         #endif
         .task { await model.refresh(hosts) }
         .onChange(of: hidden) { Task { await model.refresh(hosts) } }
+        .sheet(isPresented: $showingStats) { TerminalStatsView(hosts: hosts) }
         .sheet(item: $settingUp, onDismiss: { Task { await model.refresh(hosts) } }) { setupSheet($0) }
         .sheet(item: $fallbackTarget, onDismiss: { Task { await model.refresh(hosts) } }) { target in
             AccountFallbackSheet(
