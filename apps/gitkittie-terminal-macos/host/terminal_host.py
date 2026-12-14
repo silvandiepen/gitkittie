@@ -53,6 +53,8 @@ import conversations
 import preview
 import session_git
 import session_move_host
+import inbox
+import inbox_draft
 import sidebar_layout
 from sidebar_layout import SidebarLayout
 from session_git import quick_branch
@@ -468,6 +470,11 @@ class Host:
                 if "worktree_root" not in {column[1] for column in self.restarts.db.execute("PRAGMA table_info(host_settings)")}:
                     self.restarts.db.execute("ALTER TABLE host_settings ADD COLUMN worktree_root TEXT")
         self.sidebar = SidebarLayout(self.restarts.db) if self.restarts is not None else None
+        self.inbox = inbox.InboxState(self.restarts.db) if self.restarts is not None else None
+        self.wait_since = inbox.WaitSince(self.restarts.db) if self.restarts is not None else None
+        self.draft_slots = asyncio.Semaphore(2)
+        self.draft_timeout = inbox_draft.TIMEOUT
+        self.drafting = set()
         self.new_sessions = NewSessions(tmux, projects or {}, self.restarts.db, boot_id, agent_instructions) if may_launch and self.restarts else None
         self.jobs = ProjectJobs(tmux, projects, job_profiles, self.restarts.db, job_root) if job_profiles else None
         self.native_input = asyncio.Lock()
@@ -647,6 +654,104 @@ class Host:
             return web.json_response({**conflict.current, "may_edit": True}, status=409,
                                     headers={"Cache-Control": "no-store"})
         return web.json_response(self.sidebar_payload(device), headers={"Cache-Control": "no-store"})
+
+    def inbox_payload(self, device):
+        return {**self.inbox.read(), "may_edit": device.control}
+
+    async def inbox_state(self, request):
+        device = self.authenticate(request)
+        if self.inbox is None:
+            raise web.HTTPNotFound(text="This host keeps no inbox state.")
+        return web.json_response(self.inbox_payload(device), headers={"Cache-Control": "no-store"})
+
+    async def edit_inbox_state(self, request):
+        device = self.authenticate(request)
+        if self.inbox is None:
+            raise web.HTTPNotFound(text="This host keeps no inbox state.")
+        if not device.control:
+            raise web.HTTPForbidden(text="This device cannot change the shared inbox.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid inbox state.")
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(text="Invalid inbox state.")
+        try:
+            self.inbox.write(body.get("base_revision"), body.get("items"))
+        except inbox.Invalid as error:
+            raise web.HTTPBadRequest(text=str(error))
+        except inbox.Conflict as conflict:
+            return web.json_response({**conflict.current, "may_edit": True}, status=409,
+                                    headers={"Cache-Control": "no-store"})
+        return web.json_response(self.inbox_payload(device), headers={"Cache-Control": "no-store"})
+
+    def draft_account(self, session, path):
+        """The Claude account folder a draft runs on: the session's own, else the default one."""
+        home = Path.home()
+        if session.agent_name == "claude" and path is not None:
+            for root in conversations.account_roots("claude", home, "projects"):
+                if Path(path).resolve().is_relative_to(root):
+                    return root.parent
+        folders = agent_launch.account_folders(agent_launch.AGENTS["claude"], home)
+        for folder in folders:
+            if folder.name == ".claude":
+                return folder
+        return folders[0] if folders else None
+
+    async def inbox_draft(self, request):
+        """Drafts a reply for a session that waits on the person, with a small model, on demand.
+
+        It costs tokens on the session's own subscription, so it runs only when the person asks, one at a time per
+        session and two at a time on the host."""
+        device = self.authenticate(request)
+        if not device.control:
+            raise web.HTTPForbidden(text="This device cannot draft replies.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid draft request.")
+        if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("socket", "id", "generation")):
+            raise web.HTTPBadRequest(text="Invalid draft request.")
+        key = (body["socket"], body["id"], body["generation"])
+        if key[0] == "iterm2":
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        session = await self.tmux.resolve(*key, read_activity=True)
+        if not self.can_view(device, session):
+            raise web.HTTPForbidden(text="This session belongs to another device.")
+        if session.kind != "tmux" or session.agent_name not in conversations.AGENTS:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        if key in self.drafting:
+            raise web.HTTPConflict(text="A draft for this session is already being written.")
+        status, data, _ = await self.tmux.run(
+            session.socket, "display-message", "-p", "-t", session.id,
+            "#{pane_pid}\t#{pane_tty}\t#{@gitkittie_agent_state}\t#{pane_current_path}")
+        fields = data.decode("utf-8", errors="replace").rstrip("\n").split("\t", 3) if status == 0 else []
+        path = await asyncio.to_thread(self.conversation_file, session, *fields) if len(fields) == 4 else None
+        if path is None:
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        account = self.draft_account(session, path)
+        if account is None:
+            raise web.HTTPServiceUnavailable(text="No Claude account on this host to write a draft with.")
+        try:
+            page = await asyncio.to_thread(conversations.read_page, path, session.agent_name, limit=40)
+            prompt = inbox_draft.build_prompt(page["messages"])
+        except (OSError, conversations.BadOffset):
+            raise web.HTTPNotFound(text="No conversation found for this session.")
+        except inbox_draft.DraftError as error:
+            raise web.HTTPNotFound(text=str(error))
+        self.drafting.add(key)
+        try:
+            async with self.draft_slots:
+                text = await inbox_draft.draft(prompt, account, tool_search_path(),
+                                               timeout=self.draft_timeout)
+        except inbox_draft.DraftError as error:
+            failure = {503: web.HTTPServiceUnavailable, 504: web.HTTPGatewayTimeout}.get(error.status, web.HTTPBadGateway)
+            raise failure(text=str(error))
+        finally:
+            self.drafting.discard(key)
+        return web.json_response({"draft": text, "model": inbox_draft.MODEL, "account": account.name,
+                                  "agent": "claude", "same_agent": session.agent_name == "claude"},
+                                 headers={"Cache-Control": "no-store"})
 
     def appearance(self):
         row = self.restarts.db.execute(
@@ -848,6 +953,10 @@ class Host:
             await self.automatic_restore(failed_sockets=list(errors))
         if self.sidebar is not None and not errors:
             self.sidebar.observe(sessions)
+        if self.wait_since is not None:
+            self.wait_since.annotate(sessions, complete=not errors)
+        if self.inbox is not None and not errors:
+            self.inbox.observe(sessions)
         projects = self.new_sessions.list_projects(device.session_destinations) if self.new_sessions else []
         recovery = self.new_sessions.recoverable(device.session_destinations, active) if self.new_sessions else []
         appearance = self.appearance() if self.restarts is not None else None
@@ -867,6 +976,7 @@ class Host:
                                   "device": agent_launch.device_name(self.new_sessions.home) if self.new_sessions else None,
                                   "appearance": appearance,
                                   "sidebar": self.sidebar_payload(device) if self.sidebar is not None else None,
+                                  "inbox": self.inbox_payload(device) if self.inbox is not None else None,
                                   "may_edit_appearance": self.may_edit_appearance(request, device),
                                   "auto_restore": self.auto_restore_enabled(),
                                   **self.worktree_fields(),
@@ -2016,6 +2126,9 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     if host.moves is not None:
         session_move_host.mount(app, host)
     app.router.add_post("/v1/host-appearance", host.edit_appearance)
+    app.router.add_post("/v1/inbox-draft", host.inbox_draft)
+    app.router.add_get("/v1/inbox-state", host.inbox_state)
+    app.router.add_put("/v1/inbox-state", host.edit_inbox_state)
     app.router.add_get("/v1/sidebar-layout", host.sidebar_layout)
     app.router.add_put("/v1/sidebar-layout", host.edit_sidebar_layout)
     app.router.add_post("/v1/agent-setup", host.agent_setup)

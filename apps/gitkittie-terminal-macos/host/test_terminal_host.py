@@ -1126,6 +1126,52 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             got = await self.client.get(route, headers=self.headers(token))
             self.assertEqual((await got.json())["revision"], 1)
 
+    async def test_inbox_state_is_shared_revisioned_and_only_controllers_change_it(self):
+        route = "/v1/inbox-state"
+        key = "restore:abc\x1eapproval\x1e1999000"
+        body = {"base_revision": 0, "items": {key: {"state": "done", "at": 5, "by": "iPhone"}}}
+        async with self.client.get("/v1/sessions", headers=self.headers("a")) as response:
+            empty = (await response.json())["inbox"]
+        self.assertEqual((empty["revision"], empty["items"], empty["may_edit"]), (0, {}, True))
+        self.assertEqual((await self.client.put(route, json=body)).status, 401)
+        self.assertEqual((await self.client.put(route, headers=self.headers("c"), json=body)).status, 403)
+        saved = await self.client.put(route, headers=self.headers("b"), json=body)
+        self.assertEqual(saved.status, 200, await saved.text())
+        stale = await self.client.put(route, headers=self.headers("a"), json={**body, "items": {}})
+        self.assertEqual(stale.status, 409)
+        self.assertIn(key, (await stale.json())["items"])
+        self.assertEqual((await self.client.put(route, headers=self.headers("a"),
+                                                json={"base_revision": 1, "items": {"x": 1}})).status, 400)
+        await self.client.close()
+        await self.start_host()
+        for token, may_edit in (("a", True), ("c", False)):
+            got = await self.client.get(route, headers=self.headers(token))
+            document = await got.json()
+            self.assertEqual((document["revision"], list(document["items"]), document["may_edit"]), (1, [key], may_edit))
+
+    async def test_the_inventory_says_since_when_a_session_has_waited(self):
+        target = await self.context()
+        pane = self.tmux("display-message", "-p", "-t", target["id"], "#{pane_id}")
+        self.tmux("set-option", "-p", "-t", pane, "@gitkittie_agent_state", f"{int(time.time())}:waiting-for-input:codex")
+        began = []
+        for _ in range(2):
+            async with self.client.get("/v1/sessions", headers=self.headers("a")) as response:
+                session = (await response.json())["sessions"][0]
+            began.append(session["since"]["state:waiting-for-input"])
+            await asyncio.sleep(1.1)
+        self.assertEqual(began[0], began[1])
+        self.assertLessEqual(abs(began[0] - time.time()), 10)
+
+    async def test_inbox_draft_is_for_controllers_and_refuses_unknown_sessions_and_bad_requests(self):
+        route = "/v1/inbox-draft"
+        target = await self.context()
+        self.assertEqual((await self.client.post(route, json=target)).status, 401)
+        self.assertEqual((await self.client.post(route, headers=self.headers("c"), json=target)).status, 403)
+        self.assertEqual((await self.client.post(route, headers=self.headers("a"), json={"socket": "test"})).status, 400)
+        self.assertEqual((await self.client.post(route, headers=self.headers("a"), json={**target, "generation": "old"})).status, 409)
+        # A plain shell is no agent, so there is no conversation to draft from and no model is started.
+        self.assertEqual((await self.client.post(route, headers=self.headers("a"), json=target)).status, 404)
+
     async def test_agent_setup_is_for_administrators_and_updates_only_the_chosen_account(self):
         home = self.root / "home"
         work, other = home / ".claude-work", home / ".claude-other"
