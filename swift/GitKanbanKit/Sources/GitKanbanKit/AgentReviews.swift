@@ -195,6 +195,14 @@ extension AgentBoard {
             var entry: [String: Any] = ["by": comment.by, "at": comment.at, "text": comment.text]
             // A marked-up copy of the file, in the request's folder.
             entry["image"] = comment.image
+            // A drawing on a video at one moment: the time, the note and every mark's position,
+            // and (`frame`) the frame at that time with the marks drawn on it.
+            if let reading = ReviewVideoAnnotation.parse(comment.text) {
+                var annotation: [String: Any] = ["time_seconds": reading.time, "time": reading.timeLabel,
+                                                 "note": reading.note, "marks": reading.marks]
+                annotation["frame"] = comment.image
+                entry["video_annotation"] = annotation
+            }
             return entry
         }
     }
