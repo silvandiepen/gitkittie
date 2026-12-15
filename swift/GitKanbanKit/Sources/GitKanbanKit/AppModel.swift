@@ -5,6 +5,12 @@ import GitPontKeychain
 import GitPontGitHub
 import GitPontGitLab
 import Observation
+#if canImport(OSLog)
+import OSLog
+#endif
+#if canImport(Security)
+import Security
+#endif
 
 /// Which hosted provider a connection targets. Self-hosted GitLab carries its own
 /// server URL; the others are fixed instances.
@@ -83,8 +89,10 @@ public final class AppModel {
         legacyKeychain = nil
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "app.hakobs.gitkanban", isDirectory: true)
+        backupDirectory = support.appendingPathComponent("Backups", isDirectory: true)
         outbox = Outbox(directory: support.appendingPathComponent("Outbox", isDirectory: true))
-        readCache = ReadCache(directory: support.appendingPathComponent("ReadCache", isDirectory: true))
+        readCache = ReadCache(store: TaskStore(url: support.appendingPathComponent("Store/tasks.sqlite")),
+                              legacyDirectory: support.appendingPathComponent("ReadCache", isDirectory: true))
     }
 
     /// Storage shared through an App Group, so the app and its share extension see the
@@ -106,8 +114,12 @@ public final class AppModel {
         let container = storageDirectory
             ?? FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup)
             ?? FileManager.default.temporaryDirectory.appendingPathComponent(appGroup, isDirectory: true)
+        backupDirectory = container.appendingPathComponent("Backups", isDirectory: true)
         outbox = Outbox(directory: container.appendingPathComponent("Outbox", isDirectory: true))
-        readCache = ReadCache(directory: container.appendingPathComponent("ReadCache", isDirectory: true))
+        // The local store is in the group container too: the extension and the app read
+        // the same copy, and one refresh serves both.
+        readCache = ReadCache(store: TaskStore(url: container.appendingPathComponent("Store/tasks.sqlite")),
+                              legacyDirectory: container.appendingPathComponent("ReadCache", isDirectory: true))
     }
 
     // MARK: Connection
@@ -132,16 +144,6 @@ public final class AppModel {
     public var selectedProject: BoardProject?
     public var board: LoadedBoard?
     public var isLoadingBoard = false
-    /// Read-only issues loaded on demand for the active provider repository.
-    public internal(set) var githubIssues: [GitIssue] = []
-    public internal(set) var isLoadingGitHubIssues = false
-    public var githubIssuesHasMore: Bool { issueNextPage != nil }
-    public internal(set) var githubIssuesError: String?
-    @ObservationIgnored var issueListKey: IssueListKey?
-    @ObservationIgnored var issueLastRefresh: Date?
-    @ObservationIgnored var issueRequest: UUID?
-    @ObservationIgnored var issueRetryNextPage = false
-    var issueNextPage: Int?
     /// Set to ask the board screen for the open board's full settings (lanes, priorities, members).
     public var wantsProjectSettings = false
     /// Asked for from the sidebar's footer; the board screen shows the sheet.
@@ -169,6 +171,8 @@ public final class AppModel {
     /// Images opened in Tasks (dropped on the Dock icon, Open With) that wait for the board
     /// their new task goes on: the board being read, or the one picked in the chooser.
     @ObservationIgnored var imagesAwaitingBoard: [TaskImage] = []
+    /// What a new-task sheet had written when its board was changed (`moveNewTask`).
+    @ObservationIgnored var newTaskCarriedText: (title: String, body: String)?
     /// Images opened in Tasks before it had restored — a drop on the Dock icon that launched
     /// it. They start their task once `restore()` has reopened the last board.
     @ObservationIgnored var imagesAwaitingRestore: [TaskImage] = []
@@ -205,6 +209,10 @@ public final class AppModel {
     /// The products the open board's README lists.
     public var products: [BoardProduct] = []
     public var isShowingSearch = false
+    /// ⌘K: the command bar (see CommandBar.swift).
+    public var isShowingCommandBar = false
+    /// Export or import asked for from a menu; the app's window shows the panel (`BoardTransfer.swift`).
+    public var transferRequest: BoardTransferRequest?
     /// Notifications (see AppModel+Notifications.swift). Off until the app turns them on
     /// at launch: an extension or a test has no notification centre to talk to.
     @ObservationIgnored var notificationRouter: NotificationRouter?
@@ -228,8 +236,15 @@ public final class AppModel {
     public var allTasks: [BoardTasks] = []
     public var isLoadingAllTasks = false
     public var agentUpdates: [BoardAgentUpdate] = []
+    var seenUpdateIDs: Set<BoardAgentUpdate.ID> = []
+    public internal(set) var agentUpdatesRefreshWarning: String?
     public var boardProgress: [BoardProgressSummary] = []
     public var isLoadingAgentUpdates = false
+    public internal(set) var isLoadingOlderAgentUpdates = false
+    public internal(set) var isLoadingUpdateProgress = false
+    public internal(set) var updateProgressWarning: String?
+    var pendingUpdateDays: [UpdateSourceDay] = []
+    @ObservationIgnored var loadedUpdateDayIDs: Set<String> = []
     /// New boards found next to the ones in the sidebar, waiting for a yes or no.
     public var boardSuggestions: [BoardSuggestion] = []
     /// A task to select once its board is on screen (picked in All Tasks).
@@ -283,9 +298,17 @@ public final class AppModel {
 
     // MARK: Status
     public var errorMessage: String?
+    /// Answers chosen but not sent yet, per request (in memory only): see `HeldReviewAnswers`.
+    public var heldReviewAnswers: [ReviewRef: HeldReviewAnswers] = [:]
     /// Provider rate limit reset; keeps refreshes and outbox sends paused until this instant.
     public private(set) var rateLimitResetAt: Date?
+    private var providerAPIProblem: ProviderAPIProblem?
     @ObservationIgnored var rateLimitResumeTask: Task<Void, Never>?
+    @ObservationIgnored var outboxFlushTask: Task<Void, Never>?
+    /// When the first change of the burst waiting to be sent was made (see `outboxDidChange`).
+    @ObservationIgnored var outboxBurstStartedAt: Date?
+    /// When the background check for news last ran, to space it out while the budget is low.
+    @ObservationIgnored var lastNewsCheckAt: Date?
 
     public var rateLimitBanner: String? {
         guard let rateLimitResetAt else { return nil }
@@ -293,7 +316,30 @@ public final class AppModel {
         formatter.timeStyle = .short
         formatter.dateStyle = .none
         let provider = connection?.choice == .gitlabCloud || connection?.choice == .gitlabSelfHosted ? "GitLab" : "GitHub"
-        return "\(provider)'s limit for your account is used up until \(formatter.string(from: rateLimitResetAt)) — showing the last copy"
+        return "\(provider) sync is paused until \(formatter.string(from: rateLimitResetAt)) because of the API limit. Recent changes may be missing."
+    }
+
+    public var providerAPIWarning: String? {
+        if let rateLimitBanner { return rateLimitBanner }
+        switch providerAPIProblem {
+        case .unreachable: return "Can’t reach the git API. Showing saved data where available. Queued changes will send when the connection returns."
+        case .unavailable: return "The git API is temporarily unavailable. Showing saved data where available."
+        case .authentication: return "The git API rejected your sign-in. Sign in again to sync."
+        case .rateLimited, nil: return nil
+        }
+    }
+
+    private func makeProviderHTTPClient() -> ProviderHTTPClient {
+        ProviderHTTPClient(counter: providerCalls, store: readCache.store) { [weak self] problem in
+            await self?.providerProblemChanged(problem)
+        }
+    }
+
+    private func providerProblemChanged(_ problem: ProviderAPIProblem?) {
+        providerAPIProblem = problem
+        if case .rateLimited(let reset) = problem {
+            recordRateLimit(GitPontError.rateLimited(resetAt: reset, retryAfter: nil))
+        }
     }
 
     /// A reset saved by an earlier run, only while it is still ahead: one that has passed
@@ -349,7 +395,12 @@ public final class AppModel {
     @ObservationIgnored private let legacyKeychain: KeychainService?
     @ObservationIgnored let defaults: UserDefaults
     /// The MCP server agents connect to (see `AppModel+Agents.swift`).
+    #if canImport(Network)
     @ObservationIgnored var agentServer: MCPHTTPServer?
+    #else
+    /// Linux has no agent server: the `tasks` tool runs the tools itself.
+    @ObservationIgnored var agentServer: Never?
+    #endif
     @ObservationIgnored var agentWriteGate = AgentWriteGate()
     @ObservationIgnored private let storageMigratedKey = "gitkanban.storageMigratedToGroup"
     @ObservationIgnored private let connectionKey = "gitkanban.connection"
@@ -376,10 +427,20 @@ public final class AppModel {
     public var reviewFolder: String?
     public var isLoadingReviews = false
     /// Review requests of every added board, per board (see AppModel+ReviewInbox.swift).
-    public internal(set) var reviewInbox: [BoardReviews] = []
+    public internal(set) var reviewInbox: [BoardReviews] = [] { didSet { badgeInputsChanged() } }
+    /// The number last put on the app icon (see AppModel+IconBadge.swift).
+    @ObservationIgnored var shownBadgeCount: Int?
+    public internal(set) var reviewInboxCompletion = 0
     public internal(set) var isLoadingReviewInbox = false
+    /// Boards whose old project-assets review folder was not there at the last look, until when it is
+    /// not asked for again. A missing folder is a 404, which GitHub charges every time.
+    @ObservationIgnored var legacyReviewAbsentUntil: [String: Date] = [:]
+    static let legacyReviewAbsenceWindow: TimeInterval = 30 * 60
     /// Whether the inbox has been loaded at least once since launch.
     public internal(set) var hasLoadedReviewInbox = false
+    /// When the inbox last finished loading: shown as "checked 10:42", so an empty inbox
+    /// reads as up to date rather than not loaded yet.
+    public internal(set) var reviewInboxCheckedAt: Date?
     /// What the review actions of the last decision did: moved cards (Undo), conflicts
     /// ("Move anyway?"). See AppModel+ReviewActions.swift.
     public internal(set) var reviewActionReport: ReviewActionReport?
@@ -401,6 +462,7 @@ public final class AppModel {
     /// Set while a board is open transiently (the share extension): it was loaded without
     /// its cards, and this listing stands in for them when a free file name is needed.
     @ObservationIgnored var transientListing: BoardListing?
+    @ObservationIgnored private var reservedTaskNames: [String: Set<String>] = [:]
     /// Whether the transiently opened board's cards have been loaded after all.
     public private(set) var hasTransientCards = false
 
@@ -413,6 +475,8 @@ public final class AppModel {
     @ObservationIgnored let providerCalls = ProviderCallCounter()
     @ObservationIgnored var agentProviderBudget = AgentProviderBudget()
     @ObservationIgnored let readCache: ReadCache
+    /// Where the daily JSON backups are kept (`AppModel+Backup.swift`).
+    @ObservationIgnored let backupDirectory: URL
     /// Writes that are waiting to be sent, being sent, or were refused. Oldest first.
     public internal(set) var syncItems: [OutboxOperation] = []
     /// Refused writes whose content is not on this device: they can never be sent, only removed.
@@ -438,7 +502,7 @@ public final class AppModel {
     /// Where each board's card files were when it was last looked at (file name → lane id).
     @ObservationIgnored var boardSnapshots: [String: [String: String]] = [:]
     /// Listing-based summaries for the boards list (key = repoID|folder).
-    public internal(set) var boardSummaries: [String: BoardSummary] = [:]
+    public internal(set) var boardSummaries: [String: BoardSummary] = [:] { didSet { badgeInputsChanged() } }
     /// Summaries without a cached value are shown with a loading label on the home screen.
     public internal(set) var loadingBoardSummaries: Set<String> = []
     @ObservationIgnored var boardSummaryRefreshes: Set<String> = []
@@ -459,6 +523,7 @@ public final class AppModel {
         await reopenLastBoard()
         isRestoring = false
         startWhatWasOpenedBeforeRestore()
+        Task(priority: .background) { await runDailyBackupIfNeeded() }
     }
 
     /// Restore just enough to write a card from outside the app (the share extension):
@@ -494,7 +559,7 @@ public final class AppModel {
         let token = credential.accessToken
         // A connection restored before: trust what was stored and start working right
         // away, online or not. A token that stopped being valid shows up on first use.
-        let http = ProviderHTTPClient(counter: providerCalls)
+        let http = makeProviderHTTPClient()
         if let login = stored.login, let (instance, provider) = Self.provider(for: stored.choice, serverURL: stored.serverURL, http: http) {
             connection = ProviderConnection(choice: stored.choice, instance: instance, provider: provider, token: token, login: login, httpClient: http)
             if loadRepositories { Task { await loadRepos() } }
@@ -518,9 +583,27 @@ public final class AppModel {
         guard let token = try storedToken(), !token.isEmpty else { return nil }
         let credential = GitCredential(accessToken: token)
         try await gitPontCredentialStore.save(credential, for: "gitkanban")
-        try keychain.delete()
-        try legacyKeychain?.delete()
+        try retireLegacyCredentials()
         return credential
+    }
+
+    #if canImport(Security)
+    static let invalidOwnerEditStatus = errSecInvalidOwnerEdit
+    #else
+    static let invalidOwnerEditStatus: Int32 = -25244
+    #endif
+
+    private func retireLegacyCredentials() throws {
+        for store in [keychain, legacyKeychain].compactMap({ $0 }) {
+            do {
+                try store.delete()
+            } catch KeychainError.unhandledStatus(Self.invalidOwnerEditStatus) {
+                // An earlier signature still owns this item. The new credential has
+                // already been saved. Only the legacy owner can remove the old one.
+                Logger(subsystem: "app.hakobs.gitkanban", category: "SignIn")
+                    .notice("Left a legacy credential owned by an earlier app signature in the Keychain")
+            }
+        }
     }
 
     /// Move what an earlier version kept in the app's private defaults and keychain item
@@ -645,7 +728,7 @@ public final class AppModel {
     }
 
     func outboxSource(base: any BoardWritable, repoKey: String, branch: String) -> OutboxSource {
-        OutboxSource(base: base, outbox: outbox, repoKey: repoKey, branch: branch, cache: readCache) { [weak self] in
+        OutboxSource(base: base, outbox: outbox, repoKey: repoKey, branch: branch, who: connection?.login, cache: readCache) { [weak self] in
             Task { @MainActor in self?.outboxDidChange() }
         }
     }
@@ -774,7 +857,7 @@ public final class AppModel {
         errorMessage = nil
         defer { isConnecting = false }
 
-        let http = ProviderHTTPClient(counter: providerCalls)
+        let http = makeProviderHTTPClient()
         guard let (instance, provider) = Self.provider(for: choice, serverURL: rawServerURL, http: http) else {
             errorMessage = "Enter a valid GitLab server URL."
             return
@@ -808,8 +891,7 @@ public final class AppModel {
             let account = try await provider.account(instance: instance, credential: GitCredential(accessToken: token))
             if persist {
                 try await gitPontCredentialStore.save(GitCredential(accessToken: token), for: "gitkanban")
-                try keychain.delete()
-                try legacyKeychain?.delete()
+                try retireLegacyCredentials()
             }
             connection = ProviderConnection(
                 choice: choice, instance: instance, provider: provider, token: token, login: account.login, httpClient: http
@@ -841,7 +923,7 @@ public final class AppModel {
         deviceFlowState.apply(.begin)
         errorMessage = nil
         isConnecting = true
-        let http = ProviderHTTPClient(counter: providerCalls)
+        let http = makeProviderHTTPClient()
         let provider = GitHubProvider(httpClient: http, oauth: gitHubOAuthConfig)
         do {
             let result = try await provider.startOAuth(GitOAuthStartRequest(
@@ -910,6 +992,7 @@ public final class AppModel {
     }
 
     public func signOut() {
+        providerAPIProblem = nil
         try? keychain.delete()
         Task { try? await gitPontCredentialStore.deleteCredential(for: "gitkanban") }
         defaults.removeObject(forKey: connectionKey)
@@ -1116,6 +1199,14 @@ public final class AppModel {
         }
         transientListing = nil
         hasTransientCards = false
+        // Nothing on screen yet (launch, or a board not opened this session): show the
+        // copy in the local store at once, and read the host behind it.
+        if !transient, board == nil, !repo.kind.isFolder, let stored = await storedBoard(repo, folder: folder),
+           activeRepo?.id == repo.id, activeBoardFolder == folder, board == nil {
+            workspace = stored.workspace
+            selectedProject = stored.project
+            board = stored.board
+        }
         if rateLimitResetAt.map({ $0 > Date() }) == true {
             ensureRateLimitResumeScheduled()
             return
@@ -1148,6 +1239,7 @@ public final class AppModel {
                                                   docs: remembered?.docs ?? [], docSources: remembered?.docSources ?? [])
                     return
                 }
+                if !repo.kind.isFolder { Task { [store = readCache.store, id = repo.id] in await store.noteSynced(repo: id, board: folder) } }
                 // A single-project workspace, so edit/reload paths keep working.
                 workspace = fresh
                 selectedProject = loaded.project
@@ -1426,15 +1518,39 @@ public final class AppModel {
     ) async -> String? {
         let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let source, let project = selectedProject, !title.isEmpty, !lane.folder.isEmpty else { return nil }
-        // Ask the repository which cards exist now: an agent may have added some since
-        // the board was loaded, and a skipped backlog lane holds numbers too. Offline,
-        // what is known here has to do.
-        let listed = (try? await RemoteBoardStore.listing(source: source, folder: project.folder))
-            .map { Array($0.files.values.joined()) } ?? []
+        let onScreen = openBoardKey
+        let queuedSource = source as? OutboxSource
+        let scheduled = due?.isEmpty == false
+        let placementKey = onScreen ?? project.id
+        let lanes = (board?.config.lanes ?? [lane]).filter { !$0.folder.isEmpty }
+        var listed: [String]
+        if scheduled, let queuedSource {
+            // The outbox validates these IDs before sending. Use the last listing here
+            // so the calendar can show the durable local write without a network request.
+            listed = onScreen.flatMap { boardSnapshots[$0].map { Array($0.keys) } } ?? []
+            listed += await queuedSource.cachedCardNames(in: project.folder, lanes: lanes)
+        } else {
+            listed = (try? await RemoteBoardStore.listing(source: source, folder: project.folder))
+                .map { Array($0.files.values.joined()) } ?? []
+        }
+        if let repoKey = queuedSource?.repoKey {
+            let pending = await outbox.operations()
+            let prefix = project.folder.isEmpty ? "" : project.folder + "/"
+            let laneFolders = Set(lanes.map { prefix + $0.folder })
+            for item in pending where item.repoKey == repoKey && item.kind == .write && item.path.hasSuffix(".md") {
+                if let slash = item.path.lastIndex(of: "/"), laneFolders.contains(String(item.path[..<slash])) {
+                    listed.append(String(item.path[item.path.index(after: slash)...]))
+                }
+            }
+        }
+        guard openBoardKey == onScreen, selectedProject?.id == project.id else { return nil }
         // A product with a prefix of its own numbers its tasks with it.
         let ownPrefix = products.first { $0.id == product }?.prefix
+        listed += reservedTaskNames[placementKey] ?? []
         let (id, fileName) = newCardName(for: title, lane: lane, alsoTaken: listed, prefix: ownPrefix)
-        let path = "\(project.folder)/\(lane.folder)/\(fileName)"
+        reservedTaskNames[placementKey, default: []].insert(fileName)
+        defer { reservedTaskNames[placementKey]?.remove(fileName) }
+        let path = taskPath(project: project, lane: lane, fileName: fileName)
         var content = CardText.make(
             id: id, title: title, project: project.name, status: lane.status,
             priority: priority, type: type, assignee: assignee, body: body
@@ -1442,9 +1558,26 @@ public final class AppModel {
         if let epic, !epic.isEmpty { content = CardText.update(content, set: ["epic": epic]) }
         if let product, !product.isEmpty { content = CardText.update(content, set: ["product": product]) }
         if let due, !due.isEmpty { content = CardText.update(content, set: ["due": due]) }
-        await performWrite { try await source.write(path: path, text: content, message: "Add task \(id)") }
-        guard errorMessage == nil else { return nil }
-        transientListing?.files[lane.id, default: []].append(fileName)
+        let insertLocally = queuedSource != nil || scheduled
+        guard await performWrite(reload: !insertLocally, {
+            if scheduled, let queuedSource {
+                try await queuedSource.writeNewTask(path: path, text: content, message: "Add task \(id)",
+                    task: .init(cardID: id, boardFolder: project.folder, laneFolders: lanes.map(\.folder)))
+            } else {
+                try await source.write(path: path, text: content, message: "Add task \(id)")
+            }
+        })
+        else { return nil }
+        if openBoardKey == onScreen, selectedProject?.id == project.id {
+            transientListing?.files[lane.id, default: []].append(fileName)
+            if insertLocally, var board, let index = board.columns.firstIndex(where: { $0.lane.id == lane.id }),
+               !board.columns[index].cards.contains(where: { $0.fileName == fileName }) {
+                let card = BoardStore.parseCard(text: content, fileName: fileName, fieldSource: board.config.fieldSource)
+                board.columns[index].cards = BoardStore.sortedCards(board.columns[index].cards + [card], config: board.config)
+                self.board = board
+            }
+        }
+        if queuedSource != nil { await refreshSyncItems() }
         return id
     }
 
@@ -1466,7 +1599,7 @@ public final class AppModel {
 
         let original = (try? await source.readText(location.path)) ?? card.body
         let updated = CardText.update(original, set: ["status": lane.status])
-        let newPath = "\(project.folder)/\(lane.folder)/\(fileName)"
+        let newPath = taskPath(project: project, lane: lane, fileName: fileName)
         let message = "Move \(card.fields.id) to \(lane.name)"
         isSaving = true
         errorMessage = nil
@@ -1497,7 +1630,7 @@ public final class AppModel {
             "epic": epic.isEmpty ? nil : epic,
         ], body: body)
         let moved = lane.id != location.lane.id
-        let newPath = moved ? "\(project.folder)/\(lane.folder)/\(fileName)" : location.path
+        let newPath = moved ? taskPath(project: project, lane: lane, fileName: fileName) : location.path
         await performWrite {
             try await source.write(path: newPath, text: updated, message: "Update \(card.fields.id)")
             if moved { try await source.delete(path: location.path, message: "Update \(card.fields.id)") }
@@ -1619,7 +1752,7 @@ public final class AppModel {
                 guard let card = byID[id], let fileName = card.fileName else { continue }
                 let newOrder = String(index + 1)
                 if card.fields.order == newOrder { continue }
-                let path = "\(project.folder)/\(lane.folder)/\(fileName)"
+                let path = taskPath(project: project, lane: lane, fileName: fileName)
                 let original = (try? await source.readText(path)) ?? card.body
                 let updated = CardText.update(original, set: ["order": newOrder])
                 try await source.write(path: path, text: updated, message: "Reorder \(id)")
@@ -1720,19 +1853,28 @@ public final class AppModel {
 
     // MARK: Write helpers
 
-    func performWrite(_ operation: @escaping () async throws -> Void) async {
-        guard let project = selectedProject else { return }
+    @discardableResult
+    func performWrite(reload: Bool = true, _ operation: @escaping () async throws -> Void) async -> Bool {
+        guard let project = selectedProject else { return false }
         let onScreen = openBoardKey
         isSaving = true
         errorMessage = nil
-        do { try await operation() } catch { errorMessage = error.localizedDescription }
+        let saved: Bool
+        do {
+            try await operation()
+            saved = true
+        } catch {
+            errorMessage = error.localizedDescription
+            saved = false
+        }
         isSaving = false
         // A transiently opened board is not on screen: don't reload it after every write.
-        guard transientListing == nil else { return }
+        guard reload, transientListing == nil else { return saved }
         // Another board was opened while this was being sent: that board is on screen now,
         // and reading this one back would put it in its place.
-        guard openBoardKey == onScreen, selectedProject?.id == project.id else { return }
+        guard openBoardKey == onScreen, selectedProject?.id == project.id else { return saved }
         await selectProject(project)
+        return saved
     }
 
     func location(of card: Card) -> (lane: Lane, path: String)? {
@@ -1740,7 +1882,11 @@ public final class AppModel {
         guard let column = board.columns.first(where: { column in
             column.cards.contains { $0.fields.id == card.fields.id }
         }) else { return nil }
-        return (column.lane, "\(project.folder)/\(column.lane.folder)/\(fileName)")
+        return (column.lane, taskPath(project: project, lane: column.lane, fileName: fileName))
+    }
+
+    private func taskPath(project: BoardProject, lane: Lane, fileName: String) -> String {
+        [project.folder, lane.folder, fileName].filter { !$0.isEmpty }.joined(separator: "/")
     }
 
     /// The id and file of a new card. A board whose cards are numbered (`PETS-012-…`), or
@@ -1759,15 +1905,15 @@ public final class AppModel {
             let id = AgentBoard.nextID(prefix: prefix, among: known)
             return (id, AgentBoard.fileName(id: id, title: title))
         }
-        let id = uniqueID(for: title, lane: lane)
+        let id = uniqueID(for: title, lane: lane, alsoTaken: alsoTaken)
         return (id, "\(id).md")
     }
 
-    private func uniqueID(for title: String, lane: Lane) -> String {
+    private func uniqueID(for title: String, lane: Lane, alsoTaken: [String] = []) -> String {
         let base = slug(title).isEmpty ? "task" : slug(title)
         let existing = Set((board?.columns.first { $0.lane.id == lane.id }?.cards ?? [])
             .compactMap { $0.fileName })
-            .union(transientListing?.files[lane.id] ?? [])
+            .union(transientListing?.files[lane.id] ?? []).union(alsoTaken)
         var name = "\(base).md"
         var n = 2
         while existing.contains(name) { name = "\(base)-\(n).md"; n += 1 }
@@ -1810,6 +1956,19 @@ public final class AppModel {
 
     /// Whether AI quick create can run: an API key, or the on-device model being usable.
     public var isAIConfigured: Bool { isUsable(aiProvider) }
+
+    /// Rewrite only the draft the user explicitly selected for enhancement.
+    public func enhanceWriting(_ draft: String, context: WritingEnhancementContext = .general) async throws -> String {
+        let provider = isAIConfigured || !OnDeviceAI.isAvailable ? aiProvider : .onDevice
+        if provider.needsAPIKey && !isAIConfigured {
+            throw AIPontMagicError.onDeviceUnavailable(
+                "Add an API key in AI Settings or enable Apple Intelligence to enhance text."
+            )
+        }
+        let config = AIPontMagicConfiguration(provider: provider, apiKey: aiAPIKey,
+                                              model: provider == aiProvider ? aiModel : provider.defaultModel)
+        return try await AIPontMagicService().enhanceWriting(draft, configuration: config, context: context)
+    }
 
     private func isUsable(_ provider: AIPontProvider) -> Bool {
         if provider == .onDevice { return OnDeviceAI.isAvailable }
@@ -1962,7 +2121,10 @@ public final class AppModel {
     public func createAllGeneratedTickets(in targetLane: Lane? = nil, images: [TaskImage] = []) async {
         guard !isCreatingGeneratedTickets else { return }
         isCreatingGeneratedTickets = true
-        defer { isCreatingGeneratedTickets = false }
+        defer {
+            isCreatingGeneratedTickets = false
+            if hasUnsentChanges { outboxDidChange() }
+        }
         let tickets = generatedTickets
         for ticket in tickets {
             await createFromGeneratedTicket(ticket, in: targetLane, images: images)

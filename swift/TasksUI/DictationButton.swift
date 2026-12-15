@@ -7,15 +7,20 @@ import SwiftUI
 /// the field too; this button makes speaking visible and says why it cannot run.
 struct DictationButton: View {
     @Binding var text: String
-    @State private var dictation = SpeechDictation()
+    @State var dictation = SpeechDictation()
+    @AppStorage(WritingTools.showDictation, store: WritingTools.settingsStore) private var showDictation = true
     /// What the field held when listening began; the transcript is added to it.
     @State private var base = ""
     var identifier = "dictationButton"
 
     var body: some View {
+        if showDictation { control }
+    }
+
+    private var control: some View {
         VStack(alignment: .trailing, spacing: 4) {
             Button {
-                if dictation.isListening {
+                if dictation.isActive {
                     dictation.stop()
                 } else {
                     base = text
@@ -33,7 +38,7 @@ struct DictationButton: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(dictation.isListening ? "Stop dictating" : "Dictate")
+            .accessibilityLabel(dictation.isActive ? "Stop dictating" : "Dictate")
             .accessibilityIdentifier(identifier)
             .help(dictation.isListening ? "Stop dictating" : "Dictate with your voice")
             if case .unavailable(let reason) = dictation.state {

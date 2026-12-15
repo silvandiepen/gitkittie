@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 import GitKanbanKit
 
@@ -38,8 +39,38 @@ final class TasksAppDelegate: NSObject, NSApplicationDelegate {
 
     // Instant review notifications (apps/gitkanban-relay/docs/Push.md).
 
+    private var newsActivity: NSObjectProtocol?
+    private var newsTimer: Task<Void, Never>?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.registerForRemoteNotifications()
+        // Look for new review requests every few minutes for as long as Tasks runs, with or
+        // without a window, and not throttled by App Nap while the window is hidden.
+        newsActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Checking for new review requests")
+        newsTimer = Task { [model] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(240))
+                if model.wantsBackgroundChecks { await model.checkForNews() }
+            }
+        }
+    }
+
+    /// Closing the last window leaves Tasks running, so the checks and pushes carry on.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Changes wait a few seconds to go out together; quitting sends them first (for at
+    /// most 15 seconds: what is not sent by then stays in the outbox for the next launch).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.hasChangesToSend else { return .terminateNow }
+        Task {
+            let send = Task { await model.flushOutbox() }
+            let deadline = Task { try? await Task.sleep(for: .seconds(15)); send.cancel() }
+            _ = await send.value
+            deadline.cancel()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func application(_ application: NSApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -53,6 +84,8 @@ final class TasksAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         // No token (no network, or no push entitlement in this build): the app's own checks still run.
+        Logger(subsystem: "app.hakobs.gitkanban", category: "notifications")
+            .error("remote notification registration failed: \(error.localizedDescription, privacy: .public)")
     }
 
     /// A push reached the running app: note it and catch up the inbox and badge.

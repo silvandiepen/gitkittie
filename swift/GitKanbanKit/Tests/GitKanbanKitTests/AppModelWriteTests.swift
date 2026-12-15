@@ -1,4 +1,6 @@
 import GitKittieKit
+import GitPontCore
+import GitPontGitLab
 import XCTest
 @testable import GitKanbanKit
 
@@ -31,11 +33,13 @@ final class AppModelWriteTests: XCTestCase {
     func testCardBrowserLinkUsesTheActiveSelfHostedProvider() async throws {
         let model = await loaded()
         let card = try XCTUnwrap(cards(model, "to-do").first)
-        let server = "https://git.example.test"
-        let (instance, provider) = try XCTUnwrap(AppModel.provider(for: .gitlabSelfHosted, serverURL: server))
+        let server = try XCTUnwrap(URL(string: "https://git.example.test"))
+        let instance = GitProviderInstance.gitLabSelfHosted(baseURL: server)
+        let http = ProviderHTTPClient(counter: model.providerCalls)
+        let provider = GitLabProvider(httpClient: http, instances: [instance])
         let repo = AddedRepo(namespace: "group/subgroup", name: "tasks", branch: "boards", isPrivate: true)
         model.connection = ProviderConnection(choice: .gitlabSelfHosted, instance: instance, provider: provider,
-                                              token: "test-token", login: "sil")
+                                              token: "test-token", login: "sil", httpClient: http)
         model.activeRepo = repo
         model.source = try XCTUnwrap(model.source(for: repo))
 

@@ -54,7 +54,7 @@ struct ShareView: View {
             await share.load()
         }
         .sheet(item: annotatingBinding, onDismiss: { Task { await share.annotationsChanged() } }) { $image in
-            AnnotationEditor(image: $image, foundIssues: share.foundIssues)
+            AnnotationEditor(image: $image, foundIssues: share.foundIssues, allowsDictation: false)
         }
         .sheet(item: $cropTarget) { image in
             if let thumbnail = image.thumbnail {
@@ -69,6 +69,7 @@ struct ShareView: View {
         .safeAreaInset(edge: .bottom) {
             if share.phase == .saving { sendingBar }
         }
+        .environment(share.app)
     }
 
     /// The binding to the image being annotated, for the editor sheet.
@@ -258,6 +259,8 @@ struct ShareView: View {
                 TextField(share.isAnalyzing ? "Writing a title…" : "Title (written for you if left empty)", text: $share.title, axis: .vertical)
                     .accessibilityIdentifier("shareTitleField")
             }
+            WritingTools(text: $share.notes, identifier: "shareNotes", allowsDictation: false)
+                .frame(maxWidth: .infinity, alignment: .trailing)
             TextField(share.target == .new ? "Notes, or pointers for the draft" : "What to add", text: $share.notes, axis: .vertical)
                 .lineLimit(3...10)
             if share.target == .new, !share.types.isEmpty {

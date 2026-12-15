@@ -25,7 +25,7 @@ export type { ReviewComment } from './review-values.js'
  * decision and comments. Each side owns its own fields, so the two never clobber
  * each other:
  *
- * - agent: top-level fields, and `id/file/preview/kind/group/pick/note/revises`,
+ * - agent: top-level fields, and `id/file/preview/before/kind/group/pick/note/revises`,
  *   `handled_at`, `shipped_to` on items; `id/question/detail/select/other/options`
  *   and `handled_at` on questions
  * - reviewer: `status`, `decided_by`, `decided_at` on items; `answer`,
@@ -67,6 +67,8 @@ export interface ReviewItem {
   id: string
   file: string
   preview?: string
+  /** Optional baseline image for a before/after comparison. */
+  before?: string
   kind: ReviewKind
   group?: string
   pick?: 'one'
@@ -91,6 +93,10 @@ export interface ReviewQuestionOption {
   label: string
   /** Markdown: what choosing it means, and what it costs. */
   detail?: string
+  /** A file in the request folder, shown as a thumbnail in the option's row. */
+  image?: string
+  /** Describes `image` for people who can't see it. */
+  imageAlt?: string
 }
 
 export interface ReviewQuestion {
@@ -98,6 +104,10 @@ export interface ReviewQuestion {
   question: string
   /** Markdown under the question. */
   detail?: string
+  /** A file in the request folder, shown under the detail. */
+  image?: string
+  /** Describes `image` for people who can't see it. */
+  imageAlt?: string
   select: QuestionSelect
   /** The reviewer may write an answer of their own. */
   other: boolean
@@ -187,11 +197,13 @@ function parseItem(value: unknown, index: number): ReviewItem | null {
   const r = value as Record<string, unknown>
   const file = str(r.file)
   if (!file) return null
+  const kind = parseKind(r.kind, file)
   return {
     id: str(r.id) ?? `item-${index + 1}`,
     file,
     preview: str(r.preview),
-    kind: parseKind(r.kind, file),
+    before: kind === 'image' ? str(r.before) : undefined,
+    kind,
     group: str(r.group),
     pick: str(r.pick) === 'one' ? 'one' : undefined,
     note: str(r.note),
@@ -218,7 +230,7 @@ function parseQuestion(value: unknown, index: number): ReviewQuestion | null {
     if (entry && typeof entry === 'object') {
       const o = entry as Record<string, unknown>
       const id = str(o.id) ?? `option-${i + 1}`
-      return [{ id, label: str(o.label) ?? id, detail: str(o.detail) }]
+      return [{ id, label: str(o.label) ?? id, detail: str(o.detail), image: str(o.image), imageAlt: str(o.image_alt) }]
     }
     // A bare `- iCloud only` is an option whose label is its id.
     const id = str(entry)
@@ -233,6 +245,8 @@ function parseQuestion(value: unknown, index: number): ReviewQuestion | null {
     id: str(r.id) ?? `question-${index + 1}`,
     question,
     detail: str(r.detail),
+    image: str(r.image),
+    imageAlt: str(r.image_alt),
     select,
     other,
     options,

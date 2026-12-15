@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 import GitKittieKit
 import GitPontCore
@@ -36,6 +40,32 @@ public struct OutboxOperation: Codable, Identifiable, Sendable, Equatable {
     /// For a review request: what the reviewer did. Sent by applying it again onto the
     /// file as it is on the server then, not by sending the copy in the blob (`ReviewEdits.swift`).
     public var review: [ReviewEdit]?
+    var newTask: NewTask?
+
+    struct NewTask: Codable, Sendable, Equatable {
+        let cardID: String
+        let boardFolder: String
+        let laneFolders: [String]
+
+        var lanePaths: Set<String> { Set(laneFolders.map { path(in: $0) }) }
+        var attachmentsPrefix: String { path(in: "attachments/\(cardID)") + "/" }
+
+        private func path(in folder: String) -> String {
+            boardFolder.isEmpty ? folder : boardFolder + "/" + folder
+        }
+
+        func matches(_ path: String) -> Bool {
+            let file = path.split(separator: "/").last.map(String.init) ?? path
+            return file == cardID + ".md" || (
+                cardID.range(of: #"^[A-Z][A-Z0-9]*-\d+$"#, options: .regularExpression) != nil
+                && file.hasSuffix(".md") && file.hasPrefix(cardID + "-")
+            )
+        }
+
+        func includes(_ path: String) -> Bool {
+            path.hasPrefix(attachmentsPrefix) || (lanePaths.contains(Outbox.parentPath(of: path)) && matches(path))
+        }
+    }
 
     /// The name of the file holding this write's bytes, next to the index.
     var blobName: String { "\(id).blob" }
@@ -175,13 +205,13 @@ public actor Outbox {
 
     /// Run `change` on the index while holding the cross-process lock, and write it back.
     /// Throws, having changed nothing, when the index cannot be read or written.
-    private func mutate(_ change: (inout [OutboxOperation]) -> Void) throws {
+    private func mutate(_ change: (inout [OutboxOperation]) throws -> Void) throws {
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o644)
         if descriptor >= 0 { flock(descriptor, LOCK_EX) }
         defer { if descriptor >= 0 { flock(descriptor, LOCK_UN); close(descriptor) } }
         cachedStamp = nil
         var current = try readIndex()
-        change(&current)
+        try change(&current)
         do {
             try JSONEncoder().encode(current).write(to: indexURL, options: .atomic)
         } catch {
@@ -197,11 +227,12 @@ public actor Outbox {
     /// cannot be stored, and then nothing is queued.
     @discardableResult
     func enqueue(
-        repoKey: String, kind: OutboxOperation.Kind, path: String, message: String, data: Data?, review: [ReviewEdit]? = nil
+        repoKey: String, kind: OutboxOperation.Kind, path: String, message: String, data: Data?, review: [ReviewEdit]? = nil,
+        newTask: OutboxOperation.NewTask? = nil
     ) throws -> OutboxOperation {
         let operation = OutboxOperation(
             id: UUID().uuidString, repoKey: repoKey, kind: kind, path: path, message: message,
-            createdAt: Date(), state: .pending, note: nil, attempts: 0, review: review)
+            createdAt: Date(), state: .pending, note: nil, attempts: 0, review: review, newTask: newTask)
         let blob = directory.appendingPathComponent(operation.blobName)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -210,9 +241,18 @@ public actor Outbox {
             throw OutboxError.notSaved(path: path, reason: Self.reason(error))
         }
         do {
-            try mutate { $0.append(operation) }
+            try mutate { current in
+                if let newTask, current.contains(where: {
+                    $0.repoKey == repoKey && $0.kind == .write
+                        && newTask.lanePaths.contains(Self.parentPath(of: $0.path)) && newTask.matches($0.path)
+                }) {
+                    throw AgentBoardError("Task \(newTask.cardID) is already queued. Try adding this task again.")
+                }
+                current.append(operation)
+            }
         } catch {
             try? FileManager.default.removeItem(at: blob)
+            if error is AgentBoardError { throw error }
             throw OutboxError.notSaved(path: path, reason: Self.reason(error))
         }
         return operation
@@ -230,9 +270,15 @@ public actor Outbox {
 
     /// Drop a write without sending it. Its content goes only once it is off the list.
     public func discard(_ id: String) throws {
-        try mutate { $0.removeAll { $0.id == id } }
+        var discarded: Set<String> = [id]
+        try mutate { operations in
+            if let operation = operations.first(where: { $0.id == id }), let task = operation.newTask {
+                discarded.formUnion(operations.filter { $0.repoKey == operation.repoKey && task.includes($0.path) }.map(\.id))
+            }
+            operations.removeAll { discarded.contains($0.id) }
+        }
         // What is left of a blob that cannot be removed is an unused file, nothing more.
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(id).blob"))
+        for id in discarded { try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(id).blob")) }
     }
 
     /// Writes that went out: off the list, and into the receipts.
@@ -268,7 +314,8 @@ public actor Outbox {
     @discardableResult
     func flush(
         resolve: @Sendable (String) async -> (any BoardWritable)?,
-        changed: @Sendable () async -> Void
+        changed: @Sendable () async -> Void,
+        onHost: @Sendable (_ repoKey: String, _ path: String) async -> Bool = { _, _ in false }
     ) async -> Int {
         guard !isFlushing else { return 0 }
         let descriptor = open(flushLockURL.path, O_CREAT | O_RDWR, 0o644)
@@ -289,12 +336,21 @@ public actor Outbox {
         }
         var sent = 0
         var skipped: Set<String> = []
+        var sendIndividually: Set<String> = []
+        var taskListings: [String: Set<String>] = [:]
         do {
             while true {
                 let current = operations()
                 let blocked = Set(current.filter { $0.state == .failed && !$0.mergesReview }.map(\.fileKey))
+                let refusedTasks = current.filter { $0.state == .failed && $0.newTask != nil }
+                func isBlocked(_ item: OutboxOperation) -> Bool {
+                    blocked.contains(item.fileKey) || refusedTasks.contains { failed in
+                        guard failed.repoKey == item.repoKey, let task = failed.newTask else { return false }
+                        return task.includes(item.path)
+                    }
+                }
                 guard let next = current.first(where: {
-                    $0.state == .pending && !skipped.contains($0.id) && !blocked.contains($0.fileKey)
+                    $0.state == .pending && !skipped.contains($0.id) && !isBlocked($0)
                 }) else { break }
                 guard let source = await resolve(next.repoKey) else {
                     try update([next.id]) { $0.note = "Waiting until you are signed in." }
@@ -305,6 +361,47 @@ public actor Outbox {
                 var batch = next.mergesReview
                     ? current.filter { $0.state == .pending && $0.fileKey == next.fileKey && $0.mergesReview && !skipped.contains($0.id) }
                     : [next]
+                // The changes waiting for one repository go out as one commit: every write
+                // and delete in a row, in order, each file in its final state (three edits of
+                // a card are one write of its last version). A new task, a review request, a
+                // file that is not text, or a delete of a file written earlier in the same
+                // run ends the batch; what follows goes in the next one.
+                var files: [String: Data] = [:]
+                var deletes: Set<String> = []
+                var batched = false
+                if !next.mergesReview, next.newTask == nil, source is any BatchWritable, !sendIndividually.contains(next.id) {
+                    var candidates: [OutboxOperation] = []
+                    var bytes = 0
+                    scan: for item in current.drop(while: { $0.id != next.id }).prefix(100) {
+                        guard item.repoKey == next.repoKey, item.state == .pending, !item.mergesReview, item.newTask == nil,
+                              !isBlocked(item), !skipped.contains(item.id), !sendIndividually.contains(item.id) else { break }
+                        switch item.kind {
+                        case .write:
+                            guard let data = data(for: item), String(data: data, encoding: .utf8) != nil,
+                                  bytes + data.count <= 750_000 else { break scan }
+                            bytes += data.count - (files[item.path]?.count ?? 0)
+                            files[item.path] = data
+                            deletes.remove(item.path)
+                        case .delete:
+                            // A file written earlier in this batch and then deleted (a card
+                            // moved twice) is deleted only when the host has it; else the
+                            // delete waits for the next batch, after the write.
+                            if files[item.path] != nil {
+                                guard await onHost(item.repoKey, item.path) else { break scan }
+                                files[item.path] = nil
+                            }
+                            deletes.insert(item.path)
+                        }
+                        candidates.append(item)
+                    }
+                    if candidates.count >= 2 {
+                        batch = candidates
+                        batched = true
+                    } else {
+                        files.removeAll()
+                        deletes.removeAll()
+                    }
+                }
                 var edits: [ReviewEdit] = []
                 if next.mergesReview {
                     let unreadable = batch.filter { reviewEdits(for: $0) == nil }
@@ -327,13 +424,36 @@ public actor Outbox {
                     var note: String?
                     if next.mergesReview {
                         note = Self.receiptNote(try await Self.sendReview(path: next.path, edits: edits, message: next.message, to: source))
+                    } else if batched, let writer = source as? any BatchWritable {
+                        if try await !writer.commitChanges(writes: files, deletes: deletes.sorted(), message: Self.combinedMessage(batch)) {
+                            try update(ids) { $0.state = .pending }
+                            sendIndividually.formUnion(ids)
+                            continue
+                        }
                     } else {
                         switch next.kind {
                         case .write:
                             guard let data = data(for: next) else { throw OutboxError.contentMissing(path: next.path) }
-                            try await source.writeData(path: next.path, data: data, message: next.message)
+                            if let task = next.newTask {
+                                let key = next.repoKey + "|" + task.lanePaths.sorted().joined(separator: "|")
+                                let paths: Set<String>
+                                if let known = taskListings[key] { paths = known }
+                                else {
+                                    paths = try await Self.taskPaths(task, in: source)
+                                    taskListings[key] = paths
+                                }
+                                try await Self.sendNewTask(next, task: task, data: data, paths: paths, to: source)
+                            } else {
+                                try await source.writeData(path: next.path, data: data, message: next.message)
+                            }
                         case .delete:
                             try await source.delete(path: next.path, message: next.message)
+                        }
+                    }
+                    for key in Array(taskListings.keys) where key.hasPrefix(next.repoKey + "|") {
+                        for item in batch {
+                            if item.kind == .write { taskListings[key]?.insert(item.path) }
+                            else { taskListings[key]?.remove(item.path) }
                         }
                     }
                     try finish(batch, note: note)
@@ -354,6 +474,13 @@ public actor Outbox {
                     }
                     break
                 } catch {
+                    if batched {
+                        // Isolate a refused write to the affected file. Other files in
+                        // the queue still use their normal conflict and retry behavior.
+                        try update(ids) { $0.state = .pending }
+                        sendIndividually.formUnion(ids)
+                        continue
+                    }
                     try update(ids) {
                         $0.state = .failed
                         $0.attempts += 1
@@ -368,6 +495,76 @@ public actor Outbox {
         }
         await changed()
         return sent
+    }
+
+    /// The message of a batch: one change's own message when every change in it says the
+    /// same ("Update GKT-7" made four times), else what was done to which card, the first
+    /// two named ("Tasks: move GKT-3, update GKT-7 (+3)"), with every message below.
+    static func combinedMessage(_ batch: [OutboxOperation]) -> String {
+        var messages: [String] = []
+        for operation in batch {
+            let line = operation.message.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? operation.message
+            if !messages.contains(line) { messages.append(line) }
+        }
+        guard messages.count > 1 else { return messages.first ?? "Update tasks" }
+        var actions: [String] = []
+        for operation in batch {
+            let line = operation.message.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? operation.message
+            let verb = line.split(separator: " ").first.map { $0.lowercased() } ?? "update"
+            let subject = line.range(of: #"\b[A-Z][A-Z0-9]*-\d+\b"#, options: .regularExpression).map { String(line[$0]) }
+                ?? operation.path.split(separator: "/").last.map { String($0).replacingOccurrences(of: ".md", with: "") }
+                ?? operation.path
+            // Moving a card is a write and a delete with one message: one action.
+            let action = "\(verb) \(subject)"
+            if !actions.contains(action) { actions.append(action) }
+        }
+        let shown = actions.prefix(2).joined(separator: ", ")
+        let subject = "Tasks: " + shown + (actions.count > 2 ? " (+\(actions.count - 2))" : "")
+        return subject + "\n\n" + messages.joined(separator: "\n")
+    }
+
+    /// Batch commits can replace files, so keep creates on the conditional write path.
+    /// The board-wide ID check is shared by all calendar tasks in this flush.
+    private static func sendNewTask(
+        _ operation: OutboxOperation, task: OutboxOperation.NewTask, data: Data, paths: Set<String>, to source: any BoardWritable
+    ) async throws {
+        let conflict = AgentBoardError("Task \(task.cardID) already exists on the server. Copy your queued task from Show What It Was, then discard the queued change and create it again.")
+        let matches = paths.filter { task.lanePaths.contains(parentPath(of: $0)) && task.matches($0) }
+        if !matches.isEmpty {
+            if matches == [operation.path], try await source.readData(operation.path) == data { return }
+            throw conflict
+        }
+        if let versioned = versioned(source), let text = String(data: data, encoding: .utf8) {
+            do {
+                try await versioned.write(path: operation.path, text: text, ifVersion: nil, message: operation.message)
+            } catch is SourceConflictError {
+                if try await source.readData(operation.path) != data { throw conflict }
+            }
+        } else {
+            try await source.writeData(path: operation.path, data: data, message: operation.message)
+        }
+    }
+
+    fileprivate static func parentPath(of path: String) -> String {
+        path.lastIndex(of: "/").map { String(path[..<$0]) } ?? ""
+    }
+
+    private static func taskPaths(_ task: OutboxOperation.NewTask, in source: any BoardWritable) async throws -> Set<String> {
+        let lanes = task.lanePaths
+        if let tree = source as? any TreeListingSource, let files = await tree.listFiles(under: task.boardFolder) {
+            return Set(files.filter { $0.kind == .file && lanes.contains(parentPath(of: $0.path)) }.map(\.path))
+        }
+        return try await withThrowingTaskGroup(of: [String].self) { group in
+            for lane in lanes {
+                group.addTask {
+                    do { return try await source.list(lane).filter { $0.kind == .file }.map(\.path) }
+                    catch let error as BoardSourceError where error.isNotFound { return [] }
+                }
+            }
+            var paths: Set<String> = []
+            for try await files in group { paths.formUnion(files) }
+            return paths
+        }
     }
 
     /// Apply review edits onto the request as it is on the server now and write the result,
@@ -448,49 +645,131 @@ public actor Outbox {
     }
 }
 
-/// The last copy of what was read from a source, for when there is no connection.
+/// The last copy of what was read from a source: what the board renders from at launch and
+/// offline. It lives in the local store (`TaskStore`), which also indexes the cards in it.
+/// Copies kept by earlier versions, one file per hashed key in `legacyDirectory`, are read
+/// once when the store has none and moved into it.
 struct ReadCache: Sendable {
-    let directory: URL
+    let store: TaskStore
+    let legacyDirectory: URL?
 
+    /// A store of its own in `directory` (tests, and any caller without a shared store).
     init(directory: URL) {
-        self.directory = directory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        self.init(store: TaskStore(url: directory.appendingPathComponent("tasks.sqlite")), legacyDirectory: directory)
     }
 
-    private func url(_ key: String) -> URL {
+    init(store: TaskStore, legacyDirectory: URL?) {
+        self.store = store
+        self.legacyDirectory = legacyDirectory
+    }
+
+    private func legacy(_ key: String) -> Data? {
+        guard let legacyDirectory else { return nil }
         let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent(digest)
+        let url = legacyDirectory.appendingPathComponent(digest)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        try? FileManager.default.removeItem(at: url)
+        return data
     }
 
     /// A copy for reading offline. It holds nothing that is not on the server, so a copy
     /// that cannot be stored (a full disk) only means an older copy, or none, offline.
-    func store(_ data: Data, for key: String) { try? data.write(to: url(key), options: .atomic) }
-    func remove(_ key: String) { try? FileManager.default.removeItem(at: url(key)) }
-    func data(for key: String) -> Data? { try? Data(contentsOf: url(key)) }
+    func storeFile(_ data: Data, repo: String, path: String) async { await store.storeFile(repo: repo, path: path, data: data) }
+    func removeFile(repo: String, path: String) async { await store.removeFile(repo: repo, path: path) }
 
-    private struct Entry: Codable { let name: String; let path: String; let isDirectory: Bool }
-
-    func store(_ entries: [BoardFileEntry], for key: String) {
-        let raw = entries.map { Entry(name: $0.name, path: $0.path, isDirectory: $0.kind == .directory) }
-        if let data = try? JSONEncoder().encode(raw) { store(data, for: key) }
+    func file(repo: String, path: String) async -> Data? {
+        if let data = await store.file(repo: repo, path: path) { return data }
+        guard let data = legacy("text|\(repo)|\(path)") else { return nil }
+        await store.storeFile(repo: repo, path: path, data: data)
+        return data
     }
 
-    func entries(for key: String) -> [BoardFileEntry]? {
-        guard let data = data(for: key), let raw = try? JSONDecoder().decode([Entry].self, from: data) else { return nil }
-        return raw.map { BoardFileEntry(name: $0.name, path: $0.path, kind: $0.isDirectory ? .directory : .file) }
+    private struct LegacyEntry: Codable { let name: String; let path: String; let isDirectory: Bool }
+
+    func storeListing(_ entries: [BoardFileEntry], repo: String, directory: String, keeping: Set<String> = []) async {
+        await store.storeListing(repo: repo, directory: directory, entries: entries, keeping: keeping)
+    }
+
+    func listing(repo: String, directory: String) async -> [BoardFileEntry]? {
+        if let entries = await store.listing(repo: repo, directory: directory) { return entries }
+        guard let data = legacy("list|\(repo)|\(directory)"),
+              let raw = try? JSONDecoder().decode([LegacyEntry].self, from: data) else { return nil }
+        let entries = raw.map { BoardFileEntry(name: $0.name, path: $0.path, kind: $0.isDirectory ? .directory : .file) }
+        await store.storeListing(repo: repo, directory: directory, entries: entries)
+        return entries
     }
 }
 
+/// What the store last had of a repository, read as if it were the repository: the board
+/// shown at launch before anything is asked of the host. It cannot write.
+struct StoredSnapshotSource: BoardWritable, BulkTextSource {
+    let cache: ReadCache
+    let repoKey: String
+
+    func list(_ directory: String) async throws -> [BoardFileEntry] {
+        guard let entries = await cache.listing(repo: repoKey, directory: directory) else {
+            throw BoardSourceError(message: "\(directory) is not stored on this device.", isNotFound: true)
+        }
+        return entries
+    }
+
+    func readData(_ path: String) async throws -> Data {
+        guard let data = await cache.file(repo: repoKey, path: path) else {
+            throw BoardSourceError(message: "\(path) is not stored on this device.", isNotFound: true)
+        }
+        return data
+    }
+
+    func readText(_ path: String) async throws -> String {
+        guard let text = String(data: try await readData(path), encoding: .utf8) else {
+            throw BoardSourceError(message: "\(path) is not a text file.")
+        }
+        return text
+    }
+
+    func readTexts(in directory: String) async -> [String: String]? {
+        await cache.store.texts(repo: repoKey, in: directory)
+    }
+
+    private func refuse() -> Error { BoardSourceError(message: "The stored copy cannot be changed.") }
+    func write(path: String, text: String, message: String) async throws { throw refuse() }
+    func writeData(path: String, data: Data, message: String) async throws { throw refuse() }
+    func delete(path: String, message: String) async throws { throw refuse() }
+}
+
 /// A source whose writes go through the outbox and whose reads include what is still in it.
-struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkingSource {
+struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, ResolvingWebLinkingSource {
     let base: any BoardWritable
     let outbox: Outbox
     let repoKey: String
     /// The branch the repo is read from, for telling which pushes concern it.
     var branch = ""
+    /// False for a source over the stored copy itself: what it reads is not stored again.
+    var persistsReads = true
+    /// Who makes the changes on this device, for the card history.
+    var who: String? = nil
     let cache: ReadCache
     /// Called after a write is saved, to get a flush going.
     let saved: @Sendable () -> Void
+
+    func cachedCardNames(in boardFolder: String, lanes: [Lane]) async -> [String] {
+        var names: [String] = []
+        for lane in lanes {
+            let directory = [boardFolder, lane.folder].filter { !$0.isEmpty }.joined(separator: "/")
+            names += (await cache.listing(repo: repoKey, directory: directory) ?? []).filter {
+                $0.kind == .file && $0.name.hasSuffix(".md") && $0.name != "README.md" && !$0.name.hasPrefix("00-")
+            }.map(\.name)
+        }
+        return names
+    }
+
+    func writeNewTask(path: String, text: String, message: String, task: OutboxOperation.NewTask) async throws {
+        try await outbox.enqueue(repoKey: repoKey, kind: .write, path: path, message: message,
+                                 data: Data(text.utf8), newTask: task)
+        await cache.store.recordLocalWrite(repo: repoKey, path: path, data: Data(text.utf8), who: who)
+        saved()
+    }
 
     /// The unsent write that decides what each path holds: the last one per path.
     private func waiting() async -> [OutboxOperation] {
@@ -505,15 +784,16 @@ struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkin
     func list(_ directory: String) async throws -> [BoardFileEntry] {
         let prefix = directory.isEmpty ? "" : directory + "/"
         let inside = await waiting().filter { $0.path.hasPrefix(prefix) }
-        let key = "list|\(repoKey)|\(directory)"
         var entries: [BoardFileEntry]
         do {
             entries = try await base.list(directory)
-            cache.store(entries, for: key)
+            if persistsReads {
+                await cache.storeListing(entries, repo: repoKey, directory: directory, keeping: Set(inside.map(\.path)))
+            }
         } catch {
             // No connection: the last listing. A folder that only exists in the outbox so
             // far (a new card's attachments) has no listing at all yet.
-            if Outbox.isConnectivity(error), let known = cache.entries(for: key) {
+            if Outbox.isConnectivity(error), let known = await cache.listing(repo: repoKey, directory: directory) {
                 entries = known
             } else if inside.contains(where: { $0.kind == .write }) {
                 entries = []
@@ -568,13 +848,12 @@ struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkin
 
     /// The server's text of a path, or the last copy read when there is no connection.
     private func baseText(_ path: String) async throws -> String {
-        let key = "text|\(repoKey)|\(path)"
         do {
             let text = try await base.readText(path)
-            cache.store(Data(text.utf8), for: key)
+            if persistsReads { await cache.storeFile(Data(text.utf8), repo: repoKey, path: path) }
             return text
         } catch where Outbox.isConnectivity(error) {
-            guard let data = cache.data(for: key), let text = String(data: data, encoding: .utf8) else { throw error }
+            guard let data = await cache.file(repo: repoKey, path: path), let text = String(data: data, encoding: .utf8) else { throw error }
             return text
         }
     }
@@ -597,14 +876,22 @@ struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkin
     func readTexts(in directory: String) async -> [String: String]? {
         guard let bulk = base as? any BulkTextSource, var texts = await bulk.readTexts(in: directory) else { return nil }
         let prefix = directory.isEmpty ? "" : directory + "/"
-        for (name, text) in texts { cache.store(Data(text.utf8), for: "text|\(repoKey)|\(prefix)\(name)") }
-        for item in await waiting() where item.path.hasPrefix(prefix) {
-            texts[String(item.path.dropFirst(prefix.count))] = nil
+        let pending = await waiting().filter { $0.path.hasPrefix(prefix) }
+        if persistsReads {
+            for (name, text) in texts where !pending.contains(where: { $0.path == prefix + name }) {
+                await cache.storeFile(Data(text.utf8), repo: repoKey, path: prefix + name)
+            }
         }
+        for item in pending { texts[String(item.path.dropFirst(prefix.count))] = nil }
         return texts
     }
 
     func webURL(forPath path: String) -> URL? { (base as? any WebLinkingSource)?.webURL(forPath: path) }
+
+    func resolvedWebURL(forPath path: String) async -> URL? {
+        if let resolving = base as? any ResolvingWebLinkingSource { return await resolving.resolvedWebURL(forPath: path) }
+        return webURL(forPath: path)
+    }
 
     var prefersTreeForBoard: Bool { false }
 
@@ -625,7 +912,8 @@ struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkin
         for item in await waiting() where files[item.path] != nil { return false }
         guard try await batch.writeFiles(files, message: message) else { return false }
         for (path, data) in files where String(data: data, encoding: .utf8) != nil {
-            cache.store(data, for: "text|\(repoKey)|\(path)")
+            await cache.store.recordLocalWrite(repo: repoKey, path: path, data: data, who: who)
+            await cache.storeFile(data, repo: repoKey, path: path)
         }
         return true
     }
@@ -635,7 +923,7 @@ struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkin
         let pending = await waiting()
         guard !pending.contains(where: { paths.contains($0.path) }) else { return false }
         guard try await batch.deleteFiles(paths, message: message) else { return false }
-        for path in paths { cache.remove("text|\(repoKey)|\(path)") }
+        for path in paths { await cache.removeFile(repo: repoKey, path: path) }
         return true
     }
 
@@ -645,11 +933,13 @@ struct OutboxSource: BatchWritable, BulkTextSource, TreeListingSource, WebLinkin
 
     func writeData(path: String, data: Data, message: String) async throws {
         try await outbox.enqueue(repoKey: repoKey, kind: .write, path: path, message: message, data: data)
+        await cache.store.recordLocalWrite(repo: repoKey, path: path, data: data, who: who)
         saved()
     }
 
     func delete(path: String, message: String) async throws {
         try await outbox.enqueue(repoKey: repoKey, kind: .delete, path: path, message: message, data: nil)
+        await cache.store.recordLocalWrite(repo: repoKey, path: path, data: nil, who: who)
         saved()
     }
 }

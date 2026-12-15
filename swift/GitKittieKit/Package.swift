@@ -19,13 +19,15 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/jpsim/Yams.git", from: "5.1.0"),
-        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "master")
+        .package(url: "https://github.com/silvandiepen/git-pont.git", branch: "master"),
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"5.0.0")
     ],
     targets: [
         .target(name: "GitKittieKit", dependencies: [
             "Yams",
             .product(name: "GitPontCore", package: "git-pont"),
-            .product(name: "GitPontGitHub", package: "git-pont")
+            .product(name: "GitPontGitHub", package: "git-pont"),
+            .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux]))
         ]),
         .testTarget(name: "GitKittieKitTests", dependencies: [
             "GitKittieKit", "Yams", .product(name: "GitPontCore", package: "git-pont")

@@ -25,7 +25,7 @@ public enum ReviewEdit: Codable, Sendable, Equatable, Hashable {
     case decision(item: String, status: ReviewStatus, by: String, at: Date)
     case comment(item: String, by: String, text: String, image: String?, at: Date)
     case answer(question: String, choices: [String], other: String?, by: String, at: Date)
-    case questionComment(question: String, by: String, text: String, at: Date)
+    case questionComment(question: String, by: String, text: String, image: String? = nil, at: Date)
     /// A browser check's decision.
     case checkDecision(check: String, status: ReviewStatus, by: String, at: Date)
     /// One checklist line answered at one size key (`result: nil` takes it back).
@@ -33,6 +33,8 @@ public enum ReviewEdit: Codable, Sendable, Equatable, Hashable {
     /// A screenshot taken at a size key, already written at `path` in the request folder.
     case checkScreenshot(check: String, key: String, path: String, viewport: String?, by: String, at: Date)
     case checkComment(check: String, by: String, text: String, at: Date)
+    /// A comment on the request as a whole.
+    case requestComment(by: String, text: String, at: Date)
     /// A review action the app ran (or skipped), appended to `actions_run`.
     case actionRun(ActionRun)
     /// A review action taken back: the `actions_run` entry of `card` made at `runAt` gets `undone_at`.
@@ -41,9 +43,9 @@ public enum ReviewEdit: Codable, Sendable, Equatable, Hashable {
     /// When it was done, to the second: the precision the file stores.
     public var at: Date {
         switch self {
-        case .decision(_, _, _, let at), .comment(_, _, _, _, let at), .answer(_, _, _, _, let at), .questionComment(_, _, _, let at),
+        case .decision(_, _, _, let at), .comment(_, _, _, _, let at), .answer(_, _, _, _, let at), .questionComment(_, _, _, _, let at),
              .checkDecision(_, _, _, let at), .checkAnswer(_, _, _, _, _, _, _, let at), .checkScreenshot(_, _, _, _, _, let at),
-             .checkComment(_, _, _, let at), .actionUndo(_, _, let at):
+             .checkComment(_, _, _, let at), .requestComment(_, _, let at), .actionUndo(_, _, let at):
             return at
         case .actionRun(let run):
             return Review.reviewDate(run.at) ?? Date(timeIntervalSince1970: 0)
@@ -54,7 +56,7 @@ public enum ReviewEdit: Codable, Sendable, Equatable, Hashable {
     public var isDecision: Bool {
         switch self {
         case .decision, .answer, .checkDecision, .checkAnswer, .checkScreenshot: return true
-        case .comment, .questionComment, .checkComment, .actionRun, .actionUndo: return false
+        case .comment, .questionComment, .checkComment, .requestComment, .actionRun, .actionUndo: return false
         }
     }
 
@@ -64,11 +66,12 @@ public enum ReviewEdit: Codable, Sendable, Equatable, Hashable {
         case .decision(let item, let status, _, _): return "\(status.title.lowercased()) on \(item)"
         case .comment(let item, _, _, _, _): return "comment on \(item)"
         case .answer(let question, _, _, _, _): return "answer to \(question)"
-        case .questionComment(let question, _, _, _): return "comment on \(question)"
+        case .questionComment(let question, _, _, _, _): return "comment on \(question)"
         case .checkDecision(let check, let status, _, _): return "\(status.title.lowercased()) on \(check)"
         case .checkAnswer(let check, let key, let line, _, _, _, _, _): return "\(line) at \(key) on \(check)"
         case .checkScreenshot(let check, let key, _, _, _, _): return "screenshot at \(key) on \(check)"
         case .checkComment(let check, _, _, _): return "comment on \(check)"
+        case .requestComment: return "comment on the request"
         case .actionRun(let run): return "\(run.result.rawValue) \(run.card) to \(run.to)"
         case .actionUndo(let card, _, _): return "undo the move of \(card)"
         }
@@ -101,8 +104,8 @@ public extension Review {
                 return try appendComment(text, itemID: item, by: by, body: body, image: image, at: at)
             case .answer(let question, let choices, let other, let by, let at):
                 return try applyAnswer(text, questionID: question, choices: choices, other: other, by: by, at: at)
-            case .questionComment(let question, let by, let body, let at):
-                return try appendQuestionComment(text, questionID: question, by: by, body: body, at: at)
+            case .questionComment(let question, let by, let body, let image, let at):
+                return try appendQuestionComment(text, questionID: question, by: by, body: body, image: image, at: at)
             case .checkDecision(let check, let status, let by, let at):
                 return try applyCheckDecision(text, checkID: check, status: status, by: by, at: at)
             case .checkAnswer(let check, let key, let line, let result, let note, let viewport, let by, let at):
@@ -111,6 +114,8 @@ public extension Review {
                 return try applyCheckScreenshot(text, checkID: check, key: key, path: path, viewport: viewport, by: by, at: at)
             case .checkComment(let check, let by, let body, let at):
                 return try appendCheckComment(text, checkID: check, by: by, body: body, at: at)
+            case .requestComment(let by, let body, let at):
+                return try appendRequestComment(text, by: by, body: body, at: at)
             case .actionRun(let run):
                 return try appendActionRun(text, run)
             case .actionUndo(let card, let runAt, let at):
@@ -165,6 +170,10 @@ public extension Review {
                 edits.append(.comment(item: item.id, by: comment.by, text: comment.text, image: comment.image, at: at))
             }
         }
+        for comment in request.comments {
+            guard let at = reviewDate(comment.at) else { continue }
+            edits.append(.requestComment(by: comment.by, text: comment.text, at: at))
+        }
         for question in request.questions {
             if question.isAnswered, let at = reviewDate(question.answeredAt) {
                 edits.append(.answer(question: question.id, choices: question.answer, other: question.answerOther,
@@ -172,7 +181,7 @@ public extension Review {
             }
             for comment in question.comments {
                 guard let at = reviewDate(comment.at) else { continue }
-                edits.append(.questionComment(question: question.id, by: comment.by, text: comment.text, at: at))
+                edits.append(.questionComment(question: question.id, by: comment.by, text: comment.text, image: comment.image, at: at))
             }
         }
         return edits
@@ -213,9 +222,9 @@ private extension Review {
             if question.handledAt != nil { return .superseded }
             if let server = reviewDate(question.answeredAt), server > at { return .superseded }
             return .apply
-        case .questionComment(let id, let by, let text, let at):
+        case .questionComment(let id, let by, let text, let image, let at):
             guard let question = request.questions.first(where: { $0.id == id }) else { return .superseded }
-            return question.comments.contains { same($0, by: by, text: text, image: nil, at: at) } ? .present : .apply
+            return question.comments.contains { same($0, by: by, text: text, image: image, at: at) } ? .present : .apply
         case .checkDecision(let id, let status, _, let at):
             guard let check = request.checks.first(where: { $0.id == id }) else { return .superseded }
             if check.status == status { return .present }
@@ -236,6 +245,8 @@ private extension Review {
         case .checkComment(let id, let by, let text, let at):
             guard let check = request.checks.first(where: { $0.id == id }) else { return .superseded }
             return check.comments.contains { same($0, by: by, text: text, image: nil, at: at) } ? .present : .apply
+        case .requestComment(let by, let text, let at):
+            return request.comments.contains { same($0, by: by, text: text, image: nil, at: at) } ? .present : .apply
         case .actionRun(let run):
             let present = request.actionsRun.contains { $0.card == run.card && $0.at == run.at && $0.on == run.on && $0.entry == run.entry }
             return present ? .present : .apply

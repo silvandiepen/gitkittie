@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import GitPontCore
 
 /// The HTTP client GitKanban hands to git-pont's providers. It never serves a cached

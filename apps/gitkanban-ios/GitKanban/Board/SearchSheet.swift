@@ -20,13 +20,8 @@ struct SearchSheet: View {
         for column in board.columns {
             for card in column.cards { out.append(Hit(card: card, lane: column.lane)) }
         }
-        let query = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return out }
-        return out.filter { hit in
-            let f = hit.card.fields
-            return [f.title, f.id, f.type ?? "", f.assignee ?? "", hit.card.body]
-                .contains { $0.lowercased().contains(query) }
-        }
+        // Best match first: the task with that number, then ids, titles, and the rest (GITKITTIE-198).
+        return TaskSearch.ranked(out, query: model.searchText, card: \.card)
     }
 
     var body: some View {

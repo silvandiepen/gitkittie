@@ -1,3 +1,4 @@
+#if canImport(AppKit) || canImport(UIKit)
 #if canImport(AppKit)
 import AppKit
 
@@ -248,3 +249,5 @@ public enum MarkdownSourceStyler {
         return NSRange(location: lineRange.location, length: max(0, lineRange.length - trailing))
     }
 }
+
+#endif

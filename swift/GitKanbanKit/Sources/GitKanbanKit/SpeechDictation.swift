@@ -1,3 +1,4 @@
+#if canImport(Speech)
 import AVFoundation
 import Foundation
 import Observation
@@ -26,6 +27,7 @@ public enum DictationText {
 public final class SpeechDictation {
     public enum State: Equatable, Sendable {
         case idle
+        case preparing
         case listening
         /// Why dictation cannot run (permission refused, language not supported).
         case unavailable(String)
@@ -36,11 +38,13 @@ public final class SpeechDictation {
     public private(set) var transcript = ""
 
     public var isListening: Bool { state == .listening }
+    public var isActive: Bool { state == .preparing || isListening }
 
     private let recognizer: SFSpeechRecognizer?
     private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
+    private var preparation: UUID?
 
     public init(locale: Locale = .current) {
         recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
@@ -49,16 +53,24 @@ public final class SpeechDictation {
     /// Ask for the two permissions if needed and start listening. `onUpdate` gets the
     /// transcript each time it changes.
     public func start(onUpdate: @escaping @MainActor (String) -> Void) async {
-        guard !isListening else { return }
+        guard !isActive else { return }
         guard let recognizer, recognizer.isAvailable else {
             state = .unavailable("Dictation is not available for this language right now.")
             return
         }
-        guard await Self.speechAllowed() else {
+        let preparation = UUID()
+        self.preparation = preparation
+        state = .preparing
+        let speechAllowed = await Self.speechAllowed()
+        guard self.preparation == preparation else { return }
+        guard speechAllowed else {
             state = .unavailable("Allow Speech Recognition for Tasks in Settings to dictate.")
             return
         }
-        guard await Self.microphoneAllowed() else {
+        let microphoneAllowed = await Self.microphoneAllowed()
+        guard self.preparation == preparation else { return }
+        self.preparation = nil
+        guard microphoneAllowed else {
             state = .unavailable("Allow the Microphone for Tasks in Settings to dictate.")
             return
         }
@@ -72,8 +84,9 @@ public final class SpeechDictation {
     }
 
     public func stop() {
+        preparation = nil
         teardown()
-        if isListening { state = .idle }
+        if isActive { state = .idle }
     }
 
     private func begin(recognizer: SFSpeechRecognizer, onUpdate: @escaping @MainActor (String) -> Void) throws {
@@ -102,7 +115,7 @@ public final class SpeechDictation {
             let text = result?.bestTranscription.formattedString
             let finished = result?.isFinal == true || error != nil
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.request === request else { return }
                 if let text { self.transcript = text; onUpdate(text) }
                 if finished { self.stop() }
             }
@@ -141,3 +154,4 @@ public final class SpeechDictation {
         }
     }
 }
+#endif

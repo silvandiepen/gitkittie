@@ -12,6 +12,8 @@ struct GitKanbanApp: App {
     private var model: AppModel { appDelegate.model }
     @State private var network = NetworkWatcher()
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(AppearancePreference.key) private var appearance = AppearancePreference.defaultValue
+    private var scheme: ColorScheme { CaptureHooks.colorScheme ?? (appearance == "light" ? .light : .dark) }
 
     /// The background refresh that sends whatever is still in the outbox. SwiftUI's
     /// `.backgroundTask` handles app refresh (not processing), so the share extension
@@ -21,6 +23,7 @@ struct GitKanbanApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .boardTransfer()
                 .environment(model)
                 #if DEBUG
                 .task { ShareSheetProbe.presentIfRequested() }
@@ -46,8 +49,8 @@ struct GitKanbanApp: App {
                 // `gitkittie-tasks://new?…`: another app's Make Task (GitKittie Mail, GKM-033);
                 // `gitkittie-tasks://github-installed`: back from installing GitKittie Tasks on GitHub.
                 .onOpenURL { url in model.openURL(url) }
-                .tint(Theme.accent)
-                .preferredColorScheme(CaptureHooks.colorScheme ?? .dark)
+                .boardAccent(model, scheme: scheme)
+                .preferredColorScheme(scheme)
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active:
@@ -82,6 +85,37 @@ struct GitKanbanApp: App {
                         if scenePhase == .active, model.wantsBackgroundChecks { await model.checkForNews() }
                     }
                 }
+        }
+        // Keyboard on an iPad (the ⌘ key's discoverability sheet) and the menu bar of a Mac running
+        // the iPad app: moving cards and switching boards (GKT-017).
+        .commands {
+            CommandGroup(after: .toolbar) {
+                Button("Command Bar…") { model.isShowingCommandBar = true }
+                    .keyboardShortcut("k")
+                Button("Toggle Theme") { appearance = AppearancePreference.toggled(appearance) }
+            }
+            CommandGroup(after: .importExport) {
+                Button("Export Board as JSON…") { model.transferRequest = .exportOpenBoard }
+                Button("Export All Boards as JSON…") { model.transferRequest = .exportAll }
+                Button("Import from JSON…") { model.transferRequest = .importFile }
+            }
+            CommandMenu("Card") {
+                Button("Move to Next Lane") { Task { await model.moveSelectedCard(.forward) } }
+                    .keyboardShortcut("]")
+                Button("Move to Previous Lane") { Task { await model.moveSelectedCard(.back) } }
+                    .keyboardShortcut("[")
+                Button("Move to Done") { Task { await model.moveSelectedCardToDone() } }
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+            CommandMenu("Boards") {
+                Button("Home") { model.showAllTasksHome() }
+                    .keyboardShortcut("0")
+                Divider()
+                ForEach(1...9, id: \.self) { number in
+                    Button("Board \(number)") { Task { await model.openBoardShortcut(number) } }
+                        .keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: .control)
+                }
+            }
         }
         .backgroundTask(.appRefresh(Self.syncTask)) {
             await model.refreshSyncItems()

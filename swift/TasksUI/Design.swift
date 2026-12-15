@@ -21,17 +21,21 @@ struct PriorityBadge: View {
     }
 }
 
-/// A count in the sidebar: grey for a plain number, coloured when it wants attention.
+/// A count in the sidebar, as Terminal's badge: a faint capsule for a plain number, filled with
+/// its colour when it wants attention.
 struct CountBadge: View {
     let count: Int
     var color: Color?
 
     var body: some View {
         Text("\(count)")
-            .font(.caption2.weight(.semibold).monospacedDigit())
+            .font(.caption.weight(.semibold).monospacedDigit())
             .foregroundStyle(color == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.white))
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(Theme.stroke), in: Capsule())
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            // The number is never cut: the name beside it gives way, not the count.
+            .fixedSize()
+            .layoutPriority(2)
+            .background(color.map { AnyShapeStyle($0) } ?? AnyShapeStyle(Color.primary.opacity(0.08)), in: Capsule())
     }
 }
 
@@ -165,7 +169,9 @@ struct FlowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let result = arrange(proposal: proposal, subviews: subviews)
         for (index, position) in result.positions.enumerated() {
-            subviews[index].place(at: CGPoint(x: bounds.minX + position.x, y: bounds.minY + position.y), proposal: .unspecified)
+            // The row's width, so an item longer than a row wraps inside it and does not run out.
+            subviews[index].place(at: CGPoint(x: bounds.minX + position.x, y: bounds.minY + position.y),
+                                  proposal: ProposedViewSize(width: bounds.width, height: nil))
         }
     }
 
@@ -178,7 +184,7 @@ struct FlowLayout: Layout {
         var totalHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil))
             if x + size.width > maxWidth && x > 0 {
                 x = 0
                 y += rowHeight + spacing

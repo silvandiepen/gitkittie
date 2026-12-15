@@ -138,6 +138,7 @@ struct ReviewCheckRow: View {
             }
             if writing {
                 HStack(alignment: .bottom, spacing: 8) {
+                    WritingTools(text: $draft, identifier: "reviewInlineComment", context: .reviewFeedback)
                     TextField("Comment", text: $draft, axis: .vertical)
                         .lineLimit(1...5)
                         .textFieldStyle(.roundedBorder)

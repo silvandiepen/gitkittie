@@ -49,9 +49,17 @@ struct NotificationSettingsSheet: View {
                         }
                     }
                     Section {
-                        Toggle("Count on the app icon", isOn: $model.badgesReviews)
+                        Picker("Count on the app icon", selection: $model.iconBadge) {
+                            ForEach(IconBadge.allCases) { Text($0.title).tag($0) }
+                        }
+                        .accessibilityIdentifier("iconBadgePicker")
+                        if model.iconBadge == .status {
+                            Picker("Status", selection: $model.iconBadgeStatus) {
+                                ForEach(model.iconBadgeStatuses, id: \.self) { Text($0).tag(Optional($0)) }
+                            }
+                        }
                     } footer: {
-                        Text("The number of items waiting for your review.")
+                        Text(badgeFooter)
                     }
                     Section {
                     } footer: {
@@ -69,6 +77,16 @@ struct NotificationSettingsSheet: View {
                 await model.refreshNotificationPermission()
                 await model.registerForReviewPushes()
             }
+        }
+    }
+
+    private var badgeFooter: String {
+        switch model.iconBadge {
+        case .reviews: return "The number of review requests waiting for you."
+        case .reviewItems: return "The number of files, questions and pages waiting for your review."
+        case .changedTasks: return "Tasks that are new or moved since you last opened their board."
+        case .status: return "Tasks in this status, on every board that has it."
+        case .off: return "The app icon shows no number."
         }
     }
 

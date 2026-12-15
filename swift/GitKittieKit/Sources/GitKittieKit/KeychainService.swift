@@ -1,3 +1,4 @@
+#if canImport(Security)
 import Foundation
 import Security
 
@@ -95,3 +96,61 @@ public enum KeychainError: LocalizedError, Equatable, Sendable {
         }
     }
 }
+
+#else
+import Foundation
+
+/// Linux has no keychain: the secret is a file only this user can read, in
+/// `$XDG_CONFIG_HOME/gitkittie/secrets` (`~/.config/...`). Same calls as the keychain version.
+public struct KeychainService: Sendable {
+    private let service: String
+    private let account: String
+
+    public init(service: String, account: String = "github-token", accessGroup: String? = nil) {
+        self.service = service
+        self.account = account
+    }
+
+    static var directory: URL {
+        let environment = ProcessInfo.processInfo.environment
+        let base = environment["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config", isDirectory: true)
+        return base.appendingPathComponent("gitkittie/secrets", isDirectory: true)
+    }
+
+    private var file: URL {
+        let name = "\(service)|\(account)".map { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return Self.directory.appendingPathComponent(name)
+    }
+
+    public func save(_ secret: String) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: Self.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data(secret.utf8).write(to: file, options: .atomic)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    public func load() throws -> String? {
+        guard let data = FileManager.default.contents(atPath: file.path) else { return nil }
+        guard let secret = String(data: data, encoding: .utf8) else { throw KeychainError.invalidData }
+        return secret
+    }
+
+    public func delete() throws {
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        try FileManager.default.removeItem(at: file)
+    }
+}
+
+public enum KeychainError: LocalizedError, Equatable, Sendable {
+    case invalidData
+    case unhandledStatus(Int32)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidData: return "The stored secret could not be read."
+        case let .unhandledStatus(status): return "Storing the secret failed (\(status))."
+        }
+    }
+}
+#endif

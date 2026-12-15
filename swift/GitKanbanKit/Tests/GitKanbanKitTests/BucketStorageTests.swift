@@ -86,6 +86,26 @@ final class BucketStorageTests: XCTestCase {
             service: S3StorageService(session: session), session: session, cache: BucketConfigCache())
     }
 
+    func testAFileInTheBucketLinksToTheBucketNotToItsPointer() async throws {
+        let base = InMemoryBoardSource(files: [:])
+        let sut = try await source(base, settings: BoardStorageConfig(endpoint: "https://s3.test", bucket: "b", publicBaseURL: "https://cdn.test/files/"))
+        let pointer = BucketPointer(key: "tasks/v1/objects/ab/abc.png", sha256: "abc", size: 3, contentType: "image/png", url: nil)
+        await base.write(path: "Pets/review/r1/shot.png.bucket", text: try pointer.encoded(), message: "pointer")
+        let url = await sut.resolvedWebURL(forPath: "Pets/review/r1/shot.png")
+        XCTAssertEqual(url?.absoluteString, "https://cdn.test/files/tasks/v1/objects/ab/abc.png")
+
+        var withURL = pointer; withURL.url = "https://cdn.test/own.png"
+        await base.write(path: "Pets/review/r1/own.png.bucket", text: try withURL.encoded(), message: "pointer")
+        let own = await sut.resolvedWebURL(forPath: "Pets/review/r1/own.png")
+        XCTAssertEqual(own?.absoluteString, "https://cdn.test/own.png")
+
+        // A bucket without a public address has nothing to open for the file.
+        let closed = try await source(InMemoryBoardSource(files: [:]), settings: BoardStorageConfig(endpoint: "https://s3.test", bucket: "b"))
+        try await closed.base.write(path: "Pets/x.png.bucket", text: try pointer.encoded(), message: "pointer")
+        let none = await closed.resolvedWebURL(forPath: "Pets/x.png")
+        XCTAssertNil(none)
+    }
+
     func testOnlyBinaryFilesWithAnExtensionAreOffloaded() {
         XCTAssertTrue(BucketSource.offloads("Pets/attachments/PETS-1/shot.png"))
         XCTAssertTrue(BucketSource.offloads("Pets/review/r1/theme.MP3"))

@@ -2,6 +2,45 @@ import GitKanbanKit
 import GitKittieKit
 import SwiftUI
 
+extension View {
+    func reviewCompletion(showsBanner: Bool = true, onComplete: @escaping () -> Void) -> some View {
+        modifier(ReviewCompletion(showsBanner: showsBanner, onComplete: onComplete))
+    }
+}
+
+private struct ReviewCompletion: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @State private var showing = false
+    let showsBanner: Bool
+    let onComplete: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if showing, showsBanner {
+                    Label("All reviews done", systemImage: "checkmark.circle.fill")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(24)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+                        .accessibilityIdentifier("allReviewsDone")
+                }
+            }
+            .onChange(of: model.reviewInboxCompletion) { _, _ in
+                showing = model.providerAPIWarning == nil
+            }
+            .onChange(of: model.pendingReviewTotal) { _, pending in
+                if pending > 0 { showing = false }
+            }
+            .task(id: showing) {
+                guard showing else { return }
+                do { try await Task.sleep(for: .seconds(1.25)) } catch { return }
+                if model.pendingReviewTotal == 0 { onComplete() }
+                showing = false
+            }
+    }
+}
+
 // The parts of the review screens for actions, assignment, due dates and browser checks
 // (GITKITTIE-135 on the Mac, GITKITTIE-136 on iPhone and iPad). They are drawn the same way on
 // both, over `ReviewPresentation` and `ReviewCheckSession` in GitKanbanKit, which say what to

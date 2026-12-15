@@ -3,8 +3,7 @@ import GitKittieKit
 
 // Deciding on the files of a review request, the same on every screen:
 //
-// - asking for changes says what to change, so Changes is never sent without a comment
-//   (one file, a selection, or every waiting file at once);
+// - asking for changes needs a note or an annotated image for one file; bulk changes need a note;
 // - the comments already written in a request can be used again on the next file;
 // - the full-screen viewer walks through the files a review screen shows (`ReviewPager`).
 
@@ -24,6 +23,17 @@ public enum ReviewDecisionRule {
     }
 }
 
+/// A flattened copy of the review image with the reviewer's strokes.
+public struct ReviewMarkupAttachment: Sendable, Equatable {
+    public let id: UUID
+    public let png: Data
+
+    public init(id: UUID = UUID(), png: Data) {
+        self.id = id
+        self.png = png
+    }
+}
+
 public extension ReviewRequest {
     /// The comments already written in this request, to use again on the next file: most
     /// recent first, each text once (ignoring case and the space around it). Left out: the
@@ -38,7 +48,8 @@ public extension ReviewRequest {
         for comment in all {
             order += 1
             let text = comment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, comment.image == nil, comment.by.lowercased() != agent else { continue }
+            guard !text.isEmpty, comment.image == nil, comment.by.lowercased() != agent,
+                  ReviewDocument.remark(in: text) == nil else { continue }
             written.append(Written(date: Review.reviewDate(comment.at), order: order, text: text))
         }
         let newestFirst = written.sorted { a, b in
@@ -70,6 +81,36 @@ public extension ReviewRequest {
             case .check(let check): return !hidden.checks.contains(check.id)
             case .item(let item): return !hidden.items.contains(item.id)
             }
+        }
+    }
+}
+
+/// Retains pages the reviewer is working through and admits new matching entries on refresh.
+public struct ReviewVisibility: Equatable, Sendable {
+    private let ref: ReviewRef
+    private let filter: ReviewFilter
+    private let pending: Bool
+    private let knownIDs: Set<String>
+    public private(set) var visibleIDs: Set<String>
+
+    public init(request: ReviewRequest, filter: ReviewFilter, previous: ReviewVisibility? = nil) {
+        ref = request.ref
+        self.filter = filter
+        pending = request.summary.pending > 0
+        knownIDs = Set(request.entries.map(\.id))
+        let matching = Set(request.shownEntries(for: filter).map(\.id))
+        guard let previous, previous.ref == ref, previous.filter == filter,
+              !(filter == .waiting && !previous.pending && pending) else {
+            // A settled request can show all its answers in Waiting. Start with the
+            // new work when it reopens instead of retaining that completed layout.
+            visibleIDs = matching
+            return
+        }
+        visibleIDs = previous.visibleIDs.intersection(knownIDs)
+        if filter == .waiting && !pending {
+            visibleIDs.formUnion(matching.subtracting(previous.knownIDs))
+        } else {
+            visibleIDs.formUnion(matching)
         }
     }
 }
@@ -170,15 +211,18 @@ extension AppModel {
     /// that are not rejected yet (an option approved before included), in one write. An item
     /// outside a group is approved. Returns whether it was written.
     @discardableResult
-    public func pick(_ request: ReviewRequest, item: ReviewItem) async -> Bool {
+    public func pick(_ request: ReviewRequest, item: ReviewItem, comment: String? = nil) async -> Bool {
         let others = item.group.map { group in
             request.items.filter { $0.group == group && $0.id != item.id && $0.status != .rejected }
         } ?? []
-        guard !others.isEmpty else { return await decide(request, item: item, status: .approved) }
+        guard !others.isEmpty else { return await decide(request, item: item, status: .approved, comment: comment) }
         let by = reviewerID(for: request)
         let at = ReviewEdit.now()
         var edits: [ReviewEdit] = item.status == .approved ? [] : [.decision(item: item.id, status: .approved, by: by, at: at)]
         edits += others.map { .decision(item: $0.id, status: .rejected, by: by, at: at) }
+        if let note = comment.map(Self.trimmed), !note.isEmpty {
+            edits.append(.comment(item: item.id, by: by, text: note, image: nil, at: at))
+        }
         errorMessage = nil
         await rewriteReview(request, edits)
         return errorMessage == nil

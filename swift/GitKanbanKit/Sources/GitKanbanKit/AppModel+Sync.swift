@@ -7,6 +7,9 @@ import GitPontCore
 extension AppModel {
     /// Something is waiting to be sent, or is being sent right now.
     public var hasUnsentChanges: Bool { syncItems.contains { $0.state != .failed } }
+    /// A change is waiting to be sent, including one made in the last few seconds that the
+    /// list does not show yet (see `outboxDidChange`): what quitting waits for.
+    public var hasChangesToSend: Bool { hasUnsentChanges || outboxFlushTask != nil }
     /// Writes the provider refused. They stay until retried or discarded.
     public var failedSyncItems: [OutboxOperation] { syncItems.filter { $0.state == .failed } }
     /// Refused writes that a retry could still send.
@@ -26,13 +29,34 @@ extension AppModel {
         syncReceipts = await outbox.receipts()
     }
 
-    /// A write was just saved: show it and get it on its way.
+    /// A write was just saved (it is on disk already): send it once the burst it belongs to
+    /// is over, so a burst is one commit. That is 3 seconds after the last change, and never
+    /// more than 20 seconds after the first. Going to the background, quitting, pulling to
+    /// refresh or coming back online send at once (`flushOutbox`).
     func outboxDidChange() {
-        Task {
-            await refreshSyncItems()
-            await flushOutbox()
+        guard !isCreatingGeneratedTickets else { return }
+        let now = Date()
+        let started = outboxBurstStartedAt ?? now
+        outboxBurstStartedAt = started
+        let delay = max(0, min(Self.outboxIdleDelay, Self.outboxMaxDelay - now.timeIntervalSince(started)))
+        outboxFlushTask?.cancel()
+        outboxFlushTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self else { return }
+            self.outboxFlushTask = nil
+            self.outboxBurstStartedAt = nil
+            await self.refreshSyncItems()
+            await self.flushOutbox()
+            // A change saved while that flush ran (it skipped a second flush): its own turn.
+            if self.rateLimitResetAt == nil, self.outboxFlushTask == nil,
+               await self.outbox.operations().contains(where: { $0.state == .pending && $0.note == nil }) {
+                self.outboxDidChange()
+            }
         }
     }
+
+    static let outboxIdleDelay: TimeInterval = 3
+    static let outboxMaxDelay: TimeInterval = 20
 
     /// Send everything that is waiting. Safe to call at any time and from anywhere: only
     /// one flush runs at once, and a missing connection just leaves things waiting.
@@ -61,7 +85,8 @@ extension AppModel {
                 guard let repo = repos.first(where: { $0.id == key }) else { return nil }
                 return await self?.remoteSource(for: repo)
             },
-            changed: { [weak self] in await self?.refreshSyncItems() })
+            changed: { [weak self] in await self?.refreshSyncItems() },
+            onHost: { [store = readCache.store] repo, path in await store.hasFile(repo: repo, path: path) })
         await refreshSyncItems()
         if let reset = await outbox.rateLimitResetAt(), reset > Date() {
             recordRateLimit(GitPontError.rateLimited(resetAt: reset, retryAfter: nil))
@@ -150,8 +175,8 @@ public struct QueuedChange: Sendable, Equatable, Identifiable {
                 return "\(item): comment by \(by) at \(when): \(text)" + (image.map { " [\($0)]" } ?? "")
             case .answer(let question, let choices, let other, let by, _):
                 return "\(question): answered \((choices + [other].compactMap { $0 }).joined(separator: ", ")) by \(by) at \(when)"
-            case .questionComment(let question, let by, let text, _):
-                return "\(question): comment by \(by) at \(when): \(text)"
+            case .questionComment(let question, let by, let text, let image, _):
+                return "\(question): comment by \(by) at \(when): \(text)" + (image.map { " [\($0)]" } ?? "")
             case .checkDecision(let check, let status, let by, _):
                 return "\(check): \(status.title) by \(by) at \(when)"
             case .checkAnswer(let check, let key, let line, let result, let note, _, let by, _):
@@ -160,6 +185,8 @@ public struct QueuedChange: Sendable, Equatable, Identifiable {
                 return "\(check) \(key): screenshot \(path) by \(by) at \(when)"
             case .checkComment(let check, let by, let text, _):
                 return "\(check): comment by \(by) at \(when): \(text)"
+            case .requestComment(let by, let text, _):
+                return "request: comment by \(by) at \(when): \(text)"
             case .actionRun(let run):
                 return "\(run.card): \(run.result.rawValue) to \(run.to) by \(run.by) at \(when)"
             case .actionUndo(let card, _, _):

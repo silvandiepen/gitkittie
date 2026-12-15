@@ -11,15 +11,30 @@ struct ReviewInboxView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var run: ReviewRun?
     @State private var showDecided = false
+    /// Boards whose decided requests are all listed, not just the newest few ("Show all").
+    @State private var allDecidedBoards: Set<String> = []
 
     var body: some View {
         List {
+            if let warning = model.providerAPIWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("providerAPIWarning")
+            }
             Group {
                 // "Which one are you?", once per board your sign-in matches nobody on.
                 ForEach(model.boardsAskingWhoYouAre) { board in
                     ReviewIdentityPrompt(board: board).listRowBackground(Color.clear)
                 }
-                if model.reviewInbox.isEmpty {
+                // Refreshing what is already listed: say so, so the list is not taken as current yet.
+                if model.isLoadingReviewInbox, !model.reviewInbox.isEmpty {
+                    HStack(spacing: 10) { ProgressView(); Text("Checking for new reviews…").foregroundStyle(.secondary) }
+                        .font(.callout)
+                        .listRowBackground(Color.clear)
+                        .accessibilityIdentifier("reviewInboxRefreshing")
+                }
+                if model.reviewInbox.isEmpty, model.providerAPIWarning == nil {
                     if model.isLoadingReviewInbox {
                         HStack(spacing: 10) { ProgressView(); Text("Looking for reviews").foregroundStyle(.secondary) }
                             .listRowBackground(Color.clear)
@@ -28,11 +43,11 @@ struct ReviewInboxView: View {
                                                description: Text("Agents haven't asked for a review on any of your boards."))
                             .listRowBackground(Color.clear)
                     }
-                } else if model.pendingReviewTotal == 0 {
+                } else if model.pendingReviewTotal == 0, model.providerAPIWarning == nil {
                     Section {
                         Label("Nothing is waiting for you", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
                     }
-                } else {
+                } else if model.pendingReviewTotal > 0 {
                     Section {
                         Button {
                             run = ReviewRun(refs: model.openReviewRequests.map(\.ref))
@@ -48,12 +63,21 @@ struct ReviewInboxView: View {
                 ForEach(model.reviewInbox) { board in
                     // For me: requests for you and for everyone; Everyone: others' too (read-only).
                     let shown = model.shownReviews(board.requests)
-                    let requests = showDecided ? shown : shown.filter { $0.summary.pending > 0 }
+                    let slice = AppModel.reviewListSlice(shown, showDecided: showDecided, showAll: allDecidedBoards.contains(board.id))
+                    let requests = slice.requests
                     if !requests.isEmpty {
                         Section {
                             ForEach(requests) { request in
                                 NavigationLink(value: request.ref) { ReviewRequestRow(request: request) }
                                     .reviewRequestActions(request)
+                            }
+                            if slice.hiddenDecided > 0 {
+                                Button("Show All Decided (\(slice.hiddenDecided) more)") { allDecidedBoards.insert(board.id) }
+                                    .font(.callout)
+                                    .accessibilityIdentifier("reviewShowAllDecided")
+                            } else if showDecided, allDecidedBoards.contains(board.id),
+                                      requests.filter({ $0.summary.pending == 0 }).count > AppModel.decidedShownPerBoard {
+                                Button("Show Fewer") { allDecidedBoards.remove(board.id) }.font(.callout)
                             }
                         } header: {
                             HStack(spacing: 6) {
@@ -75,6 +99,10 @@ struct ReviewInboxView: View {
                 if model.hasReviews {
                     Section {
                         Toggle("Show decided requests", isOn: $showDecided)
+                    } footer: {
+                        if let checked = model.reviewInboxCheckedAt, !model.isLoadingReviewInbox {
+                            Text("Checked \(checked.formatted(date: .omitted, time: .shortened)). Pull down to check again.")
+                        }
                     }
                 }
             }
@@ -93,7 +121,9 @@ struct ReviewInboxView: View {
             ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
         }
         .fullScreenCover(item: $run) { run in
-            ReviewRunView(refs: run.refs).environment(model)
+            ReviewRunView(refs: run.refs)
+                .reviewCompletion { self.run = nil }
+                .environment(model)
         }
     }
 }

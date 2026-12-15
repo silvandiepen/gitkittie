@@ -288,6 +288,39 @@ describe('questions', () => {
     })
   })
 
+  it('reads pictures on a question and its options, and leaves old requests as they were', () => {
+    const text = `---
+questions:
+  - id: l
+    question: Which l?
+    detail: See the specimen.
+    image: specimen.png
+    image_alt: The word hello
+    options:
+      - id: tailed
+        label: Tailed
+        image: l-tailed.png
+        image_alt: A tailed l
+      - id: plain
+        label: Plain
+---
+`
+    const [q] = parseReview(text).questions
+    expect(q.image).toBe('specimen.png')
+    expect(q.imageAlt).toBe('The word hello')
+    expect(q.options[0]).toMatchObject({ id: 'tailed', image: 'l-tailed.png', imageAlt: 'A tailed l' })
+    expect(q.options[1].image).toBeUndefined()
+    expect(q.options[1].imageAlt).toBeUndefined()
+    const [old] = parseReview(QUESTIONS).questions
+    expect(old.image).toBeUndefined()
+    expect(old.options.every((o) => o.image === undefined)).toBe(true)
+    // Answering keeps the pictures in the file as they were.
+    const answered = applyReviewAnswer(text, { questionId: 'l', choices: ['tailed'], by: 'sil', at: '2026-12-01T10:00:00Z' })
+    expect(answered).toContain('image: l-tailed.png')
+    expect(parseReview(answered).questions[0].image).toBe('specimen.png')
+    expect(parseReview(answered).questions[0].answer).toEqual(['tailed'])
+  })
+
   it('records an answer, enforcing one choice and keeping the rest', () => {
     const base = { questionId: 'providers', by: 'sil', at: '2026-11-24T13:00:00Z' }
     expect(() => applyReviewAnswer(QUESTIONS, { ...base, choices: ['icloud', 'imap'] })).toThrow(/one answer/)

@@ -4,6 +4,26 @@ import GitKittieKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension ToolbarContent {
+    @ToolbarContentBuilder
+    func tasksToolbarSurface() -> some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            sharedBackgroundVisibility(.hidden)
+        } else {
+            self
+        }
+    }
+}
+
+private extension View {
+    func tasksToolbarCapsule() -> some View {
+        background(Theme.panel.opacity(0.70), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(Theme.stroke, lineWidth: 1).allowsHitTesting(false)
+            }
+    }
+}
+
 /// The board for the active project, in **lanes** (horizontal kanban) or **list** mode.
 /// Backlog lanes are ordered last. Click a card for its detail; drag between lanes to
 /// move. Edits commit over the provider API (git-pont) and reload.
@@ -12,12 +32,11 @@ struct BoardScreen: View {
     @State private var showNewProject = false
     @State private var betterFolder: String?
     @State private var showLiveUpdates = false
-    @State private var showGitHubIssues = false
     @State private var settingsProject: BoardProject?
     @State private var setupProject: BoardProject?
     @State private var setupConfig: DetectedBoardConfig?
     @State private var offeredSetup: Set<String> = []
-    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    @State private var searchFocusRequest = 0
 
     private var projects: [BoardProject] { model.workspace?.projects ?? [] }
 
@@ -38,7 +57,7 @@ struct BoardScreen: View {
             return true
         }
         .overlay { boardImageDropTarget }
-        .background(Theme.window)
+        .background(BoardThemeBackdrop())
         .inspector(isPresented: Binding(
             get: { model.selectedCard != nil },
             set: { if !$0 { model.selectedCard = nil } }
@@ -50,24 +69,20 @@ struct BoardScreen: View {
                     .inspectorColumnWidth(min: 340, ideal: 400, max: 500)
             }
         }
-        // The window's title is the app's name in the sidebar; the board names itself in its header.
-        .navigationTitle("")
+        // The board's name is the title beside the sidebar toggle.
+        .navigationTitle(model.selectedProject?.name ?? "Tasks")
         .overlay(alignment: .top) { savingBanner }
         .toolbar { toolbarContent }
-        // Typing in the toolbar's field narrows the board to the tasks that match.
-        .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search tasks…  ⌘K")
-        .background {
-            // ⌘K puts the cursor in that field; Find (⌘F) asks for the same.
-            Button("Search Tasks") { focusSearchField() }.keyboardShortcut("k").hidden()
-        }
         .onChange(of: model.isShowingSearch) { _, wanted in
-            if wanted { model.isShowingSearch = false; focusSearchField() }
+            if wanted {
+                model.isShowingSearch = false
+                searchFocusRequest += 1
+            }
         }
         .sheet(item: $model.newTaskLane) { lane in NewTaskSheet(lane: lane).environment(model) }
         .sheet(isPresented: $model.showQuickCreate) { QuickCreateSheet().environment(model) }
         .sheet(isPresented: $showNewProject) { ProjectSheet(editing: nil).environment(model) }
         .sheet(isPresented: $showLiveUpdates) { LiveUpdatesSheet().environment(model) }
-        .sheet(isPresented: $showGitHubIssues) { GitHubIssuesSheet().environment(model) }
         .sheet(item: $settingsProject) { project in ProjectSheet(editing: project).environment(model) }
         .sheet(item: $setupProject) { project in ProjectSheet(editing: project, prefill: setupConfig).environment(model) }
         .task(id: model.selectedProject?.id) { await maybeOfferSetup() }
@@ -164,7 +179,8 @@ struct BoardScreen: View {
     /// What is on screen, with a + for a new task and the board's own menu.
     private var header: some View {
         HStack(spacing: 10) {
-            if let project = model.selectedProject {
+            // The board's name is the title beside the sidebar toggle; only a repository with several boards needs the picker here.
+            if let project = model.selectedProject, projects.count > 1 {
                 Menu {
                     if projects.count > 1 {
                         Picker("Project", selection: Binding(
@@ -183,17 +199,15 @@ struct BoardScreen: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: project.config.icon ?? "folder")
+                            .font(.caption)
                             .foregroundStyle(Color(boardColor: project.config.color))
-                        Text(project.name).font(.title3.weight(.semibold)).lineLimit(1)
+                        Text(project.name).font(.title3.weight(.semibold)).foregroundStyle(Color.primary).lineLimit(1)
                         if projects.count > 1 { Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary) }
                     }
                     .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden)
                 .accessibilityLabel("Project, \(project.name)")
-            } else {
-                Image(systemName: "folder").font(.title3).foregroundStyle(.tint)
-                Text("Tasks").font(.title3.weight(.semibold))
             }
             if let lane = firstLane {
                 Menu {
@@ -231,39 +245,75 @@ struct BoardScreen: View {
                 Button { model.closeRepo() } label: {
                     HStack(spacing: 2) { Image(systemName: "chevron.left"); Text("Boards") }
                 }
+                .buttonStyle(.plain)
+            }
+            .tasksToolbarSurface()
+        }
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 8) {
+                boardModeSwitcher
+                filterMenu
+                searchField
             }
         }
-        ToolbarItem(placement: .principal) {
-            @Bindable var model = model
-            Picker("View", selection: $model.boardViewMode) {
-                Label("Board", systemImage: "rectangle.split.3x1").tag(BoardViewMode.lanes)
-                Label("List", systemImage: "list.bullet").tag(BoardViewMode.list)
-                Label("Calendar", systemImage: "calendar").tag(BoardViewMode.calendar)
-            }
-            .pickerStyle(.segmented)
-            .labelStyle(.titleAndIcon)
-            .accessibilityIdentifier("boardViewMode")
-        }
-        ToolbarItem(placement: .primaryAction) { filterMenu }
-        if model.canListIssues {
-            ToolbarItem(placement: .secondaryAction) {
-                Button("GitHub Issues", systemImage: "ladybug") { showGitHubIssues = true }
-                    .help("Browse this repository's issues")
-            }
-        }
+        .tasksToolbarSurface()
     }
 
-    private func focusSearchField() {
-        let items = (NSApp.keyWindow ?? NSApp.mainWindow)?.toolbar?.items ?? []
-        items.compactMap { $0 as? NSSearchToolbarItem }.first?.beginSearchInteraction()
+    private var boardModeSwitcher: some View {
+        HStack(spacing: 2) {
+            viewMode("Board", .lanes)
+            viewMode("List", .list)
+            viewMode("Calendar", .calendar)
+        }
+        .padding(3)
+        .tasksToolbarCapsule()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Board view")
+        .accessibilityIdentifier("boardViewMode")
+    }
+
+    private func viewMode(_ title: String, _ mode: BoardViewMode) -> some View {
+        let selected = model.boardViewMode == mode
+        return Button { model.boardViewMode = mode } label: {
+            Text(title)
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(selected ? Color.primary.opacity(0.14) : Color.clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var searchField: some View {
+        @Bindable var model = model
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            ToolbarSearchInput(text: $model.searchText, focusRequest: searchFocusRequest)
+            if model.searchText.isEmpty {
+                Text("⌘K").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            } else {
+                Button {
+                    model.searchText = ""
+                    searchFocusRequest += 1
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(width: 218, height: 32)
+        .tasksToolbarCapsule()
     }
 
     /// A task matches the search when its title, id, people, labels or text contain it.
     private func matchesSearch(_ card: Card) -> Bool {
-        let query = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return true }
-        let f = card.fields
-        return ([f.title, f.id, f.type ?? "", f.assignee ?? "", card.body] + f.tags).contains { $0.lowercased().contains(query) }
+        TaskSearch.score(card, query: model.searchText) != nil
     }
 
     private func isShown(_ card: Card) -> Bool { model.matchesFilters(card) && matchesSearch(card) }
@@ -343,9 +393,15 @@ struct BoardScreen: View {
             }
         } label: {
             Image(systemName: "slider.horizontal.3")
-                .symbolVariant(model.hasActiveFilters ? .fill : .none)
-                .foregroundStyle(model.hasActiveFilters ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                .foregroundStyle(model.hasActiveFilters ? Theme.accent : Color.primary)
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .tasksToolbarCapsule()
+        .accessibilityLabel("Sort and filter")
         .help("Sort and filter")
     }
 
@@ -370,7 +426,8 @@ struct BoardScreen: View {
 
     /// Filtered columns ordered pipeline-lanes → backlog lanes → uncategorised.
     private func displayColumns(_ board: LoadedBoard) -> [Column] {
-        let filtered = board.columns.map { Column(lane: $0.lane, cards: model.sorted($0.cards.filter(isShown))) }
+        // While searching, each lane puts its best match first (the task with that number).
+        let filtered = board.columns.map { Column(lane: $0.lane, cards: TaskSearch.ranked(model.sorted($0.cards.filter(isShown)), query: model.searchText) { $0 }) }
         var cols = filtered.filter { !$0.lane.isBacklog } + filtered.filter { $0.lane.isBacklog }
         let uncategorised = board.uncategorised.filter(isShown)
         if !uncategorised.isEmpty {
@@ -380,6 +437,65 @@ struct BoardScreen: View {
             ))
         }
         return cols
+    }
+}
+
+// The window toolbar hosts its views outside the board's SwiftUI focus scope.
+private struct ToolbarSearchInput: NSViewRepresentable {
+    @Binding var text: String
+    let focusRequest: Int
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(string: text)
+        field.placeholderString = "Search tasks…"
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.setAccessibilityLabel("Search tasks")
+        field.setAccessibilityIdentifier("boardToolbarSearch")
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.text = $text
+        if field.stringValue != text {
+            field.stringValue = text
+        }
+        if context.coordinator.focusRequest != focusRequest {
+            context.coordinator.focusRequest = focusRequest
+            DispatchQueue.main.async { [weak field] in
+                guard let field else { return }
+                field.window?.makeFirstResponder(field)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text, focusRequest: focusRequest) }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var text: Binding<String>
+        var focusRequest: Int
+
+        init(text: Binding<String>, focusRequest: Int) {
+            self.text = text
+            self.focusRequest = focusRequest
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            text.wrappedValue = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard command == #selector(NSResponder.cancelOperation) else { return false }
+            text.wrappedValue = ""
+            control.window?.makeFirstResponder(nil)
+            return true
+        }
     }
 }
 
@@ -424,6 +540,8 @@ private struct LaneColumn: View {
     let column: Column
     let maxHeight: CGFloat
     @State private var isTargeted = false
+    /// The pointer is over the lane: its Add task button shows (GITKITTIE-196).
+    @State private var isHovered = false
     /// What hangs over the lane is an image, not a task: the drop makes a new task.
     @State private var isImageDrag = false
     /// Where the dragged task would go: the position among the lane's tasks, counted with
@@ -470,8 +588,6 @@ private struct LaneColumn: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.stroke))
 
             if column.lane.isBacklog && !model.loadedBacklogLanes.contains(column.lane.id) {
                 Button {
@@ -520,6 +636,11 @@ private struct LaneColumn: View {
                             }
                             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                             .accessibilityIdentifier("laneAddTask")
+                            // Only on the lane under the pointer; it keeps its place, so nothing
+                            // moves when it appears. ⌘N and the lane's menu still add a task.
+                            .opacity(isHovered ? 1 : 0)
+                            .allowsHitTesting(isHovered)
+                            .animation(.easeOut(duration: 0.15), value: isHovered)
                         }
                     }
                     // Cards settle into their place with a little bounce when one arrives or leaves.
@@ -536,6 +657,7 @@ private struct LaneColumn: View {
         .padding(.vertical, 4)
         .contentShape(Rectangle())
         .coordinateSpace(name: space)
+        .onHover { isHovered = $0 }
         .background(isTargeted ? color.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(color.opacity(isTargeted ? 0.55 : 0), lineWidth: 1.5))
         // The lane the task hovers over leans in a little.

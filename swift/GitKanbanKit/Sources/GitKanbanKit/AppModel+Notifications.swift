@@ -1,6 +1,13 @@
 import Foundation
 import GitKittieKit
+#if canImport(UserNotifications)
 import UserNotifications
+#endif
+#if canImport(os)
+import os
+#endif
+
+private let notificationLog = Logger(subsystem: "app.hakobs.gitkanban", category: "notifications")
 
 // Notifications: a review request that newly needs an answer, and (when asked for) cards
 // that are new or moved on a board. Review requests on a repo with instant notifications
@@ -16,6 +23,7 @@ enum NotificationCategory {
     static let newBoard = "gitkanban.newBoard"
 }
 
+#if canImport(UserNotifications)
 /// Receives taps on notifications and shows banners while the app is in front.
 final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
     /// A notification about reviews was tapped; with the request it names, when it names one.
@@ -28,28 +36,36 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
         self.onPushShown = onPushShown
     }
 
+    // Both run on the main actor: the system's completion handler behind these async methods is
+    // called where the method finishes, and UIKit aborts (state restoration snapshot assertion)
+    // when a tapped notification's handler is called off the main thread.
+    @MainActor
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         if notification.request.trigger is UNPushNotificationTrigger,
            let review = PushedReview(userInfo: notification.request.content.userInfo) {
-            await onPushShown(review)
+            onPushShown(review)
         }
         return [.banner, .list, .sound]
     }
 
+    @MainActor
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let content = response.notification.request.content
         if let review = PushedReview(userInfo: content.userInfo) {
-            await onOpenReviews(review)
+            onOpenReviews(review)
         } else if content.categoryIdentifier == NotificationCategory.reviews {
-            await onOpenReviews(nil)
+            onOpenReviews(nil)
         }
     }
 }
+#else
+/// Linux (the `tasks` tool on a server) has no notification centre: nothing is ever routed.
+final class NotificationRouter {}
+#endif
 
 extension AppModel {
     private static let reviewsKey = "gitkanban.notify.reviews"
     private static let boardsKey = "gitkanban.notify.boards"
-    private static let badgeKey = "gitkanban.notify.badge"
     private static let knownReviewsKey = "gitkanban.notify.knownReviews"
     private static let announcedChangesKey = "gitkanban.notify.announcedChanges"
 
@@ -75,19 +91,14 @@ extension AppModel {
         set { set(Self.boardsKey, newValue) }
     }
 
-    /// Show the number of items waiting for review on the app's icon.
-    public var badgesReviews: Bool {
-        get { setting(Self.badgeKey, default: true) }
-        set { set(Self.badgeKey, newValue); Task { await updateBadge() } }
-    }
-
     /// Whether anything is switched on that needs the app to keep checking.
-    public var wantsBackgroundChecks: Bool { notificationRouter != nil && (notifiesReviews || notifiesBoardChanges || badgesReviews) }
+    public var wantsBackgroundChecks: Bool { notificationRouter != nil && (notifiesReviews || notifiesBoardChanges || iconBadge != .off) }
 
     /// Called once by the app at launch: from here on notifications can be posted and
     /// their taps are handled.
     public func startNotifications() async {
         guard notificationRouter == nil else { return }
+        #if canImport(UserNotifications)
         let router = NotificationRouter(
             onOpenReviews: { [weak self] review in
                 guard let self else { return }
@@ -95,21 +106,29 @@ extension AppModel {
             },
             onPushShown: { [weak self] review in
                 self?.notePushAnnounced(review)
-                Task { await self?.checkForNews() }
+                Task { await self?.checkForNews(force: true) }
             })
         notificationRouter = router
         UNUserNotificationCenter.current().delegate = router
         await refreshNotificationPermission()
+        notificationLog.info("started; permission \(String(describing: self.notificationsAllowed), privacy: .public), boards \(self.addedRepos.count)")
+        // Ask as soon as there is something to notify about (a signed-in board), not only
+        // once a review request happens to be open: without the answer no push registers.
+        if notificationsAllowed == nil, notifiesReviews, !addedRepos.isEmpty { await requestNotificationPermission() }
+        else if notificationsAllowed == true { await updateBadge(); await registerForReviewPushes() }
+        #endif
     }
 
     public func refreshNotificationPermission() async {
         guard notificationRouter != nil else { return }
+        #if canImport(UserNotifications)
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         switch status {
         case .notDetermined: notificationsAllowed = nil
         case .denied: notificationsAllowed = false
         default: notificationsAllowed = true
         }
+        #endif
     }
 
     /// Ask the system for permission (it asks the user once; after a "no" only the
@@ -117,15 +136,30 @@ extension AppModel {
     @discardableResult
     public func requestNotificationPermission() async -> Bool {
         guard notificationRouter != nil else { return false }
-        let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        #if canImport(UserNotifications)
+        let granted: Bool
+        do {
+            granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+            notificationLog.info("requestAuthorization returned \(granted)")
+        } catch {
+            notificationLog.error("requestAuthorization failed: \(error.localizedDescription, privacy: .public)")
+            granted = false
+        }
         await refreshNotificationPermission()
         if granted { await updateBadge(); await registerForReviewPushes() }
         return granted
+        #else
+        return false
+        #endif
     }
 
     private func post(title: String, body: String, category: String, id: String,
                       level: ReviewNotify = .normal, userInfo: [AnyHashable: Any] = [:]) async {
-        guard notificationRouter != nil, notificationsAllowed == true else { return }
+        guard notificationRouter != nil, notificationsAllowed == true else {
+            notificationLog.info("not posting \(id, privacy: .public): permission \(String(describing: self.notificationsAllowed), privacy: .public)")
+            return
+        }
+        #if canImport(UserNotifications)
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -135,17 +169,18 @@ extension AppModel {
         content.userInfo = userInfo
         // Urgent breaks through Focus (the Time Sensitive Notifications entitlement).
         content.interruptionLevel = level == .urgent ? .timeSensitive : .active
-        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        do {
+            try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+            notificationLog.info("posted \(id, privacy: .public)")
+        } catch {
+            notificationLog.error("posting \(id, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+        }
+        #endif
     }
 
     func notifyAgentUpdate(_ kind: AgentUpdate.Kind, board: String, text: String, id: String) async {
         guard (kind == .question && notifiesReviews) || (kind == .blocked && notifiesBoardChanges) else { return }
         await post(title: "\(board): agent \(kind.rawValue)", body: text, category: NotificationCategory.reviews, id: "agent-update|\(id)")
-    }
-
-    func updateBadge() async {
-        guard notificationRouter != nil, notificationsAllowed == true else { return }
-        try? await UNUserNotificationCenter.current().setBadgeCount(badgesReviews ? pendingReviewTotal : 0)
     }
 
     /// Which of the open requests have not been announced yet, given what was known.
@@ -181,14 +216,20 @@ extension AppModel {
     func reviewInboxDidLoad() async {
         let open = openReviewRequests
         let ids = open.map { $0.ref.id }
+        let wasFirstLook = defaults.stringArray(forKey: Self.knownReviewsKey) == nil
         let fresh = Set(Self.newlyOpen(ids, known: defaults.stringArray(forKey: Self.knownReviewsKey)))
         defaults.set(ids, forKey: Self.knownReviewsKey)
         guard notificationRouter != nil else { return }
         // The first requests found are the moment to ask: there is something to be told about.
-        if notificationsAllowed == nil, notifiesReviews, !open.isEmpty { await requestNotificationPermission() }
+        if notificationsAllowed == nil, notifiesReviews { await requestNotificationPermission() }
+        notificationLog.info("inbox loaded: \(open.count) open, \(fresh.count) new, first look \(wasFirstLook)")
         await updateBadge()
         guard notifiesReviews, !fresh.isEmpty else { return }
+        #if canImport(UserNotifications)
         let delivered = Set(await UNUserNotificationCenter.current().deliveredNotifications().map(\.request.identifier))
+        #else
+        let delivered = Set<String>()
+        #endif
         let requests = Self.toAnnounce(open.filter { fresh.contains($0.ref.id) }, pushed: Set(pushAnnounced),
                                        delivered: delivered, announces: announces)
         guard !requests.isEmpty else { return }
@@ -235,10 +276,17 @@ extension AppModel {
     }
 
     /// One round of looking for news, for the app's regular checks and background refresh.
-    public func checkForNews() async {
+    /// `force` is for a push that says there is news: it skips the minimum spacing between rounds.
+    public func checkForNews(force: Bool = false) async {
         guard rateLimitResetAt.map({ $0 <= Date() }) ?? true else { return }
+        // Asked twice at once (two timers, a timer and a push), low on the host's call budget,
+        // or this device has used much of it: once, less often, or not until it resets.
+        guard !(await shouldSkipBackgroundRefresh(force: force)) else { return }
+        lastNewsCheckAt = Date()
+        notificationLog.info("checking for news")
         if addedRepos.isEmpty { await restoreForSharing() }
-        if notifiesBoardChanges { await refreshBoardSummaries() }
+        // The icon's task counts come from the same listings.
+        if notifiesBoardChanges || iconBadge == .changedTasks || iconBadge == .status { await refreshBoardSummaries() }
         await loadReviewInbox()
         await refreshBoardSuggestions()
     }

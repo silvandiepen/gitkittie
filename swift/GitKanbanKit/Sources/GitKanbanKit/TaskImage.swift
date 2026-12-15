@@ -1,9 +1,11 @@
+#if canImport(ImageIO)
 import CoreGraphics
 import CoreText
-import Foundation
-import GitKittieKit
 import ImageIO
 import UniformTypeIdentifiers
+#endif
+import Foundation
+import GitKittieKit
 
 /// A region the user marked on a screenshot, with their comment. `rect` is normalized
 /// (0…1, top-left origin) so it holds at any display or pixel size.
@@ -19,6 +21,7 @@ public struct ImageAnnotation: Identifiable, Equatable, Sendable {
     }
 }
 
+#if canImport(ImageIO)
 /// An image a task is being made from — shared from another app on iOS, dropped on the
 /// board on the Mac — with the marks made on it, ready to be written as a card attachment.
 ///
@@ -345,3 +348,71 @@ public struct TaskImage: Identifiable, Sendable {
         return context.makeImage()
     }
 }
+
+#else
+
+/// An image a task is being made from. Linux (the `tasks` tool on a server) has no Image I/O:
+/// the file is attached as it is, PNG or JPEG, without resizing or drawn annotations.
+public struct TaskImage: Identifiable, Sendable {
+    public let id: UUID
+    public let data: Data
+    public let fileExtension: String
+    public var annotations: [ImageAnnotation]
+
+    public init(id: UUID = UUID(), data: Data, fileExtension: String, annotations: [ImageAnnotation] = []) {
+        self.id = id
+        self.data = data
+        self.fileExtension = fileExtension
+        self.annotations = annotations
+    }
+
+    public var mimeType: String {
+        switch fileExtension.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        default: return "application/octet-stream"
+        }
+    }
+
+    /// The file's own format from its first bytes, or `nil` when it is not an image this
+    /// side can attach as it is.
+    static func sniffedExtension(_ data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if bytes.starts(with: [0xFF, 0xD8, 0xFF]) { return "jpg" }
+        if bytes.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "gif" }
+        if bytes.count >= 12, bytes[0...3] == [0x52, 0x49, 0x46, 0x46], bytes[8...11] == [0x57, 0x45, 0x42, 0x50] { return "webp" }
+        return nil
+    }
+
+    public static func from(_ data: Data, keepOriginals: Bool = false, maxPixel: Int = 2048, jpegQuality: Double = 0.8) -> TaskImage? {
+        sniffedExtension(data).map { TaskImage(data: data, fileExtension: $0) }
+    }
+
+    public static func from(fileURL url: URL, keepOriginals: Bool = false) -> TaskImage? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return from(data, keepOriginals: keepOriginals)
+    }
+
+    public static let largeImageBytes = 1_200_000
+
+    public func attachment() -> (data: Data, fileExtension: String) { (data, fileExtension) }
+
+    public func analysisAttachment() -> AIImageAttachment? { AIImageAttachment(data: data, mimeType: mimeType) }
+
+    public static func attachmentName(stamp: String, index: Int, count: Int, fileExtension: String) -> String {
+        "screenshot-\(stamp)\(count > 1 ? "-\(index + 1)" : "").\(fileExtension)"
+    }
+
+    public static func stamp(_ date: Date) -> String { stampFormatter.string(from: date) }
+
+    private static let stampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
+}
+#endif

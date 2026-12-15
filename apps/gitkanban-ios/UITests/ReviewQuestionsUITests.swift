@@ -33,7 +33,7 @@ final class ReviewQuestionsUITests: XCTestCase {
         }
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
         if allow.waitForExistence(timeout: 3) { allow.tap() }
-        XCTAssertTrue(row.label.contains("2"), "Both questions wait: \(row.label)")
+        XCTAssertTrue(row.label.contains("3"), "All fixture questions wait: \(row.label)")
         row.tap()
 
         let request = app.staticTexts["Food and toys for the cat"]
@@ -74,17 +74,26 @@ final class ReviewQuestionsUITests: XCTestCase {
         shot(app, "multiple-choice")
         app.buttons["reviewAnswerButton-toys"].tap()
         wait(for: [expectation(for: NSPredicate(format: "label == '2 of 2 answered'"), evaluatedWith: answered)], timeout: 10)
-        XCTAssertTrue(app.staticTexts["reviewAnswered-toys"].waitForExistence(timeout: 10) || app.otherElements["reviewAnswered-toys"].exists)
+        let toysSummary = app.buttons["reviewAnsweredSummary-toys"]
+        XCTAssertTrue(toysSummary.waitForExistence(timeout: 10))
+        XCTAssertFalse(mouse.exists, "The options collapse once the answer is saved")
         shot(app, "answered")
 
         // Back to the first question: change the answer.
         app.swipeRight()
+        let foodSummary = app.buttons["reviewAnsweredSummary-food"]
         let change = app.buttons["reviewChangeAnswer-food"]
+        XCTAssertTrue(foodSummary.waitForExistence(timeout: 10))
+        XCTAssertFalse(chicken.exists)
+        foodSummary.tap()
         XCTAssertTrue(change.waitForExistence(timeout: 10), "An answer can be changed.\n\(app.debugDescription)")
         XCTAssertTrue(chicken.isSelected, "The answer shows as chosen")
         change.tap()
         fish.tap()
         app.buttons["reviewAnswerButton-food"].tap()
+        XCTAssertTrue(foodSummary.waitForExistence(timeout: 10))
+        XCTAssertFalse(fish.exists, "Saving an edited answer collapses the question again")
+        foodSummary.tap()
         XCTAssertTrue(change.waitForExistence(timeout: 10))
         XCTAssertTrue(fish.isSelected && !chicken.isSelected, "The changed answer is the one shown")
         shot(app, "changed")

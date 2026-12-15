@@ -95,6 +95,12 @@ extension AgentBoard {
                 throw AgentBoardError("Check \(itemID) has no decision yet, so there is nothing to handle. Wait for the reviewer.")
             }
             return try Review.markCheckHandled(text, checkID: itemID, at: now())
+        } else if itemID == Self.requestCommentsID {
+            // The reviewer's comments on the request as a whole.
+            guard !current.comments.isEmpty else {
+                throw AgentBoardError("\(current.id) has no comments on the request itself, so there is nothing to handle.")
+            }
+            return try Review.markRequestCommentsHandled(text, at: now())
         }
         let ids = current.items.map(\.id) + current.questions.map(\.id) + current.checks.map(\.id)
         throw AgentBoardError("No item, question or check \"\(itemID)\" in \(current.id). They are: \(ids.joined(separator: ", ")).")
@@ -104,6 +110,7 @@ extension AgentBoard {
         var out: [String: Any] = ["id": item.id, "file": item.file, "kind": item.kind.rawValue, "status": item.status.rawValue,
                                   "to_handle": item.awaitingAgent]
         out["note"] = item.note
+        out["before"] = item.before
         out["group"] = item.group
         out["revises"] = item.revises
         out["decided_by"] = item.decidedBy
@@ -180,6 +187,9 @@ extension AgentBoard {
         return out
     }
 
+    /// What `review handle` takes for the request's own comments.
+    public static let requestCommentsID = "comments"
+
     static func comments(_ comments: [ReviewComment]) -> [[String: Any]] {
         comments.map { comment -> [String: Any] in
             var entry: [String: Any] = ["by": comment.by, "at": comment.at, "text": comment.text]
@@ -197,10 +207,14 @@ extension AgentBoard {
             "options": question.options.map { option -> [String: Any] in
                 var entry: [String: Any] = ["id": option.id, "label": option.label]
                 entry["detail"] = option.detail
+                entry["image"] = option.image
+                entry["image_alt"] = option.imageAlt
                 return entry
             },
         ]
         out["detail"] = question.detail
+        out["image"] = question.image
+        out["image_alt"] = question.imageAlt
         if question.isAnswered {
             out["answer"] = question.answer
             out["answer_labels"] = question.chosen.map(\.label)
@@ -228,6 +242,13 @@ extension AgentBoard {
         let checks = checks ?? request.checks
         if !checks.isEmpty { out["checks"] = checks.map(describe) }
         if !request.actionsRun.isEmpty { out["actions_run"] = request.actionsRun.map(describe) }
+        // The reviewer's word on the request as a whole; `comments_to_handle` until
+        // `review handle <request> comments`.
+        if !request.comments.isEmpty {
+            out["comments"] = comments(request.comments)
+            out["comments_to_handle"] = !request.unhandledComments.isEmpty
+            out["comments_handled_at"] = request.commentsHandledAt
+        }
         describe(request.actions, into: &out)
         out["due"] = request.due
         out["card"] = request.card
@@ -255,7 +276,7 @@ extension AgentBoard {
                 let items = request.items.filter(\.awaitingAgent)
                 let questions = request.questions.filter(\.awaitingAgent)
                 let checks = request.checks.filter(\.awaitingAgent)
-                return items.isEmpty && questions.isEmpty && checks.isEmpty ? nil
+                return items.isEmpty && questions.isEmpty && checks.isEmpty && request.unhandledComments.isEmpty ? nil
                     : Self.describe(request, items: items, questions: questions, checks: checks)
             case "pending":
                 return request.summary.pending > 0 ? Self.describe(request) : nil
@@ -270,7 +291,20 @@ extension AgentBoard {
         public var item: Review.NewItem
         public var data: Data
         public var preview: Data?
-        public init(item: Review.NewItem, data: Data, preview: Data? = nil) { self.item = item; self.data = data; self.preview = preview }
+        public var before: Data?
+        public init(item: Review.NewItem, data: Data, preview: Data? = nil, before: Data? = nil) {
+            self.item = item
+            self.data = data
+            self.preview = preview
+            self.before = before
+        }
+    }
+
+    /// A picture written into the request's folder for a question or an option to show.
+    public struct ReviewImageFile {
+        public var file: String
+        public var data: Data
+        public init(file: String, data: Data) { self.file = file; self.data = data }
     }
 
     static func safeFileName(_ raw: String) throws -> String {
@@ -317,6 +351,7 @@ extension AgentBoard {
     /// is submitted. A request holds files to judge, questions to answer, or both.
     public func createReview(request existing: String?, card: String?, title: String?, question: String?, notes: String?,
                              uploads: [ReviewUpload], questions: [Review.NewQuestion] = [], checks: [Review.NewCheck] = [],
+                             images: [ReviewImageFile] = [],
                              notify: ReviewNotify? = nil, options: Review.RequestOptions? = nil,
                              agent: String) async throws -> [String: Any] {
         guard !uploads.isEmpty || !questions.isEmpty || !checks.isEmpty || (existing != nil && (notify != nil || options != nil)) else {
@@ -398,8 +433,47 @@ extension AgentBoard {
             } else {
                 item.preview = nil
             }
+            if let name = item.before {
+                let name = try Self.safeFileName(name)
+                let rasterExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "heic"]
+                guard name.lowercased() != item.file.lowercased(),
+                      (item.kind == nil || item.kind == ReviewKind.image.rawValue),
+                      [name, item.file].allSatisfy({ rasterExtensions.contains(($0 as NSString).pathExtension.lowercased()) })
+                else { throw AgentBoardError("A comparison needs two distinct PNG, JPEG, WebP or HEIC image files.") }
+                if let before = upload.before {
+                    guard !before.isEmpty else { throw AgentBoardError("The before image of \(item.id) is empty.") }
+                    files.append((name, before))
+                }
+                item.before = name
+            }
             items.append(item)
         }
+        // Pictures of questions and options: new ones are written next to the files; a name
+        // that was not handed over must already be a file of this request's folder (or one
+        // of its items' files in this call).
+        var imageFiles: [(String, Data)] = []
+        for image in images {
+            guard !image.data.isEmpty else { throw AgentBoardError("The picture \"\(image.file)\" is empty.") }
+            imageFiles.append((try Self.safeFileName(image.file), image.data))
+        }
+        var known = Set((files + imageFiles).map(\.0))
+        for item in items {
+            guard let before = item.before, !known.contains(before) else { continue }
+            guard current != nil, (try? await source.readData(path(requestFolder, before))) != nil else {
+                throw AgentBoardError("The before image \(before) is missing. Upload it with before_file_name and before_base64.")
+            }
+        }
+        var questions = questions
+        for q in questions.indices {
+            if let name = questions[q].image {
+                questions[q].image = try await Self.referencedImage(name, known: &known, folder: current == nil ? nil : requestFolder, source: source, what: "question \"\(questions[q].id)\"")
+            }
+            for o in questions[q].options.indices {
+                guard let name = questions[q].options[o].image else { continue }
+                questions[q].options[o].image = try await Self.referencedImage(name, known: &known, folder: current == nil ? nil : requestFolder, source: source, what: "option \"\(questions[q].options[o].id)\" of question \"\(questions[q].id)\"")
+            }
+        }
+        files += imageFiles
         var text: String
         if let current {
             text = try Review.appendItems(try await source.readText(current.path), items, questions: questions, checks: checks)
@@ -433,6 +507,19 @@ extension AgentBoard {
         if let options, !options.assignedTo.isEmpty { out["for"] = options.assignedTo }
         if !warnings.isEmpty { out["warnings"] = warnings }
         return out
+    }
+
+    /// The name of a picture a question or option shows: a plain file name that is handed over
+    /// in this call or already in the request's folder.
+    private static func referencedImage(_ raw: String, known: inout Set<String>, folder: String?, source: any BoardWritable,
+                                        what: String) async throws -> String {
+        let name = try safeFileName(raw)
+        if known.contains(name) { return name }
+        if let folder, (try? await source.readData(folder + "/" + name)) != nil {
+            known.insert(name)
+            return name
+        }
+        throw AgentBoardError("The picture \"\(name)\" of \(what) is not in the request. Give it as \"image_file_name\" with \"image_base64\", or name a file already in the request's folder.")
     }
 
     /// Check a browser check before anything is written: a free id, a web address, a

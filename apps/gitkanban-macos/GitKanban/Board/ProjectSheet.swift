@@ -276,6 +276,15 @@ struct ProjectSheet: View {
             } footer: {
                 Text("Saved in the board's README in the repository, so it is the same everywhere.")
             }
+            if let key = model.activeBoardKey, isEditing {
+                Section {
+                    BoardThemeEditor(boardKey: key, colorName: color)
+                } header: {
+                    Text("Theme")
+                } footer: {
+                    Text("Tints the window and accents while this board is open. Kept on this Mac; the colour above travels with the board.")
+                }
+            }
             Section {
                 Button { detect() } label: {
                     HStack {
@@ -600,6 +609,7 @@ struct ProjectSheet: View {
         Form {
             Section("Project") {
                 field("Name", $name)
+                WritingTools(text: $description, identifier: "boardDescription").frame(maxWidth: .infinity, alignment: .trailing)
                 TextField("Description (optional)", text: $description, prompt: Text("Description (optional)"), axis: .vertical)
                     .labelsHidden().lineLimit(1...4)
             }

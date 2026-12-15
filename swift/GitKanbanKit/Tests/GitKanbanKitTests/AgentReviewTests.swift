@@ -121,6 +121,24 @@ final class AgentReviewTests: XCTestCase {
         AgentBoard.ReviewUpload(item: Review.NewItem(id: id, file: "\(id).png", note: "A \(id)", revises: revises), data: Data("png-\(id)".utf8))
     }
 
+    func testImageComparisonStoresBothFilesWithOneDecision() async throws {
+        let baseline = Data("before bytes".utf8)
+        let revision = Data("after bytes".utf8)
+        let item = Review.NewItem(id: "header", file: "header-v2.png", before: "header-v1.png")
+        let result = try await board.createReview(request: nil, card: nil, title: "Header",
+                                                  question: nil, notes: nil,
+                                                  uploads: [.init(item: item, data: revision, before: baseline)],
+                                                  agent: "codex")
+        let folder = try XCTUnwrap(result["folder"] as? String)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(folder + "/header-v1.png")), baseline)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(folder + "/header-v2.png")), revision)
+        let pending = try await board.listReviews(state: "pending", card: nil)
+        let items = try XCTUnwrap(pending.first?["items"] as? [[String: Any]])
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items.first?["before"] as? String, "header-v1.png")
+        XCTAssertEqual(items.first?["file"] as? String, "header-v2.png")
+    }
+
     func testNotifyLevelIsWrittenAndCanBeChangedLater() async throws {
         let made = try await board.createReview(request: nil, card: nil, title: "Blocked", question: nil, notes: nil,
                                                 uploads: [upload("a")], notify: .urgent, agent: "claude")
@@ -192,6 +210,42 @@ final class AgentReviewTests: XCTestCase {
         XCTAssertFalse(exists("Pets/review/PETS-001-dog-models/dog-v1.png"))
         let all = try await board.listReviews(state: "all", card: nil)
         XCTAssertTrue(all.isEmpty)
+    }
+
+    func testACommentOnTheWholeRequestReachesTheAgentUntilHandled() async throws {
+        _ = try await board.createReview(request: nil, card: "PETS-001", title: "Dog models", question: nil,
+                                         notes: nil, uploads: [upload("dog-v1"), upload("dog-v2")], agent: "claude")
+        let file = "Pets/review/PETS-001-dog-models/review.md"
+        var text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+        text = try Review.appendRequestComment(text, by: "sil", body: "All of these need a darker outline")
+        try write(file, text)
+
+        // Written once, on the request; no file got a copy.
+        let parsed = Review.parse(text, folder: "f")
+        XCTAssertEqual(parsed.comments.map(\.text), ["All of these need a darker outline"])
+        XCTAssertTrue(parsed.items.allSatisfy { $0.comments.isEmpty })
+
+        // Nothing is decided, yet the comment is something to act on.
+        var toHandle = try await board.listReviews(state: nil, card: nil)
+        XCTAssertEqual(toHandle.count, 1)
+        XCTAssertEqual(toHandle.first?["comments_to_handle"] as? Bool, true)
+        XCTAssertEqual(((toHandle.first?["comments"] as? [[String: Any]])?.first?["text"]) as? String, "All of these need a darker outline")
+        XCTAssertEqual((toHandle.first?["items"] as? [[String: Any]])?.count, 0)
+
+        let result = try await board.handleReviewItem(request: "PETS-001-dog-models", item: "comments", shippedTo: nil, keep: false)
+        XCTAssertEqual(result["pending"] as? Int, 2)
+        XCTAssertNil(result["closed"], "the files still wait for the reviewer")
+        toHandle = try await board.listReviews(state: nil, card: nil)
+        XCTAssertTrue(toHandle.isEmpty)
+        let all = try await board.listReviews(state: "all", card: nil)
+        XCTAssertEqual(all.first?["comments_to_handle"] as? Bool, false)
+
+        // A newer comment is to handle again.
+        text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+        text = try Review.appendRequestComment(text, by: "sil", body: "And a bit smaller", at: Date().addingTimeInterval(5))
+        try write(file, text)
+        toHandle = try await board.listReviews(state: nil, card: nil)
+        XCTAssertEqual(toHandle.first?["comments_to_handle"] as? Bool, true)
     }
 
     func testBatchHandlingWritesReviewOnceAndValidatesBeforeChangingIt() async throws {
@@ -312,6 +366,59 @@ final class AgentReviewTests: XCTestCase {
                            select: .one, allowsOther: true,
                            options: [ReviewQuestionOption(id: "icloud", label: "iCloud only", detail: "Smallest scope."),
                                      ReviewQuestionOption(id: "imap", label: "iCloud and IMAP")])
+    }
+
+    func testQuestionPicturesAreWrittenAndReferenced() async throws {
+        let png = Data("png-bytes".utf8)
+        let raw: [String: Any] = [
+            "id": "l", "question": "Which l?", "image_file_name": "specimen.png", "image_base64": png.base64EncodedString(),
+            "image_alt": "The word hello",
+            "options": [
+                ["id": "tailed", "label": "Tailed", "image_file_name": "l-tailed.png", "image_base64": png.base64EncodedString(), "image_alt": "A tailed l"],
+                ["id": "plain", "label": "Plain", "image": "specimen.png"],
+            ],
+        ]
+        let parsed = try AppModel.agentQuestionWithImages(raw)
+        XCTAssertEqual(parsed.images.map(\.file), ["specimen.png", "l-tailed.png"])
+        XCTAssertEqual(parsed.question.options[1].image, "specimen.png")
+        let made = try await board.createReview(request: nil, card: "PETS-001", title: "Letters", question: nil, notes: nil, uploads: [],
+                                                questions: [parsed.question], images: parsed.images, agent: "claude")
+        XCTAssertEqual(made["questions"] as? [String], ["l"])
+        XCTAssertTrue(exists("Pets/review/PETS-001-letters/specimen.png"))
+        XCTAssertTrue(exists("Pets/review/PETS-001-letters/l-tailed.png"))
+        let listed = try await board.listReviews(state: "pending", card: nil)
+        let question = try XCTUnwrap((listed.first?["questions"] as? [[String: Any]])?.first)
+        XCTAssertEqual(question["image"] as? String, "specimen.png")
+        XCTAssertEqual(question["image_alt"] as? String, "The word hello")
+        let options = try XCTUnwrap(question["options"] as? [[String: Any]])
+        XCTAssertEqual(options[0]["image"] as? String, "l-tailed.png")
+        XCTAssertEqual(options[0]["image_alt"] as? String, "A tailed l")
+
+        // A later round names a file already in the folder, without sending it again.
+        let again = Review.NewQuestion(id: "l2", question: "And this?", image: "l-tailed.png",
+                                       options: [ReviewQuestionOption(id: "a", label: "A", image: "specimen.png")])
+        _ = try await board.createReview(request: "PETS-001-letters", card: nil, title: nil, question: nil, notes: nil, uploads: [],
+                                         questions: [again], agent: "claude")
+        let text = try String(contentsOf: root.appendingPathComponent("Pets/review/PETS-001-letters/review.md"), encoding: .utf8)
+        XCTAssertEqual(Review.parse(text, folder: "Pets/review/PETS-001-letters").questions.map(\.image), ["specimen.png", "l-tailed.png"])
+
+        // A picture that is neither handed over nor in the folder is refused before anything is written.
+        let missing = Review.NewQuestion(id: "m", question: "M?", options: [ReviewQuestionOption(id: "a", label: "A", image: "nope.png")])
+        do {
+            _ = try await board.createReview(request: nil, card: nil, title: "Missing", question: nil, notes: nil, uploads: [],
+                                             questions: [missing], agent: "claude")
+            XCTFail("a missing picture is refused")
+        } catch is AgentBoardError {}
+        XCTAssertFalse(exists("Pets/review/missing"))
+        // Names with folders are refused when written, and base64 needs a name.
+        let outside = try AppModel.agentQuestionWithImages(["id": "q", "question": "Q?", "image_file_name": "../x.png", "image_base64": png.base64EncodedString(), "options": [["id": "a", "label": "A"]]])
+        do {
+            _ = try await board.createReview(request: nil, card: nil, title: "Outside", question: nil, notes: nil, uploads: [],
+                                             questions: [outside.question], images: outside.images, agent: "claude")
+            XCTFail("a picture name with folders is refused")
+        } catch is AgentBoardError {}
+        XCTAssertThrowsError(try AppModel.agentQuestionWithImages(["id": "q", "question": "Q?", "image_base64": png.base64EncodedString(), "options": [["id": "a", "label": "A"]]]))
+        XCTAssertThrowsError(try AppModel.uniqueImages([AgentBoard.ReviewImageFile(file: "a.png", data: png), AgentBoard.ReviewImageFile(file: "a.png", data: Data("other".utf8))]))
     }
 
     func testQuestionsAreAskedAnsweredAndHandled() async throws {

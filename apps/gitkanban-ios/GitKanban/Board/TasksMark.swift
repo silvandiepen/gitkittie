@@ -7,12 +7,13 @@ import SwiftUI
 struct TasksMark: View {
     var animated = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     private static let canvas = CGSize(width: 512, height: 470)
     private static let cycle: TimeInterval = 2.6
 
     var body: some View {
-        TimelineView(.animation(paused: !animated || reduceMotion)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animated || reduceMotion || scenePhase != .active)) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
             let phase = animated && !reduceMotion ? time.truncatingRemainder(dividingBy: Self.cycle) / Self.cycle : nil
             Canvas { context, size in

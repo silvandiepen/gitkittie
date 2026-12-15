@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Network)
 import Network
+#endif
 import TasksAgentTools
 
 // A small Model Context Protocol server over HTTP ("Streamable HTTP" with plain JSON
@@ -131,6 +133,7 @@ struct MCPHTTPError: Error {
     let reason: String
 }
 
+#if canImport(Network)
 /// The listener: `POST /mcp` on 127.0.0.1, bearer token required.
 public actor MCPHTTPServer {
     private var listener: NWListener?
@@ -282,3 +285,4 @@ enum MCPHTTPConnection {
         connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
     }
 }
+#endif

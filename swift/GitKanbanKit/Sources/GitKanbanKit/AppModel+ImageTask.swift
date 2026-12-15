@@ -213,14 +213,14 @@ extension AppModel {
     public func createTask(
         fromImages images: [TaskImage], title: String, lane: Lane,
         priority: String? = nil, type: String? = nil, assignee: String? = nil,
-        epic: String? = nil, product: String? = nil, notes: String = "", at date: Date = Date()
+        epic: String? = nil, product: String? = nil, due: String? = nil, notes: String = "", at date: Date = Date()
     ) async -> ImageTaskResult? {
         let typed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = [notes.trimmingCharacters(in: .whitespacesAndNewlines), ImageTaskDrafter.annotationNotes(images)]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         guard let id = await createTask(
             title: typed.isEmpty ? Self.imageTaskTitle(images, at: date) : typed, lane: lane,
-            priority: priority, type: type, assignee: assignee, epic: epic, product: product, body: body
+            priority: priority, type: type, assignee: assignee, epic: epic, product: product, due: due, body: body
         ) else { return nil }
         let stamp = TaskImage.stamp(date)
         var attached: [String] = []
@@ -230,7 +230,14 @@ extension AppModel {
             let name = TaskImage.attachmentName(stamp: stamp, index: index, count: images.count, fileExtension: file.fileExtension)
             if await attachFile(toCardID: id, data: file.data, filename: name) { attached.append(name) } else { failed += 1 }
         }
-        if !attached.isEmpty { await loadAttachmentIndex() }
+        if !attached.isEmpty {
+            if due?.isEmpty == false, source is OutboxSource {
+                attachmentCardIDs.insert(id)
+                await refreshSyncItems()
+            } else {
+                await loadAttachmentIndex()
+            }
+        }
         return ImageTaskResult(cardID: id, attached: attached, failed: failed)
     }
 }

@@ -28,6 +28,8 @@ struct GeneratedTicketEditor: View {
                         .accessibilityIdentifier("suggestedTicketTitle")
                 }
                 Section("Description") {
+                    WritingTools(text: $draft.description, identifier: "generatedTaskDescription")
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     TextEditor(text: $draft.description)
                         .frame(minHeight: 200)
                         .accessibilityIdentifier("suggestedTicketDescription")

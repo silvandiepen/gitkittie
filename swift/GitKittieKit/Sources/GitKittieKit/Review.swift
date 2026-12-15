@@ -57,6 +57,7 @@ public struct ReviewItem: Equatable, Sendable, Identifiable, Hashable {
     public var id: String
     public var file: String
     public var preview: String?
+    public var before: String? = nil
     public var kind: ReviewKind
     public var group: String?
     public var pickOne: Bool
@@ -88,7 +89,13 @@ public struct ReviewQuestionOption: Equatable, Sendable, Identifiable, Hashable 
     public var label: String
     /// Markdown: what choosing it means, and what it costs.
     public var detail: String?
-    public init(id: String, label: String, detail: String? = nil) { self.id = id; self.label = label; self.detail = detail }
+    /// A file in the request folder, shown as a thumbnail in the option's row.
+    public var image: String?
+    /// Describes `image` for people who can't see it.
+    public var imageAlt: String?
+    public init(id: String, label: String, detail: String? = nil, image: String? = nil, imageAlt: String? = nil) {
+        self.id = id; self.label = label; self.detail = detail; self.image = image; self.imageAlt = imageAlt
+    }
 }
 
 /// A question in a review request. The agent writes the question and its options; the
@@ -98,6 +105,10 @@ public struct ReviewQuestion: Equatable, Sendable, Identifiable, Hashable {
     public var question: String
     /// Markdown under the question.
     public var detail: String?
+    /// A file in the request folder, shown under the detail.
+    public var image: String?
+    /// Describes `image` for people who can't see it.
+    public var imageAlt: String?
     public var select: QuestionSelect
     /// The reviewer may write an answer of their own.
     public var allowsOther: Bool
@@ -214,6 +225,19 @@ public struct ReviewRequest: Equatable, Sendable, Identifiable, Hashable {
     public var problem: String?
     /// How loudly the request is announced (`notify:`); `normal` when it does not say.
     public var notify: ReviewNotify = .normal
+    /// The reviewer's comments on the request as a whole (`comments:` at the top, append-only),
+    /// apart from the ones on its files and questions.
+    public var comments: [ReviewComment] = []
+    /// When the agent last acted on the request's own comments (`comments_handled_at:`).
+    public var commentsHandledAt: String?
+
+    /// Request comments the agent has not acted on yet: made after `comments_handled_at`.
+    public var unhandledComments: [ReviewComment] {
+        guard let handled = commentsHandledAt.flatMap(Review.parsedTimestamp) else {
+            return commentsHandledAt == nil ? comments : []
+        }
+        return comments.filter { (Review.parsedTimestamp($0.at) ?? .distantFuture) > handled }
+    }
     /// Board user ids the request is for (`for:`); empty = everyone.
     public var assignedTo: [String] = []
     /// The day it is due (`due:`, `YYYY-MM-DD`).
@@ -251,6 +275,9 @@ public struct ReviewRequest: Equatable, Sendable, Identifiable, Hashable {
             if question.isAnswered { s.answered += 1 } else { s.pending += 1 }
             if question.awaitingAgent { s.awaitingAgent += 1 }
         }
+        // Comments on the request itself count as one thing for the agent to act on, so the
+        // request is not cleared away before the agent has read them.
+        if !unhandledComments.isEmpty { s.awaitingAgent += 1 }
         return s
     }
 
@@ -573,6 +600,8 @@ public enum Review {
             body: yaml == nil && problem != nil ? "" : body,
             problem: problem,
             notify: ReviewNotify(parsing: string(map?["notify"])),
+            comments: parseComments(map?["comments"]),
+            commentsHandledAt: string(map?["comments_handled_at"]),
             assignedTo: assigned,
             due: due,
             actions: parseActions(map),
@@ -663,7 +692,8 @@ public enum Review {
         let options: [ReviewQuestionOption] = (map["options"]?.sequence.map(Array.init) ?? []).enumerated().compactMap { offset, entry in
             if let option = entry.mapping {
                 let id = string(option["id"]) ?? "option-\(offset + 1)"
-                return ReviewQuestionOption(id: id, label: string(option["label"]) ?? id, detail: string(option["detail"]))
+                return ReviewQuestionOption(id: id, label: string(option["label"]) ?? id, detail: string(option["detail"]),
+                                          image: string(option["image"]), imageAlt: string(option["image_alt"]))
             }
             // A bare `- iCloud only` is an option whose label is its id.
             return string(entry).map { ReviewQuestionOption(id: $0, label: $0) }
@@ -676,6 +706,8 @@ public enum Review {
             id: string(map["id"]) ?? "question-\(index + 1)",
             question: text,
             detail: string(map["detail"]),
+            image: string(map["image"]),
+            imageAlt: string(map["image_alt"]),
             select: select,
             allowsOther: allowsOther,
             options: options,
@@ -707,6 +739,7 @@ public enum Review {
             id: string(map["id"]) ?? "item-\(index + 1)",
             file: file,
             preview: string(map["preview"]),
+            before: kind == .image ? string(map["before"]) : nil,
             kind: kind,
             group: string(map["group"]),
             pickOne: string(map["pick"]) == "one",
@@ -761,11 +794,25 @@ public enum Review {
         return try mutateItem(text, itemID: itemID) { append(comment, to: &$0) }
     }
 
+    /// Append a comment on the request as a whole. Existing comments are never rewritten.
+    public static func appendRequestComment(
+        _ text: String, by: String, body: String, image: String? = nil, at: Date = Date()
+    ) throws -> String {
+        let comment = try commentNode(by: by, body: body, image: image, at: at)
+        return try mutateFrontmatter(text) { append(comment, to: &$0) }
+    }
+
+    /// Record that the agent acted on the request's own comments (`comments_handled_at`).
+    public static func markRequestCommentsHandled(_ text: String, at: Date = Date()) throws -> String {
+        let stamp = timestamp(at)
+        return try mutateFrontmatter(text) { $0["comments_handled_at"] = scalar(stamp) }
+    }
+
     /// Append a comment to one question. Existing comments are never rewritten.
     public static func appendQuestionComment(
-        _ text: String, questionID: String, by: String, body: String, at: Date = Date()
+        _ text: String, questionID: String, by: String, body: String, image: String? = nil, at: Date = Date()
     ) throws -> String {
-        let comment = try commentNode(by: by, body: body, image: nil, at: at)
+        let comment = try commentNode(by: by, body: body, image: image, at: at)
         return try mutateQuestion(text, questionID: questionID) { append(comment, to: &$0) }
     }
 
@@ -823,15 +870,16 @@ public enum Review {
         public var id: String
         public var file: String
         public var preview: String?
+        public var before: String?
         public var kind: String?
         public var group: String?
         public var pickOne: Bool
         public var note: String?
         public var revises: String?
         public var actions: ReviewActions
-        public init(id: String, file: String, preview: String? = nil, kind: String? = nil, group: String? = nil,
+        public init(id: String, file: String, preview: String? = nil, before: String? = nil, kind: String? = nil, group: String? = nil,
                     pickOne: Bool = false, note: String? = nil, revises: String? = nil, actions: ReviewActions = ReviewActions()) {
-            self.id = id; self.file = file; self.preview = preview; self.kind = kind
+            self.id = id; self.file = file; self.preview = preview; self.before = before; self.kind = kind
             self.group = group; self.pickOne = pickOne; self.note = note; self.revises = revises; self.actions = actions
         }
     }
@@ -873,13 +921,15 @@ public enum Review {
         public var id: String
         public var question: String
         public var detail: String?
+        public var image: String?
+        public var imageAlt: String?
         public var select: QuestionSelect
         public var allowsOther: Bool
         public var options: [ReviewQuestionOption]
-        public init(id: String, question: String, detail: String? = nil, select: QuestionSelect = .one,
-                    allowsOther: Bool = false, options: [ReviewQuestionOption]) {
-            self.id = id; self.question = question; self.detail = detail; self.select = select
-            self.allowsOther = allowsOther; self.options = options
+        public init(id: String, question: String, detail: String? = nil, image: String? = nil, imageAlt: String? = nil,
+                    select: QuestionSelect = .one, allowsOther: Bool = false, options: [ReviewQuestionOption]) {
+            self.id = id; self.question = question; self.detail = detail; self.image = image; self.imageAlt = imageAlt
+            self.select = select; self.allowsOther = allowsOther; self.options = options
         }
     }
 
@@ -887,6 +937,7 @@ public enum Review {
         var pairs: [(Node, Node)] = [(scalar("id"), scalar(item.id)), (scalar("file"), scalar(item.file))]
         func add(_ key: String, _ value: String?) { if let value, !value.isEmpty { pairs.append((scalar(key), scalar(value))) } }
         add("preview", item.preview)
+        add("before", item.before)
         add("kind", item.kind)
         add("group", item.group)
         if item.pickOne { add("pick", "one") }
@@ -939,11 +990,15 @@ public enum Review {
     private static func node(_ question: NewQuestion) -> Node {
         var pairs: [(Node, Node)] = [(scalar("id"), scalar(question.id)), (scalar("question"), scalar(question.question))]
         if let detail = question.detail?.nilIfEmpty { pairs.append((scalar("detail"), scalar(detail))) }
+        if let image = question.image?.nilIfEmpty { pairs.append((scalar("image"), scalar(image))) }
+        if let alt = question.imageAlt?.nilIfEmpty { pairs.append((scalar("image_alt"), scalar(alt))) }
         pairs.append((scalar("select"), scalar(question.select.rawValue)))
         if question.allowsOther { pairs.append((scalar("other"), Node("true", Tag(.bool)))) }
         let options = question.options.map { option -> Node in
             var entry: [(Node, Node)] = [(scalar("id"), scalar(option.id)), (scalar("label"), scalar(option.label))]
             if let detail = option.detail?.nilIfEmpty { entry.append((scalar("detail"), scalar(detail))) }
+            if let image = option.image?.nilIfEmpty { entry.append((scalar("image"), scalar(image))) }
+            if let alt = option.imageAlt?.nilIfEmpty { entry.append((scalar("image_alt"), scalar(alt))) }
             return .mapping(Node.Mapping(entry))
         }
         pairs.append((scalar("options"), .sequence(Node.Sequence(options))))
@@ -1181,6 +1236,18 @@ public enum Review {
     /// A value as written by the app: multi-line text (Markdown) as a literal block.
     static func scalar(_ value: String) -> Node {
         value.contains("\n") ? Node(value, Tag(.str), .literal) : Node(value)
+    }
+
+    /// A time as review files write it (`2026-11-24T15:27:00Z`, with or without a fraction).
+    public static func parsedTimestamp(_ text: String) -> Date? {
+        let text = text.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return nil }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        if let date = plain.date(from: text) { return date }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text)
     }
 
     public static func timestamp(_ date: Date) -> String {

@@ -49,7 +49,7 @@ struct CardDetailInspector: View {
     private var isDirty: Bool { title != baseTitle || body_ != baseBody }
 
     enum Tab: String, CaseIterable, Identifiable {
-        case details = "Details", activity = "Activity", files = "Files"
+        case details = "Details", activity = "Activity", history = "History", files = "Files"
         var id: String { rawValue }
     }
     @State private var tab: Tab = .details
@@ -72,6 +72,7 @@ struct CardDetailInspector: View {
                     switch tab {
                     case .details: details(card)
                     case .activity: activity(card)
+                    case .history: CardHistoryView(card: card)
                     case .files: files
                     }
                 }
@@ -445,7 +446,11 @@ struct CardDetailInspector: View {
 
         Divider().padding(.vertical, 4)
 
-        Label("Notes", systemImage: "doc.text").font(.callout).foregroundStyle(.secondary)
+        HStack {
+            Label("Notes", systemImage: "doc.text").font(.callout).foregroundStyle(.secondary)
+            Spacer()
+            WritingTools(text: $body_, identifier: "taskNotes") { save(card) }
+        }
         // The description: rendered, and edited where it is read. As tall as its text.
         RichMarkdownEditor(text: $body_, fontSize: 13, minHeight: 120, onEndEditing: { save(card) })
     }
@@ -538,6 +543,7 @@ struct CardDetailInspector: View {
     private func commentBar(_ card: Card) -> some View {
         HStack(spacing: 10) {
             Avatar(name: model.reviewerID)
+            WritingTools(text: $comment, identifier: "taskComment")
             TextField("Add a comment…", text: $comment, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...5)
@@ -634,6 +640,7 @@ struct NewTaskSheet: View {
     /// Why the last draft gave nothing, or why an image could not be added.
     @State private var draftProblem: String?
     /// What the model suggests, waiting to be accepted or rejected one by one (GITKITTIE-152).
+    @AppStorage(WritingTools.showEnhance, store: WritingTools.settingsStore) private var showsEnhance = true
     @State private var suggestions = DraftSuggestionSet()
     @State private var recognizedText: [TaskImage.ID: String] = [:]
 
@@ -646,6 +653,23 @@ struct NewTaskSheet: View {
     private var targetLane: Lane { lanes.first { $0.id == laneID } ?? lane }
     private var canDraft: Bool { ImageTaskDrafter.provider(model) != nil }
 
+    private var boardChoices: [(repo: AddedRepo, board: SelectedBoard)] {
+        model.addedRepos.flatMap { repo in repo.boards.map { (repo, $0) } }
+    }
+
+    /// The board the task goes on: the open one. Choosing another opens it and starts the
+    /// task there again, with the images, title and description written so far.
+    private var boardSelection: Binding<String> {
+        Binding(
+            get: { "\(model.activeRepo?.id ?? "")|\(model.activeBoardFolder ?? "")" },
+            set: { key in
+                guard key != "\(model.activeRepo?.id ?? "")|\(model.activeBoardFolder ?? "")",
+                      let choice = boardChoices.first(where: { "\($0.repo.id)|\($0.board.folder)" == key }) else { return }
+                let carried = images, carriedTitle = title, carriedBody = body_
+                Task { await model.moveNewTask(to: choice.repo, board: choice.board, images: carried, title: carriedTitle, body: carriedBody) }
+            })
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -654,6 +678,20 @@ struct NewTaskSheet: View {
                     HStack {
                         TextField("Title", text: $title, prompt: Text(images.isEmpty ? "Title" : "Suggested from the image"))
                         DictationButton(text: $title, identifier: "dictateTitle")
+                    }
+                    if boardChoices.count > 1 {
+                        // Another board takes the task there, with what is written so far (GITKITTIE-196).
+                        Picker("Board", selection: boardSelection) {
+                            ForEach(model.addedRepos.filter { !$0.boards.isEmpty }) { repo in
+                                Section(repo.displayName) {
+                                    ForEach(repo.boards) { board in
+                                        Text(board.name).tag("\(repo.id)|\(board.folder)")
+                                    }
+                                }
+                            }
+                        }
+                        .disabled(isCreating)
+                        .accessibilityIdentifier("newTaskBoardPicker")
                     }
                     Picker("Lane", selection: $laneID) {
                         ForEach(lanes) { Text($0.name).tag($0.id) }
@@ -707,7 +745,7 @@ struct NewTaskSheet: View {
                 Section {
                     TextEditor(text: $body_).frame(minHeight: 140)
                 } header: {
-                    HStack { Text("Description"); Spacer(); DictationButton(text: $body_, identifier: "dictateDescription") }
+                    HStack { Text("Description"); Spacer(); WritingTools(text: $body_, identifier: "taskDescription") }
                 }
                 imagesSection
             }
@@ -734,6 +772,10 @@ struct NewTaskSheet: View {
                 if product.isEmpty, let filtered = model.filterProduct { product = filtered }
                 let dropped = model.takeNewTaskImages()
                 if !dropped.isEmpty { Task { await add(dropped) } }
+                if let carried = model.takeNewTaskCarriedText() {
+                    title = carried.title
+                    body_ = carried.body
+                }
                 fill(from: model.takeNewTaskRequest())
             }
             // Another app asked for a task while this sheet is up (Make Task in Mail, GKM-033).
@@ -754,8 +796,8 @@ struct NewTaskSheet: View {
                 ImageMarkupEditor(image: $image)
             }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                if canDraft {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isCreating) }
+                if showsEnhance && canDraft {
                     ToolbarItem {
                         Button { Task { await enhance() } } label: {
                             Label("Enhance", systemImage: "wand.and.stars")
@@ -776,13 +818,17 @@ struct NewTaskSheet: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { Task { await create() } }
+                    Button { Task { await create() } } label: {
+                        if isCreating { ProgressView("Saving…").controlSize(.small) }
+                        else { Text("Create") }
+                    }
                         // With an image a title is written if none is given. While it is being
                         // written, creating would save the task without it.
                         .disabled(isCreating || isDrafting || (title.trimmingCharacters(in: .whitespaces).isEmpty && images.isEmpty))
                 }
             }
         }
+        .interactiveDismissDisabled(isCreating)
         .frame(minWidth: 560, minHeight: images.isEmpty ? 520 : 640)
     }
 
@@ -940,6 +986,7 @@ struct NewTaskSheet: View {
     // MARK: Create
 
     private func create() async {
+        guard !isCreating else { return }
         isCreating = true
         defer { isCreating = false }
         let priority = priority.isEmpty ? nil : priority
@@ -947,18 +994,22 @@ struct NewTaskSheet: View {
         let assignee = assignee.isEmpty ? nil : assignee
         let epic = epic.isEmpty ? nil : epic
         let product = product.isEmpty ? nil : product
+        let due = initialDueDate.map(CardDates.day)
         if images.isEmpty {
-            await model.createTask(title: title, lane: targetLane, priority: priority, type: type,
-                                   assignee: assignee, epic: epic, product: product,
-                                   due: initialDueDate.map(CardDates.day), body: body_)
-            dismiss()
+            if await model.createTask(title: title, lane: targetLane, priority: priority, type: type,
+                                      assignee: assignee, epic: epic, product: product,
+                                      due: due, body: body_) != nil {
+                dismiss()
+            } else {
+                draftProblem = model.errorMessage ?? "The task could not be saved."
+            }
             return
         }
         // The card, then each image in its attachments folder, the marks listed in the
         // description: the same files the iPhone writes.
         guard let result = await model.createTask(
             fromImages: images, title: title, lane: targetLane, priority: priority, type: type,
-            assignee: assignee, epic: epic, product: product, notes: body_
+            assignee: assignee, epic: epic, product: product, due: due, notes: body_
         ) else {
             draftProblem = model.errorMessage ?? "The task could not be saved."
             return
@@ -1073,7 +1124,7 @@ struct QuickCreateSheet: View {
                         Text("Describe what you need")
                             .font(.headline)
                         Spacer()
-                        DictationButton(text: $input, identifier: "quickCreateDictate")
+                        WritingTools(text: $input, identifier: "quickCreate")
                     }
                     TextEditor(text: $input)
                         .font(.body)
@@ -1325,6 +1376,7 @@ struct AISettingsSheet: View {
         @Bindable var model = model
         NavigationStack {
             Form {
+                WritingToolsSettings()
                 Section("Provider") {
                     Picker("AI Provider", selection: $model.aiProvider) {
                         ForEach(AIPontProvider.allCases, id: \.self) { provider in
@@ -1438,6 +1490,7 @@ struct TaskPanel: View {
     @Environment(\.dismiss) private var dismiss
     let cardID: String
 
+    @State private var showHistory = false
     @State private var isEditing = false
     @State private var draft = ""
     @State private var draftTitle = ""
@@ -1491,10 +1544,13 @@ struct TaskPanel: View {
                 properties(card)
                 Divider()
                 if isEditing {
+                    WritingTools(text: $draft, identifier: "editTaskNotes").frame(maxWidth: .infinity, alignment: .trailing)
                     MarkdownEditor(text: $draft, contentHeight: $editorHeight, onCommit: { finish(card) })
                         .frame(height: max(editorHeight, 240))
                 } else {
                     // Rendered, and edited where it is read. Edit shows the Markdown itself.
+                    WritingTools(text: $pageText, identifier: "taskPageNotes") { savePage(card) }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     RichMarkdownEditor(text: $pageText, fontSize: 15, minHeight: 160, onEndEditing: { savePage(card) })
                         .onAppear { pageText = notes(card).text; shownNotes = pageText }
                         // The task changed underneath: show that, unless something is being typed here.
@@ -1505,6 +1561,7 @@ struct TaskPanel: View {
                         }
                 }
                 activity(card)
+                historySection(card)
             }
             .padding(.horizontal, 36).padding(.vertical, 22)
             .frame(maxWidth: 980, alignment: .leading)
@@ -1606,6 +1663,15 @@ struct TaskPanel: View {
         .font(.callout)
     }
 
+    /// Every change to the task, newest first, folded away until asked for.
+    @ViewBuilder private func historySection(_ card: Card) -> some View {
+        DisclosureGroup(isExpanded: $showHistory) {
+            CardHistoryView(card: card).padding(.top, 8)
+        } label: {
+            Text("History").font(.title3.weight(.semibold))
+        }
+    }
+
     /// What happened to the task, newest first, and a field to add to it.
     @ViewBuilder private func activity(_ card: Card) -> some View {
         let entries = CardActivity.entries(in: card.body)
@@ -1613,6 +1679,7 @@ struct TaskPanel: View {
         Text("Activity").font(.title3.weight(.semibold))
         HStack(spacing: 10) {
             Avatar(name: model.reviewerID)
+            WritingTools(text: $comment, identifier: "taskComment")
             TextField("Add a comment…", text: $comment, axis: .vertical)
                 .textFieldStyle(.plain).lineLimit(1...5)
                 .onSubmit { send(card) }

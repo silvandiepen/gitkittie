@@ -78,6 +78,24 @@ extension AppModel {
         isShowingAllTasks = false
     }
 
+    /// The new-task sheet's board was changed: open that board and start the task there again,
+    /// with the images and the text written so far (GITKITTIE-196).
+    public func moveNewTask(to repo: AddedRepo, board chosen: SelectedBoard, images: [TaskImage], title: String, body: String) async {
+        newTaskLane = nil
+        newTaskImages = []
+        let text = (title: title.trimmingCharacters(in: .whitespacesAndNewlines), body: body.trimmingCharacters(in: .whitespacesAndNewlines))
+        newTaskCarriedText = text.title.isEmpty && text.body.isEmpty ? nil : text
+        imagesAwaitingBoard = images
+        await startNewTask(in: repo, board: chosen)
+    }
+
+    /// The title and description a new-task sheet carries over from the board it was moved
+    /// from, handed over once.
+    public func takeNewTaskCarriedText() -> (title: String, body: String)? {
+        defer { newTaskCarriedText = nil }
+        return newTaskCarriedText
+    }
+
     /// The board picked for a new task: open it, then start the task in its first lane.
     public func startNewTask(in repo: AddedRepo, board chosen: SelectedBoard) async {
         isChoosingBoardForNewTask = false

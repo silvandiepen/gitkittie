@@ -24,6 +24,7 @@ struct StorageSettingsSheet: View {
     @State private var moved: (done: Int, total: Int)?
     @State private var moveTask: Task<Void, Never>?
     @State private var confirmsMove = false
+    @State private var deviceStatus: StorageStatus?
 
     private var config: BoardStorageConfig {
         BoardStorageConfig(
@@ -98,6 +99,19 @@ struct StorageSettingsSheet: View {
                         Text("Each file becomes two commits: its pointer, and its removal. The files stay in the repository's history, so this stops the repository from growing; it does not make what git already holds smaller.")
                     }
                 }
+
+                if let deviceStatus {
+                    Section {
+                        Text(deviceStatus.summary).font(.callout)
+                        if let calls = deviceStatus.callsSummary {
+                            Text(calls).font(.callout).foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("This device")
+                    } footer: {
+                        Text("Boards open from the copy on this device at once and are read again behind it. Changes wait here a few seconds and go out together, as one commit.")
+                    }
+                }
             }
             // Rows on the navy, not the system grey (GITKITTIE-095).
             .themedRows()
@@ -119,6 +133,7 @@ struct StorageSettingsSheet: View {
             Text("This writes two commits per file to \(repo.displayName) and can take a long time. You can stop it; what was moved stays moved.")
         }
         .task { await load() }
+        .task { deviceStatus = await model.storageStatus() }
         .onDisappear { moveTask?.cancel() }
     }
 

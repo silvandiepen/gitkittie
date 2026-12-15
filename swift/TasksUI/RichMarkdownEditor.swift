@@ -16,12 +16,14 @@ struct RichMarkdownEditor: View {
     var placeholder = "Add a description…"
     /// Called when the editor loses the cursor: the moment to save what was typed.
     var onEndEditing: () -> Void = {}
+    /// Drives the editor from a bar above the keyboard (iPhone and iPad), when given.
+    var keys: RichEditorKeys? = nil
 
     @State private var height: CGFloat = 0
 
     var body: some View {
         Representable(text: $text, height: $height, isEditable: isEditable, fontSize: fontSize,
-                      minHeight: minHeight, placeholder: placeholder, onEndEditing: onEndEditing)
+                      minHeight: minHeight, placeholder: placeholder, onEndEditing: onEndEditing, keys: keys)
             .frame(height: max(height, minHeight))
     }
 }
@@ -46,6 +48,7 @@ private struct Representable: PlatformRepresentable {
     let minHeight: CGFloat
     let placeholder: String
     let onEndEditing: () -> Void
+    let keys: RichEditorKeys?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -68,6 +71,7 @@ private struct Representable: PlatformRepresentable {
         webView.scrollView.isScrollEnabled = false
         #endif
         coordinator.webView = webView
+        keys?.webView = webView
         if let url = Bundle.main.url(forResource: "preview", withExtension: "html", subdirectory: "RichEditorWeb") {
             webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         }
@@ -91,6 +95,7 @@ private struct Representable: PlatformRepresentable {
       document.addEventListener("input", () => post({ type: "edited" }), true);
       document.addEventListener("change", () => post({ type: "edited" }), true);
       document.addEventListener("focusout", () => post({ type: "blur" }), true);
+      document.addEventListener("focusin", () => post({ type: "focus" }), true);
       size();
     })();
     """
@@ -138,7 +143,11 @@ private struct Representable: PlatformRepresentable {
                     self.scheduleRead()
                 case "dirtyChanged":
                     if body["dirty"] as? Bool == true { self.scheduleRead() }
+                case "focus":
+                    self.parent.keys?.webView = self.webView
+                    self.parent.keys?.isEditing = true
                 case "blur":
+                    self.parent.keys?.isEditing = false
                     await self.read()
                     // Markdown typed as text (a "## " or "- [ ]") becomes what it means.
                     self.render()

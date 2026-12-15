@@ -6,8 +6,9 @@ struct AnnotationEditor: View {
     @Binding var image: SharedImage
     /// Problems the analysis found in the image, offered first as one-tap comments.
     var foundIssues: [String] = []
+    var allowsDictation = true
 
     var body: some View {
-        ImageMarkupEditor(image: $image.image, foundIssues: foundIssues)
+        ImageMarkupEditor(image: $image.image, foundIssues: foundIssues, allowsDictation: allowsDictation)
     }
 }

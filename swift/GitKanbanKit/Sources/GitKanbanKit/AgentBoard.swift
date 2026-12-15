@@ -1,5 +1,6 @@
 import Foundation
 import GitKittieKit
+import TasksAgentTools
 
 // What an agent can do with one board, over any file source (a repository through the
 // provider API, or a folder). It works on the card files as they are: the frontmatter keys
@@ -26,9 +27,8 @@ public enum AgentFieldValue: Equatable, Sendable {
     public init?(json: Any) {
         switch json {
         case is NSNull: self = .null
-        case let number as NSNumber:
-            // JSON booleans arrive as NSNumber too; CFBoolean tells them apart.
-            if CFGetTypeID(number) == CFBooleanGetTypeID() { self = .bool(number.boolValue) } else { self = .number(number.stringValue) }
+        case _ where jsonBoolean(json) != nil: self = .bool(jsonBoolean(json) ?? false)
+        case let number as NSNumber: self = .number(number.stringValue)
         case let string as String: self = .string(string)
         case let array as [Any]:
             var items: [String] = []
@@ -245,7 +245,7 @@ public struct AgentBoard {
     }
 
     /// Every text file of a lane, in as few round trips as the source allows.
-    private func texts(in directory: String, names: [String]) async throws -> [String: String] {
+    func texts(in directory: String, names: [String]) async throws -> [String: String] {
         var texts = await (source as? any BulkTextSource)?.readTexts(in: directory) ?? [:]
         let missing = names.filter { texts[$0] == nil }
         try await withThrowingTaskGroup(of: (String, String).self) { group in
@@ -341,29 +341,101 @@ public struct AgentBoard {
 
     /// Read updates from this board. Each entry is a distinct file so appends never conflict.
     public func listUpdates() async throws -> [AgentUpdate] {
-        let root = join(folder, "updates")
-        let days = try await source.list(root).filter { $0.kind == .directory }
-        var updates: [AgentUpdate] = []
-        for day in days {
-            for entry in try await source.list(day.path) where entry.kind == .file && entry.name.hasSuffix(".json") {
-                updates.append(try AgentUpdateFormat.decode(Data((try await source.readText(entry.path)).utf8)))
+        try await listUpdateEntries().map(\.update)
+    }
+
+    func listUpdateEntries() async throws -> [(path: String, update: AgentUpdate)] {
+        var updates: [(path: String, update: AgentUpdate)] = []
+        for day in try await listUpdateDays() {
+            updates += try await listUpdateEntries(in: day)
+        }
+        return updates.sorted {
+            if $0.update.timestamp != $1.update.timestamp { return $0.update.timestamp > $1.update.timestamp }
+            if $0.update.id != $1.update.id { return $0.update.id > $1.update.id }
+            return $0.path > $1.path
+        }
+    }
+
+    func listUpdateDays() async throws -> [BoardFileEntry] {
+        do { return try await source.list(join(folder, "updates")).filter { $0.kind == .directory } }
+        catch let error as BoardSourceError where error.isNotFound { return [] }
+    }
+
+    func listUpdateEntries(in day: BoardFileEntry) async throws -> [(path: String, update: AgentUpdate)] {
+        return try await BoardReadPass.$startedAt.withValue(ProcessInfo.processInfo.systemUptime) {
+            let names = try await source.list(day.path)
+                .filter { $0.kind == .file && $0.name.hasSuffix(".json") }.map(\.name)
+            guard !names.isEmpty else { return [] }
+            let contents = try await texts(in: day.path, names: names)
+            return try names.compactMap { name in
+                guard let text = contents[name] else { return nil }
+                return (join(day.path, name), try AgentUpdateFormat.decode(Data(text.utf8)))
             }
         }
-        return AgentUpdateFormat.ordered(updates)
     }
 
     /// Append one update as a new file. No existing update is ever rewritten.
-    public func postUpdate(card: String?, kind: AgentUpdate.Kind, text rawText: String, agent: String,
-                           review: String? = nil) async throws -> [String: Any] {
+    func postUpdate(card: String?, kind: AgentUpdate.Kind, text rawText: String, agent: String,
+                    review: String? = nil, title: String? = nil, detail: String? = nil,
+                    images: [TaskImage] = []) async throws -> (path: String, update: AgentUpdate) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw AgentBoardError("An update needs text.") }
+        let title = try Self.updateTitle(title, summary: text)
         var cardID: String?
         if let card, !card.isEmpty { cardID = try await find(card, in: shell()).id }
-        let update = AgentUpdate(timestamp: stamp, agent: agent, cardID: cardID, kind: kind, text: text, review: review)
-        let path = join(folder, AgentUpdateFormat.path(for: update))
-        try await source.write(path: path, text: String(decoding: try AgentUpdateFormat.encode(update), as: UTF8.self) + "\n",
-                              message: "chore(tasks): add agent update")
-        return ["path": path, "timestamp": update.timestamp, "agent": agent, "card": cardID as Any? ?? NSNull(), "kind": kind.rawValue, "text": text, "review": review as Any? ?? NSNull()]
+        let timestamp = stamp
+        let draft = AgentUpdate(timestamp: timestamp, agent: agent, cardID: cardID, kind: kind, text: text)
+        let relative = AgentUpdateFormat.path(for: draft)
+        let imageFolder = String(relative.dropLast(".json".count))
+        let imagePaths = images.enumerated().map { index, image in "\(imageFolder)/image-\(index + 1).\(image.fileExtension)" }
+        let update = AgentUpdate(timestamp: timestamp, agent: agent, cardID: cardID, kind: kind, text: text, review: review,
+                                 title: title, detail: detail, images: imagePaths.isEmpty ? nil : imagePaths)
+        let path = join(folder, relative)
+        let encoded = try AgentUpdateFormat.encode(update)
+        let message = "chore(tasks): add agent update"
+        let attachments = zip(imagePaths, images).map { (join(folder, $0.0), $0.1.data) }
+        if !attachments.isEmpty, let batch = source as? any BatchWritable {
+            let files = Dictionary(uniqueKeysWithValues: attachments + [(path, encoded)])
+            if try await batch.writeFiles(files, message: message) { return (path, update) }
+        }
+        // Publish the update last on a source without atomic commits.
+        for (path, data) in attachments { try await source.writeData(path: path, data: data, message: message) }
+        try await source.write(path: path, text: String(decoding: encoded, as: UTF8.self) + "\n", message: message)
+        return (path, update)
+    }
+
+    func postUpdateBatch(_ entries: [[String: String]], agent: String) async throws -> [(path: String, update: AgentUpdate)] {
+        guard (4...20).contains(entries.count), let writer = source as? any BatchWritable else {
+            throw AgentBoardError("Batch posting requires 4 to 20 updates and a source that can commit several files together.")
+        }
+        var prepared: [(path: String, update: AgentUpdate)] = []
+        var lookup: Shell?
+        for entry in entries {
+            let text = (entry["summary"] ?? entry["text"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !text.isEmpty, let rawKind = entry["kind"], let kind = AgentUpdate.Kind(rawValue: rawKind), kind != .question
+            else { throw AgentBoardError("Each batch entry needs text and a kind of progress, done, or blocked.") }
+            let title = try Self.updateTitle(entry["title"], summary: text)
+            var cardID: String?
+            if let card = entry["card"], !card.isEmpty {
+                if lookup == nil { lookup = try await shell() }
+                if let lookup { cardID = try await find(card, in: lookup).id }
+            }
+            let update = AgentUpdate(timestamp: stamp, agent: agent, cardID: cardID, kind: kind, text: text,
+                                     title: title, detail: entry["detail"])
+            prepared.append((join(folder, AgentUpdateFormat.path(for: update)), update))
+        }
+        let files = try Dictionary(uniqueKeysWithValues: prepared.map { ($0.path, try AgentUpdateFormat.encode($0.update)) })
+        guard try await writer.writeFiles(files, message: "chore(tasks): add \(files.count) agent updates") else {
+            throw AgentBoardError("This source cannot post updates in one commit. Group the notes into one update.")
+        }
+        return prepared
+    }
+
+    static func updateTitle(_ title: String?, summary: String) throws -> String {
+        guard let specific = AgentUpdateFormat.specificTitle(title, summary: summary) else {
+            throw AgentBoardError("Give the update a title that names the change, result, blocker, or decision.")
+        }
+        return specific
     }
 
     // MARK: Writing
@@ -544,6 +616,27 @@ public struct AgentBoard {
         return try await updateCard(found.fileName, fields: fields, lane: progress?.id,
                                     activity: renewal ? "renewed the claim until \(expires)." : "claimed the card.",
                                     agent: agent, message: "chore(tasks): \(renewal ? "heartbeat" : "claim") \(found.id)")
+    }
+
+    /// One attached file's bytes, for an agent without a clone of the board (GITKITTIE-198).
+    /// A picture kept in the media service is fetched from there: the repository only holds a
+    /// short pointer file in its place, which says nothing to someone reading the clone.
+    public func attachmentFile(_ card: String, name: String, maxBytes: Int = 15_000_000) async throws -> [String: Any] {
+        let shell = try await shell()
+        let found = try await find(card, in: shell)
+        guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != ".." else {
+            throw AgentBoardError("\"\(name)\" is not an attachment name; get_card lists them.")
+        }
+        let path = join(folder, "attachments", found.id, name)
+        let data: Data
+        do { data = try await source.readData(path) } catch {
+            let names = ((try? await source.list(join(folder, "attachments", found.id))) ?? []).filter { $0.kind == .file }.map(\.name).sorted()
+            throw AgentBoardError("\(found.id) has no attachment \"\(name)\"." + (names.isEmpty ? "" : " It has: \(names.joined(separator: ", "))."))
+        }
+        guard data.count <= maxBytes else {
+            throw AgentBoardError("\"\(name)\" is \(data.count) bytes, more than \(maxBytes).")
+        }
+        return ["id": found.id, "name": name, "path": path, "bytes": data.count, "content_base64": data.base64EncodedString()]
     }
 
     /// Attach a file (a screenshot) to a card.

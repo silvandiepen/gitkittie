@@ -25,8 +25,11 @@ extension AppModel {
         defer { if didStart { url.stopAccessingSecurityScopedResource() } }
         #if os(macOS)
         let bookmark = try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
-        #else
+        #elseif canImport(Darwin)
         let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        #else
+        // Linux has no sandbox: the path alone is the folder.
+        let bookmark: Data? = nil
         #endif
         let entry = AddedRepo(namespace: "folder", name: url.lastPathComponent, branch: "", isPrivate: true,
                               kind: .localFolder(path: url.path, bookmark: bookmark))
@@ -57,6 +60,7 @@ extension AppModel {
         }
     }
 
+    #if canImport(Network)
     /// Add a server found by `FolderServerBrowser`, under the name it announces.
     public func addDiscoveredServer(_ server: DiscoveredServer) async -> AddedRepo? {
         if let existing = addedServer(for: server) { return existing }
@@ -79,6 +83,7 @@ extension AppModel {
             return false
         }
     }
+    #endif
 
     private func insertFolderEntry(_ entry: AddedRepo) -> AddedRepo {
         if let existing = addedRepos.first(where: { $0.id == entry.id }) { return existing }
@@ -101,6 +106,7 @@ extension AppModel {
         case .localFolder(let path, let bookmark):
             var url = URL(fileURLWithPath: path, isDirectory: true)
             var scoped = false
+            #if canImport(Darwin)
             if let bookmark {
                 var stale = false
                 #if os(macOS)
@@ -113,6 +119,7 @@ extension AppModel {
                     scoped = true
                 }
             }
+            #endif
             made = LocalFolderSource(root: url, securityScoped: scoped)
         }
         if let made { folderSourceCache[repo.id] = made }
@@ -232,26 +239,43 @@ extension AppModel {
 
     /// A request in its current state, wherever it was loaded (the open board or the inbox).
     public func reviewRequest(_ ref: ReviewRef) -> ReviewRequest? {
-        if let found = reviews.first(where: { $0.ref == ref }) { return found }
         for entry in reviewInbox {
             if let found = entry.requests.first(where: { $0.ref == ref }) { return found }
         }
-        return nil
+        return reviews.first { $0.ref == ref }
     }
 
-    /// Decide on one file. Changes needs a comment (`ReviewStatus.needsComment`): without one
-    /// nothing is written and `errorMessage` says why. A comment goes in the same write as the
-    /// decision. Returns whether it was written.
+    /// Decide on one file. A written note or a marked-up image can explain a change.
+    /// The attachment is saved first, then the comment and decision share one review edit.
     @discardableResult
-    public func decide(_ request: ReviewRequest, item: ReviewItem, status: ReviewStatus, comment: String? = nil) async -> Bool {
-        guard ReviewDecisionRule.canSend(status, comment: comment) else {
+    public func decide(_ request: ReviewRequest, item: ReviewItem, status: ReviewStatus,
+                       comment: String? = nil, markup: ReviewMarkupAttachment? = nil) async -> Bool {
+        guard markup != nil || ReviewDecisionRule.canSend(status, comment: comment) else {
             errorMessage = ReviewDecisionRule.commentRequired
+            return false
+        }
+        guard !isReadOnly(request) else {
+            errorMessage = readOnlyNotice(request)
+            return false
+        }
+        guard reviewSource(for: request) != nil else {
+            errorMessage = "The review source is unavailable."
             return false
         }
         let by = reviewerID(for: request)
         let at = ReviewEdit.now()
+        let note = comment.map(Self.trimmed) ?? ""
         var edits: [ReviewEdit] = [.decision(item: item.id, status: status, by: by, at: at)]
-        if let note = comment.map(Self.trimmed), !note.isEmpty {
+        if let markup {
+            guard item.kind == .image else {
+                errorMessage = "Markup can only be attached to a review image."
+                return false
+            }
+            guard let file = await writeReviewAnnotation(request, subjectID: item.id, image: markup.png,
+                                                         fileExtension: "png", id: markup.id) else { return false }
+            edits.append(.comment(item: item.id, by: by, text: note.isEmpty ? "See the marked-up image." : note,
+                                  image: file, at: at))
+        } else if !note.isEmpty {
             edits.append(.comment(item: item.id, by: by, text: note, image: nil, at: at))
         }
         await rewriteReview(request, edits)
@@ -261,6 +285,35 @@ extension AppModel {
     public func comment(_ request: ReviewRequest, item: ReviewItem, text: String) async {
         let by = reviewerID(for: request)
         await rewriteReview(request, [.comment(item: item.id, by: by, text: Self.trimmed(text), image: nil, at: ReviewEdit.now())])
+    }
+
+    /// Send what the reviewer did to a text file in one review edit (ReviewDocument): each
+    /// remark as a comment quoting its passage; the edited text, when it differs, saved next to
+    /// the request and attached to a comment with the diff. Comments only: a decision goes
+    /// through `submitDecision`, so held answers keep working.
+    @discardableResult
+    public func sendDocumentReview(_ request: ReviewRequest, item: ReviewItem, original: String,
+                                   remarks: [(quote: String, remark: String)], edited: String?) async -> Bool {
+        guard !isReadOnly(request) else {
+            errorMessage = readOnlyNotice(request)
+            return false
+        }
+        let by = reviewerID(for: request)
+        let at = ReviewEdit.now()
+        var edits: [ReviewEdit] = []
+        for remark in remarks where !remark.remark.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            edits.append(.comment(item: item.id, by: by, text: ReviewDocument.remarkText(quote: remark.quote, remark: remark.remark), image: nil, at: at))
+        }
+        if let edited, edited != original {
+            let ext = (item.file as NSString).pathExtension.isEmpty ? "md" : (item.file as NSString).pathExtension
+            guard let file = await writeReviewAnnotation(request, subjectID: item.id, image: Data(edited.utf8),
+                                                         fileExtension: ext, id: UUID()) else { return false }
+            edits.append(.comment(item: item.id, by: by, text: ReviewDocument.editsText(file: item.file, attachment: file, old: original, new: edited),
+                                  image: file, at: at))
+        }
+        guard !edits.isEmpty else { return true }
+        await rewriteReview(request, edits)
+        return errorMessage == nil
     }
 
     /// Answer a question, or change the answer while the agent has not acted on it. The
@@ -280,9 +333,24 @@ extension AppModel {
     }
 
     /// Comment on a question without changing its answer.
-    public func comment(_ request: ReviewRequest, question: ReviewQuestion, text: String) async {
-        let by = reviewerID(for: request)
-        await rewriteReview(request, [.questionComment(question: question.id, by: by, text: Self.trimmed(text), at: ReviewEdit.now())])
+    @discardableResult
+    public func comment(_ request: ReviewRequest, question: ReviewQuestion, text: String,
+                        markup: ReviewMarkupAttachment? = nil) async -> Bool {
+        guard reviewSource(for: request) != nil else {
+            errorMessage = "The review source is unavailable."
+            return false
+        }
+        let body = Self.trimmed(text)
+        var file: String?
+        if let markup {
+            guard let written = await writeReviewAnnotation(request, subjectID: question.id, image: markup.png,
+                                                            fileExtension: "png", id: markup.id) else { return false }
+            file = written
+        }
+        await rewriteReview(request, [.questionComment(question: question.id, by: reviewerID(for: request),
+                                                      text: body.isEmpty && file != nil ? "See the marked-up image." : body,
+                                                      image: file, at: ReviewEdit.now())])
+        return errorMessage == nil
     }
 
     // MARK: Whole requests at once
@@ -312,7 +380,7 @@ extension AppModel {
 
     /// The edits of one decision on several files: a decision per file in `deciding`, then the
     /// comment (when there is one) on each file in `commenting`, all at the same time.
-    private static func edits(deciding: [String], commenting: [String], status: ReviewStatus, comment: String?,
+    static func edits(deciding: [String], commenting: [String], status: ReviewStatus, comment: String?,
                               by: String, at: Date) -> [ReviewEdit] {
         var edits: [ReviewEdit] = deciding.map { .decision(item: $0, status: status, by: by, at: at) }
         if let note = comment.map(trimmed), !note.isEmpty {
@@ -338,11 +406,14 @@ extension AppModel {
     /// carrying an edit per file). Files that already have that decision are left as they
     /// are. Approving is refused, and nothing written, when it would leave more than one
     /// option of a pick-one group approved; `errorMessage` then says which. Changes needs a
-    /// comment, and every chosen file gets it (also one that already asked for changes).
+    /// comment, and every chosen file gets it (also one that already asked for changes). With
+    /// `commentOn` only those of the chosen files get the comment (a note typed on one file).
     /// Returns whether the decision was written (or there was nothing to change).
     @discardableResult
-    public func decide(_ request: ReviewRequest, itemIDs: some Collection<String>, status: ReviewStatus, comment: String? = nil) async -> Bool {
+    public func decide(_ request: ReviewRequest, itemIDs: some Collection<String>, status: ReviewStatus, comment: String? = nil,
+                        commentOn: Set<String>? = nil) async -> Bool {
         let chosen = request.items(withIDs: itemIDs)
+        let commented = commentOn.map { ids in chosen.filter { ids.contains($0.id) } } ?? chosen
         errorMessage = nil
         guard ReviewDecisionRule.canSend(status, comment: comment) else {
             errorMessage = ReviewDecisionRule.commentRequired
@@ -354,10 +425,10 @@ extension AppModel {
         }
         let changing = chosen.filter { $0.status != status }
         let hasComment = !(comment.map(Self.trimmed) ?? "").isEmpty
-        guard !changing.isEmpty || (hasComment && !chosen.isEmpty) else { return true }
+        guard !changing.isEmpty || (hasComment && !commented.isEmpty) else { return true }
         let by = reviewerID(for: request)
         let at = ReviewEdit.now()
-        await rewriteReview(request, Self.edits(deciding: changing.map(\.id), commenting: chosen.map(\.id),
+        await rewriteReview(request, Self.edits(deciding: changing.map(\.id), commenting: commented.map(\.id),
                                                 status: status, comment: comment, by: by, at: at))
         return errorMessage == nil
     }
@@ -372,6 +443,16 @@ extension AppModel {
         let by = reviewerID(for: request)
         let at = ReviewEdit.now()
         await rewriteReview(request, targets.map { .comment(item: $0.id, by: by, text: body, image: nil, at: at) })
+        return errorMessage == nil
+    }
+
+    /// A comment on the request as a whole, written once (not on each of its files).
+    /// Returns whether it was written.
+    @discardableResult
+    public func comment(_ request: ReviewRequest, text raw: String) async -> Bool {
+        let body = Self.trimmed(raw)
+        guard !body.isEmpty else { return false }
+        await rewriteReview(request, [.requestComment(by: reviewerID(for: request), text: body, at: ReviewEdit.now())])
         return errorMessage == nil
     }
 
@@ -403,7 +484,9 @@ extension AppModel {
 
     /// The path of a request's file in its repository, for handing to an agent.
     public func reviewPath(_ request: ReviewRequest, file: String? = nil) -> String {
-        file.map { "\(request.folder)/\($0)" } ?? request.folder
+        guard let file else { return request.folder }
+        // Joined and tidied (`./`, `..`) so the same path is what the host and an agent see.
+        return request.assetPath(file) ?? "\(request.folder)/\(file)"
     }
 
     /// The link to a request's folder or one of its files: the host's page for it, or the
@@ -412,27 +495,48 @@ extension AppModel {
         (reviewSource(for: request) as? any WebLinkingSource)?.webURL(forPath: reviewPath(request, file: file))
     }
 
+    /// The link to one of a request's files, resolved: a file in the bucket links to the bucket's
+    /// address and not to the host's page, which only has the pointer.
+    public func reviewFileLink(_ request: ReviewRequest, file: String) async -> URL? {
+        guard let source = reviewSource(for: request) else { return nil }
+        let path = reviewPath(request, file: file)
+        if let resolving = source as? any ResolvingWebLinkingSource { return await resolving.resolvedWebURL(forPath: path) }
+        return (source as? any WebLinkingSource)?.webURL(forPath: path)
+    }
+
     /// Comment on an item with a marked-up copy of it: the image is written next to the
     /// request (`annotations/`), and the comment points at it so the agent can open it.
     public func annotate(_ request: ReviewRequest, item: ReviewItem, image: Data, fileExtension: String, text: String) async {
-        guard let source = reviewSource(for: request) else { return }
-        let stamp = Review.timestamp(Date()).filter { $0.isNumber }
-        let safeID = String(item.id.map { $0.isLetter || $0.isNumber || "-_".contains($0) ? $0 : "-" })
-        let file = "annotations/\(safeID)-\(stamp).\(fileExtension)"
-        guard let path = request.assetPath(file) else { return }
+        guard let file = await writeReviewAnnotation(request, subjectID: item.id, image: image,
+                                                      fileExtension: fileExtension, id: UUID()) else { return }
+        let body = Self.trimmed(text)
+        let by = reviewerID(for: request)
+        await rewriteReview(request, [.comment(item: item.id, by: by, text: body.isEmpty ? "See the marked-up image." : body,
+                                               image: file, at: ReviewEdit.now())])
+    }
+
+    func writeReviewAnnotation(_ request: ReviewRequest, subjectID: String, image: Data,
+                                       fileExtension: String, id: UUID) async -> String? {
+        guard let source = reviewSource(for: request) else {
+            errorMessage = "The review source is unavailable."
+            return nil
+        }
+        let safeID = String(subjectID.prefix(80).map { $0.isLetter || $0.isNumber || "-_".contains($0) ? $0 : "-" })
+        let file = "annotations/\(safeID)-\(id.uuidString.lowercased()).\(fileExtension)"
+        guard let path = request.assetPath(file) else {
+            errorMessage = "The markup could not be attached to this review."
+            return nil
+        }
         isSaving = true
         errorMessage = nil
+        defer { isSaving = false }
         do {
-            try await source.writeData(path: path, data: image, message: "Annotate \(item.id) in review \(request.id)")
+            try await source.writeData(path: path, data: image, message: "Annotate \(subjectID) in review \(request.id)")
+            return file
         } catch {
             errorMessage = error.localizedDescription
-            isSaving = false
-            return
+            return nil
         }
-        isSaving = false
-        let by = reviewerID(for: request)
-        let body = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "See the marked-up image." : text
-        await rewriteReview(request, [.comment(item: item.id, by: by, text: Self.trimmed(body), image: file, at: ReviewEdit.now())])
     }
 
     /// Read-modify-write a `review.md`, only touching reviewer fields. On sources that
@@ -478,6 +582,7 @@ extension AppModel {
             errorMessage = error.localizedDescription
         }
         isSaving = false
+        let wasWaiting = pendingReviewTotal > 0
         await reloadReview(request)
         // The decision that settles a request (or an entry) runs its actions.
         if let written, edits.contains(where: \.isDecision) {
@@ -487,10 +592,13 @@ extension AppModel {
             before.sourceHint = request.sourceHint
             after.sourceHint = request.sourceHint
             await runReviewActions(request, before: before, after: after)
+            if wasWaiting, after.summary.pending == 0, pendingReviewTotal == 0 {
+                reviewInboxCompletion += 1
+            }
         }
     }
 
-    private static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func reloadReview(_ request: ReviewRequest) async {
         guard let source = reviewSource(for: request), let text = try? await source.readText(request.path) else { return }

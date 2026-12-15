@@ -16,20 +16,26 @@ struct ReviewsScreen: View {
     @Environment(AppModel.self) private var model
     @State private var selected: ReviewRef?
     @State private var showDecided = false
+    /// Boards whose decided requests are all listed, not just the newest few ("Show all").
+    @State private var allDecidedBoards: Set<String> = []
     /// The message sheet a request's menu opens: Changes on every waiting file (which needs
     /// a message) or a comment on every file.
     @State private var commentSheet: ReviewCommentRequest?
     /// The request about to be removed, once confirmed.
     @State private var removing: ReviewRequest?
+    /// One file at a time, large, moving on after each answer (GITKITTIE-197). Remembered.
+    @AppStorage("reviewsBigView") private var bigView = false
 
-    private var listed: [BoardReviews] {
+    /// The boards with what each lists, and how many decided requests its "Show all" adds.
+    private var listed: [(board: BoardReviews, hiddenDecided: Int)] {
         model.reviewInbox.compactMap { board in
             var board = board
             // For me: requests for you and for everyone; Everyone: others' too (read-only).
-            board.requests = model.shownReviews(board.requests)
             // A request stays listed while it is open here, also once it is fully decided.
-            if !showDecided { board.requests = board.requests.filter { $0.summary.pending > 0 || $0.ref == selected } }
-            return board.requests.isEmpty ? nil : board
+            let slice = AppModel.reviewListSlice(model.shownReviews(board.requests), showDecided: showDecided,
+                                                 showAll: allDecidedBoards.contains(board.id), keep: selected)
+            board.requests = slice.requests
+            return board.requests.isEmpty ? nil : (board, slice.hiddenDecided)
         }
     }
 
@@ -58,9 +64,17 @@ struct ReviewsScreen: View {
             Divider()
             detail.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        // The open board's shade, as behind its tasks (GITKITTIE-197).
+        .background(BoardThemeBackdrop())
         .navigationTitle("Reviews")
         .navigationSubtitle(subtitle)
         .toolbar {
+            ToolbarItem {
+                Toggle(isOn: $bigView) { Label("Big View", systemImage: "rectangle.expand.vertical") }
+                    .keyboardShortcut("b", modifiers: [.command, .option])
+                    .help(bigView ? "Back to the list of files (⌥⌘B)" : "One file at a time, large: approve and go on to the next (⌥⌘B)")
+                    .accessibilityIdentifier("reviewsBigView")
+            }
             ToolbarItem {
                 Button { Task { await model.loadReviewInbox() } } label: { Label("Reload", systemImage: "arrow.clockwise") }
                     .disabled(model.isLoadingReviewInbox)
@@ -156,6 +170,8 @@ struct ReviewsScreen: View {
 
     private var list: some View {
         VStack(spacing: 0) {
+            refreshBar
+            Divider()
             List(selection: $selected) {
                 // "Which one are you?", once per board your sign-in matches nobody on.
                 ForEach(model.boardsAskingWhoYouAre) { board in
@@ -163,11 +179,23 @@ struct ReviewsScreen: View {
                         .listRowSeparator(.hidden)
                         .selectionDisabled()
                 }
-                ForEach(listed) { board in
+                ForEach(listed, id: \.board.id) { entry in
+                    let board = entry.board
                     Section {
                         ForEach(board.requests) { request in
                             ReviewRequestRow(request: request).tag(request.ref)
                                 .contextMenu { requestMenu(request) }
+                        }
+                        if entry.hiddenDecided > 0 {
+                            Button("Show All Decided (\(entry.hiddenDecided) more)") { allDecidedBoards.insert(board.id) }
+                                .buttonStyle(.link).font(.callout)
+                                .selectionDisabled()
+                                .accessibilityIdentifier("reviewShowAllDecided")
+                        } else if showDecided, allDecidedBoards.contains(board.id),
+                                  board.requests.filter({ $0.summary.pending == 0 }).count > AppModel.decidedShownPerBoard {
+                            Button("Show Fewer") { allDecidedBoards.remove(board.id) }
+                                .buttonStyle(.link).font(.callout)
+                                .selectionDisabled()
                         }
                     } header: {
                         VStack(alignment: .leading, spacing: 1) {
@@ -178,9 +206,11 @@ struct ReviewsScreen: View {
                                 Spacer()
                                 if board.pending > 0 { Text("\(board.pending)").monospacedDigit().foregroundStyle(.secondary) }
                             }
-                            Text("Reviewing as \(model.reviewingAs(boardKey: board.id))")
-                                .font(.caption2).foregroundStyle(.secondary)
-                                .accessibilityIdentifier("reviewingAs")
+                            if !model.reviewingAs(boardKey: board.id).isEmpty {
+                                Text("Reviewing as \(model.reviewingAs(boardKey: board.id))")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("reviewingAs")
+                            }
                         }
                     }
                 }
@@ -188,17 +218,14 @@ struct ReviewsScreen: View {
             .listStyle(.inset)
             .scrollContentBackground(.hidden)
             .overlay {
-                if listed.isEmpty {
-                    if model.isLoadingReviewInbox {
-                        ProgressView("Looking for reviews")
-                    } else {
-                        ContentUnavailableView(
-                            model.hasReviews ? (model.reviewAssignmentFilter == .forMe ? "Nothing is waiting for you" : "Nothing is waiting") : "No review requests",
-                            systemImage: model.hasReviews ? "checkmark.seal.fill" : "checkmark.seal",
-                            description: Text(model.hasReviews
-                                              ? "Every request on your boards is decided."
-                                              : "Agents haven't asked for a review on any of your boards."))
-                    }
+                // The detail pane carries the loader and the all-clear screen; the list only says
+                // what it shows, once, so the same message is not on both sides.
+                if listed.isEmpty, model.hasLoadedReviewInbox {
+                    Text(model.hasReviews
+                         ? (model.reviewAssignmentFilter == .forMe ? "Nothing waiting for you" : "Nothing waiting")
+                         : "No review requests")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
             Divider()
@@ -209,16 +236,60 @@ struct ReviewsScreen: View {
         }
     }
 
+    /// Refresh at the top of the list, with when it last looked (GITKITTIE-196): the window
+    /// toolbar's Reload can end up in its overflow menu.
+    private var refreshBar: some View {
+        HStack(spacing: 8) {
+            Group {
+                if model.isLoadingReviewInbox {
+                    Text("Checking for new reviews…")
+                } else if let checked = model.reviewInboxCheckedAt {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text("Checked \(AppModel.checkedTime(checked, now: context.date))")
+                    }
+                } else {
+                    Text("Not checked yet")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Spacer()
+            if model.isLoadingReviewInbox {
+                ProgressView().controlSize(.small)
+            } else {
+                Button { Task { await model.loadReviewInbox() } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Look for new review requests (⌘R)")
+                .accessibilityLabel("Refresh reviews")
+                .accessibilityIdentifier("reviewsRefresh")
+            }
+        }
+        .frame(height: 22)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
     @ViewBuilder private var detail: some View {
-        if let selected, model.reviewRequest(selected) != nil {
+        if let selected, model.reviewRequest(selected) != nil, bigView {
+            ReviewBigView(ref: selected, nextRequest: nextWaiting.map { next in { self.selected = next } },
+                          close: { bigView = false })
+                .id(selected)
+        } else if let selected, model.reviewRequest(selected) != nil {
             ReviewDetailView(ref: selected, next: nextWaiting.map { next in { self.selected = next } })
                 .id(selected)
-        } else {
+        } else if !model.hasLoadedReviewInbox {
+            // Not read yet: never claim there is nothing before looking.
+            ReviewsLoadingView()
+                .transition(.opacity)
+        } else if model.pendingReviewTotal > 0 {
             VStack(spacing: 10) {
-                Image(systemName: "checkmark.seal").font(.system(size: 44)).foregroundStyle(.tertiary)
-                Text(model.pendingReviewTotal > 0 ? "Choose a request" : "Nothing is waiting for you").font(.title3.weight(.semibold))
+                Image(systemName: "hand.point.left").font(.system(size: 40)).foregroundStyle(.tertiary)
+                Text("Choose a request").font(.title3.weight(.semibold))
                 if let error = model.errorMessage { Text(error).foregroundStyle(.red).font(.callout) }
             }
+        } else {
+            ReviewsAllClearView(hasReviews: model.hasReviews, problem: model.errorMessage)
+                .transition(.opacity)
         }
     }
 }
@@ -229,6 +300,8 @@ private struct ReviewRequestRow: View {
 
     var body: some View {
         let s = request.summary
+        let notSent = model.heldCount(request)
+        let waiting = model.waitingCount(request)
         let forLabel = model.reviewForLabel(request)
         let due = request.dueLabel()
         VStack(alignment: .leading, spacing: 3) {
@@ -239,17 +312,32 @@ private struct ReviewRequestRow: View {
                     Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
                         .help("This request's review.md can't be read")
                 } else if s.pending > 0 {
-                    Text("\(s.pending)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.2), in: Capsule())
-                        .foregroundStyle(.orange)
-                        .help("\(s.waitingDescription) waiting for you")
+                    if notSent > 0 {
+                        Label("\(notSent)", systemImage: ReviewHeldStyle.symbol)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(ReviewHeldStyle.color.opacity(0.15), in: Capsule())
+                            .overlay(Capsule().strokeBorder(ReviewHeldStyle.color, style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+                            .foregroundStyle(ReviewHeldStyle.color)
+                            .help(ReviewHeldStyle.countLine(notSent))
+                    }
+                    if waiting > 0 {
+                        Text("\(waiting)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.2), in: Capsule())
+                            .foregroundStyle(.orange)
+                            .help("\(s.waitingDescription) waiting for you")
+                    }
                 } else {
                     Image(systemName: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
                 }
             }
             Text(summaryLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if notSent > 0 {
+                Label(ReviewHeldStyle.countLine(notSent), systemImage: ReviewHeldStyle.symbol)
+                    .font(.caption.weight(.semibold)).foregroundStyle(ReviewHeldStyle.color)
+            }
             if forLabel != nil || due != nil || request.isLaterRound {
                 HStack(spacing: 6) {
                     if let forLabel { ReviewForChip(text: forLabel, others: model.isReadOnly(request)) }
@@ -291,9 +379,7 @@ private struct ReviewDetailView: View {
     /// Which entries show: what waits, what is answered, or everything. Remembered between
     /// requests and launches.
     @AppStorage("reviewsFilter") private var filter: ReviewFilter = .waiting
-    /// What the filter hides, fixed when the request opens (or the filter changes), so a
-    /// file you just decided stays where it is instead of vanishing under the pointer.
-    @State private var hidden: (items: Set<String>, questions: Set<String>, checks: Set<String>) = ([], [], [])
+    @State private var visibility: ReviewVisibility?
     /// Files chosen to act on at once: ⌘A, the checkbox, or a click with ⌘ or ⇧.
     @State private var selection: Set<String> = []
     /// Where a ⇧-click range starts: the file last clicked without ⇧.
@@ -306,16 +392,19 @@ private struct ReviewDetailView: View {
     /// The entry last worked on or jumped to: "Next Waiting" goes on from there.
     @State private var current: String?
     @State private var notesExpanded = false
+    /// Every comment in the request, in a sheet.
+    @State private var showsComments = false
 
     var body: some View {
         if let request = model.reviewRequest(ref) {
+            let shown = (visibility ?? ReviewVisibility(request: request, filter: filter)).visibleIDs
             let groups = request.groups.compactMap { group -> ReviewGroup? in
-                var shown = group
-                shown.items = group.items.filter { !hidden.items.contains($0.id) }
-                return shown.items.isEmpty ? nil : shown
+                var filtered = group
+                filtered.items = group.items.filter { shown.contains("item:\($0.id)") }
+                return filtered.items.isEmpty ? nil : filtered
             }
-            let questions = request.questions.filter { !hidden.questions.contains($0.id) }
-            let checks = request.checks.filter { !hidden.checks.contains($0.id) }
+            let questions = request.questions.filter { shown.contains("question:\($0.id)") }
+            let checks = request.checks.filter { shown.contains("check:\($0.id)") }
             let readOnly = model.isReadOnly(request)
             let visible = groups.flatMap(visibleItems)
             let shownIDs = readOnly ? [] : visible.map(\.id)
@@ -325,7 +414,11 @@ private struct ReviewDetailView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        header(request).padding(.bottom, 18)
+                        header(request).padding(.bottom, 14)
+                        // A comment on the request as a whole: said once, not on each file.
+                        ReviewRequestCommentBox(request: request)
+                            .frame(maxWidth: 680, alignment: .leading)
+                            .padding(.bottom, 18)
                         if let notice = model.readOnlyNotice(request) {
                             ReviewReadOnlyNotice(text: notice).frame(maxWidth: 680).padding(.bottom, 18)
                         }
@@ -376,20 +469,47 @@ private struct ReviewDetailView: View {
                         }
                     }
                     .padding(24)
+                    // Room for the floating Send Answer button under the last item.
+                    .padding(.bottom, model.heldCount(request) > 0 ? 70 : 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .reviewImages(model: model, request: request)
+                .sheet(isPresented: $showsComments) {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("Comments").font(.headline)
+                            Spacer()
+                            Button("Done") { showsComments = false }.keyboardShortcut(.defaultAction)
+                        }
+                        .padding([.horizontal, .top]).padding(.bottom, 8)
+                        ReviewAllComments(ref: ref) { subject in
+                            showsComments = false
+                            reveal(subject, proxy: proxy)
+                        }
+                    }
+                    .frame(minWidth: 520, minHeight: 440)
+                    .environment(model)
+                }
                 .toolbar {
                     ToolbarItem {
+                        let count = request.commentCount
+                        Button { showsComments = true } label: {
+                            Label(count == 0 ? "Comments" : "Comments (\(count))", systemImage: "text.bubble")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .help("Every comment in this request, on the request and on its files, also the answered ones")
+                        .accessibilityIdentifier("reviewAllCommentsButton")
+                    }
+                    ToolbarItem {
                         Button {
-                            jumpToNextWaiting(entries, proxy: proxy)
+                            jumpToNextWaiting(request, entries, proxy: proxy)
                         } label: {
-                            let waiting = entries.filter(\.isWaiting).count
+                            let waiting = entries.filter { model.markState(request, $0) == .waiting }.count
                             Label(waiting == 0 ? "Next Waiting" : "Next Waiting (\(waiting))", systemImage: "arrow.down.to.line")
                         }
                             .labelStyle(.titleAndIcon)
                             .keyboardShortcut("j", modifiers: .command)
-                            .disabled(!entries.contains(where: \.isWaiting))
+                            .disabled(!entries.contains { model.markState(request, $0) == .waiting })
                             .help("Scroll to the next file, check or question that waits for you (⌘J)")
                             .accessibilityIdentifier("reviewNextWaitingEntry")
                     }
@@ -410,6 +530,8 @@ private struct ReviewDetailView: View {
                     ReviewActionBannerView()
                     ReviewErrorBanner()
                     if !selection.isEmpty { selectionBar(request) }
+                    // The shared Send Answer button: floats at the bottom while the request scrolls.
+                    ReviewSendAnswersBar(request: request, showsError: false)
                 }
                 .animation(.easeInOut(duration: 0.2), value: model.reviewActionReport?.id)
             }
@@ -427,11 +549,11 @@ private struct ReviewDetailView: View {
             .sheet(item: $selectionSheet) { ReviewCommentSheet(request: $0) }
             .onAppear {
                 notesExpanded = notes.count <= preview
-                hide(request)
             }
+            .onChange(of: request, initial: true) { _, updated in updateVisibility(for: updated) }
             .onChange(of: filter) { _, _ in
                 foldedAnswers.removeAll()
-                hide(request)
+                updateVisibility(for: request)
             }
         }
     }
@@ -441,11 +563,19 @@ private struct ReviewDetailView: View {
         return group.items.filter { $0.status == .pending || !folded.contains($0.id) }
     }
 
+    private func updateVisibility(for request: ReviewRequest) {
+        let updated = ReviewVisibility(request: request, filter: filter, previous: visibility)
+        visibility = updated
+        selection = selection.filter { updated.visibleIDs.contains("item:\($0)") }
+        if let anchor, !selection.contains(anchor) { self.anchor = nil }
+    }
+
     /// A group's name, how many of its files wait (over the whole request, not only what is
     /// on show) as a tag in the accent, and a way to fold its answered files away.
     private func groupHeader(_ request: ReviewRequest, group: ReviewGroup, name: String, folded: Bool, answeredHere: Int) -> some View {
         let members = request.items.filter { $0.group == name }
-        let waiting = members.filter { $0.status == .pending }.count
+        let waiting = members.filter { model.markState(request, .item($0)) == .waiting }.count
+        let notSent = members.filter { model.markState(request, .item($0)) == .held }.count
         return HStack(spacing: 8) {
             Text(name.capitalized).font(.headline)
             if group.pickOne { Text("Pick one").font(.caption).foregroundStyle(.secondary) }
@@ -454,6 +584,13 @@ private struct ReviewDetailView: View {
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(Theme.accentFill, in: Capsule()).foregroundStyle(.white)
                 Text("of \(members.count)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                if notSent > 0 {
+                    Label(ReviewHeldStyle.countLine(notSent), systemImage: ReviewHeldStyle.symbol)
+                        .font(.caption.weight(.semibold)).foregroundStyle(ReviewHeldStyle.color)
+                }
+            } else if notSent > 0 {
+                Label("All \(members.count) answered · \(notSent) not sent", systemImage: ReviewHeldStyle.symbol)
+                    .font(.caption.weight(.semibold)).foregroundStyle(ReviewHeldStyle.color)
             } else {
                 Label("All \(members.count) answered", systemImage: "checkmark.circle.fill")
                     .font(.caption).foregroundStyle(.green)
@@ -473,15 +610,22 @@ private struct ReviewDetailView: View {
         }
     }
 
-    private func hide(_ request: ReviewRequest) {
-        hidden = request.hiddenIDs(for: filter)
-        // A file that is no longer on show is no longer chosen.
-        selection.subtract(hidden.items)
+    /// Show what a comment is on: everything is shown (an answered file may be filtered out),
+    /// then the list scrolls to it.
+    private func reveal(_ subject: ReviewCommentThread.Subject, proxy: ScrollViewProxy) {
+        guard let id = subject.entryID else { return }
+        filter = .all
+        current = id
+        Task { @MainActor in
+            // After the list has laid out what the filter now shows.
+            try? await Task.sleep(for: .milliseconds(200))
+            withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(id, anchor: .top) }
+        }
     }
 
     /// Scroll to the next entry that waits, after the one last worked on.
-    private func jumpToNextWaiting(_ entries: [ReviewEntry], proxy: ScrollViewProxy) {
-        guard let next = ReviewEntry.nextWaiting(after: current, in: entries) else { return }
+    private func jumpToNextWaiting(_ request: ReviewRequest, _ entries: [ReviewEntry], proxy: ScrollViewProxy) {
+        guard let next = model.nextWaiting(request, after: current, in: entries) else { return }
         current = next.id
         withAnimation(.easeInOut(duration: 0.25)) {
             proxy.scrollTo(next.id, anchor: .top)
@@ -550,7 +694,14 @@ private struct ReviewDetailView: View {
     }
 
     private func decideSelection(_ request: ReviewRequest, _ ids: Set<String>, _ status: ReviewStatus) {
-        Task { await model.decide(request, itemIDs: ids, status: status) }
+        // A comment typed on one of the files goes with the decision (on that file only).
+        let drafts = ReviewDraftNotes.shared
+        let typed = drafts.single(request: request, in: ids)
+        Task {
+            let written = await model.decide(request, itemIDs: ids, status: status, comment: typed?.text,
+                                             commentOn: typed.map { [$0.id] })
+            if written, let typed { drafts.clear(request: request, id: typed.id) }
+        }
     }
 
     /// One message for every selected file: asking for changes (it needs one) or a comment.
@@ -573,6 +724,9 @@ private struct ReviewDetailView: View {
     private func header(_ request: ReviewRequest) -> some View {
         let s = request.summary
         let answered = s.total - s.pending
+        // Answers chosen and not sent are their own part of the bar, not "waiting".
+        let notSent = model.heldWaitingCount(request)
+        let waiting = s.pending - notSent
         return VStack(alignment: .leading, spacing: 8) {
             Text(MarkdownPage.inline(request.question ?? request.title)).font(.title2.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
@@ -593,13 +747,21 @@ private struct ReviewDetailView: View {
             }
             if s.total > 0 {
                 HStack(spacing: 10) {
-                    ProgressView(value: Double(answered), total: Double(s.total))
+                    ReviewSplitBar(total: s.total, sent: answered, notSent: notSent,
+                                   sentColor: s.pending == 0 ? .green : .accentColor)
                         .frame(maxWidth: 220)
-                        .tint(s.pending == 0 ? .green : .accentColor)
-                    Text(s.pending == 0 ? "All \(s.total) answered" : "\(s.pending) waiting · \(answered) of \(s.total) answered")
+                    Text(s.pending == 0 ? "All \(s.total) answered"
+                         : (waiting == 0 ? "All answered · \(notSent) not sent yet"
+                            : "\(waiting) waiting · \(answered) of \(s.total) answered"))
                         .font(.callout.weight(.medium)).monospacedDigit()
-                        .foregroundStyle(s.pending == 0 ? Color.green : Color.primary)
+                        .foregroundStyle(s.pending == 0 ? Color.green : (waiting == 0 ? ReviewHeldStyle.color : Color.primary))
                         .accessibilityIdentifier("reviewAnsweredCount")
+                    if notSent > 0, waiting > 0 {
+                        Label(ReviewHeldStyle.countLine(notSent), systemImage: ReviewHeldStyle.symbol)
+                            .font(.callout.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle(ReviewHeldStyle.color)
+                            .accessibilityIdentifier("reviewNotSentCount")
+                    }
                 }
                 .padding(.top, 4)
             }
@@ -662,10 +824,12 @@ private struct ReviewQuestionRow: View {
     let worked: () -> Void
 
     var body: some View {
-        ReviewQuestionView(question: question, isSaving: model.isSaving) { choices, other, comment in
+        ReviewQuestionView(request: request, question: question, isSaving: model.isSaving,
+                           onAnswer: { choices, other, comment in
             worked()
-            return await model.answer(request, question: question, choices: choices, other: other, comment: comment)
-        }
+            return await model.submitAnswer(request, question: question, choices: choices, other: other, comment: comment)
+        }, holds: request.holdsAnswers, held: model.held(request).answers[question.id],
+           onClearHeld: { model.clearHeld(request, questionID: question.id) })
         // Someone else's request: answers are theirs to give.
         .disabled(model.isReadOnly(request))
     }
@@ -700,21 +864,66 @@ private struct ReviewItemView: View {
     @State private var writing = false
     /// The message sheet Changes opens: asking for changes needs one.
     @State private var changeSheet: ReviewCommentRequest?
+    @State private var showsImageFeedback = false
+    /// A decided picture shows small; opened here it shows large again until it is waiting again.
+    @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composing: Bool
 
     private var readOnly: Bool { model.isReadOnly(request) }
+    /// The decision as the reviewer sees it: the one chosen and not sent yet, when there is one.
+    private var shown: ReviewStatus { model.shownStatus(request, item) }
+    private var isHeld: Bool { model.isHeld(request, item) }
+    /// A picture with an answer, sent or chosen and not sent, shows small.
+    private var decidedPicture: Bool { item.kind == .image && shown != .pending }
+    private var collapsed: Bool { decidedPicture && !expanded }
+
+    /// A decided picture in one row: a thumbnail, its id and file, and what was decided.
+    private var compactRow: some View {
+        Button {
+            expanded = true
+        } label: {
+            HStack(spacing: 12) {
+                ReviewImage(request: request, file: item.file, maxPixel: 200)
+                    .frame(width: 64, height: 64)
+                    .background(Theme.panel, in: RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.id).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .layoutPriority(1)
+                    Text(item.file).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                StatusChip(status: shown, held: isHeld)
+                Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 64)
+
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(item.id), \(shown.title)\(isHeld ? ", not sent" : ""). Show picture")
+        .accessibilityIdentifier("reviewCompactPicture")
+        .help("Show the picture")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AssetView(request: request, item: item)
+            if collapsed {
+                compactRow
+                // What was said about it stays in sight when the picture is folded small.
+                ReviewItemComments(request: request, item: item, compact: true)
+            } else {
+            AssetView(request: request, item: item, markUp: readOnly ? nil : openImageFeedback)
                 .frame(maxWidth: .infinity)
-                .frame(height: 300)
+                // A text file is read and edited in place (ReviewDocumentView), so it gets room.
+                .frame(height: item.kind == .other && ReviewDocument.isText(item.file) ? 560 : 300)
                 .background(Theme.panel, in: RoundedRectangle(cornerRadius: 12))
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 // Answered files step back, so the ones that wait stand out in a long request.
-                .opacity(item.status == .pending || isSelected ? 1 : 0.55)
+                .opacity(shown == .pending || isSelected ? 1 : 0.55)
                 .overlay(alignment: .topLeading) {
-                    if item.status == .pending {
+                    if shown == .pending {
                         Label("Waiting", systemImage: "circle.dashed")
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 8).padding(.vertical, 4)
@@ -738,11 +947,18 @@ private struct ReviewItemView: View {
                 .accessibilityLabel("Select \(item.id)")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.id).font(.subheadline.weight(.semibold))
+                    Text(item.id).font(.subheadline.weight(.semibold)).layoutPriority(1)
                     Text(item.file).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
-                StatusChip(status: item.status)
+                if decidedPicture {
+                    Button("Show Less", systemImage: "chevron.up") { expanded = false }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("reviewCollapsePicture")
+                        .help("Show the picture small")
+                }
+                StatusChip(status: shown, held: isHeld)
             }
             if let revises = item.revises {
                 Label("Redo of \(revises)", systemImage: "arrow.triangle.2.circlepath").font(.caption).foregroundStyle(.secondary)
@@ -761,21 +977,18 @@ private struct ReviewItemView: View {
                 Label("Shipped to \(shipped)", systemImage: "shippingbox").font(.caption).foregroundStyle(.secondary)
             }
 
-            ReviewDecisionButtons(request: request, item: item, group: group, decided: { _ in worked() },
-                                  askChanges: askChanges, comment: openComment)
+            // What was said about it, above the buttons: found again at once when the request is reopened.
+            ReviewItemComments(request: request, item: item)
 
-            ForEach(Array(item.comments.enumerated()), id: \.offset) { _, comment in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(comment.by) · \(ReviewFormat.relative(comment.at))").font(.caption).foregroundStyle(.secondary)
-                    Text(comment.text).font(.callout).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            ReviewDecisionButtons(request: request, item: item, group: group, note: draft,
+                                  decided: { _ in worked() }, sent: clearDraft,
+                                  askChanges: askChanges, comment: openComment)
 
             // The comment field is made when it is wanted (Comment, or Changes): a text field
             // in every card is what made scrolling a long request stall.
             if writing {
                 HStack(alignment: .bottom, spacing: 8) {
+                    WritingTools(text: $draft, identifier: "reviewInlineComment", context: .reviewFeedback)
                     TextField("Comment", text: $draft, axis: .vertical)
                         .lineLimit(1...5)
                         .textFieldStyle(.roundedBorder)
@@ -787,7 +1000,18 @@ private struct ReviewItemView: View {
                     ReviewSendButton(isEmpty: draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, send: send)
                 }
             }
+            }
         }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: collapsed)
+        .onChange(of: draft) { _, text in
+            let draftBinding = $draft, writingBinding = $writing
+            ReviewDraftNotes.shared.set(text, request: request, item: item) {
+                draftBinding.wrappedValue = ""
+                writingBinding.wrappedValue = false
+            }
+        }
+        .onDisappear { ReviewDraftNotes.shared.forget(request: request, item: item) }
+        .onChange(of: shown) { _, status in if status == .pending { expanded = false } }
         .padding(12)
         // Selected: a tinted fill. Otherwise the card takes a faint tint of its decision, so
         // what is answered reads apart from what still waits at a glance.
@@ -814,29 +1038,59 @@ private struct ReviewItemView: View {
             ReviewLinkButtons(request: request, file: item.file)
         }
         .sheet(item: $changeSheet) { ReviewCommentSheet(request: $0) }
+        .reviewImageWindow(isPresented: $showsImageFeedback, title: "Mark Up") {
+            ReviewImageFeedback(request: request, item: item, didSend: worked)
+        }
     }
 
     private var background: AnyShapeStyle {
         if isSelected { return AnyShapeStyle(Color.accentColor.opacity(0.22)) }
-        if item.status == .pending { return AnyShapeStyle(Theme.card) }
-        return AnyShapeStyle(StatusChip.color(item.status).opacity(0.07))
+        if shown == .pending { return AnyShapeStyle(Theme.card) }
+        if isHeld { return AnyShapeStyle(ReviewHeldStyle.color.opacity(0.08)) }
+        return AnyShapeStyle(StatusChip.color(shown).opacity(0.07))
     }
+
+    private func openImageFeedback() { showsImageFeedback = true }
 
     /// Changes says what to change: the message sheet first, then the decision with it.
     private func askChanges() {
         let request = request, item = item
+        // A comment already typed says what to change: it goes as it is, a picture included
+        // (the markup window is for drawing; it is not a second click to confirm).
+        if item.kind == .image, typedNote == nil {
+            openImageFeedback()
+            return
+        }
+        if let note = typedNote {
+            worked()
+            Task { if await model.submitDecision(request, item: item, status: .changesRequested, comment: note) { clearDraft() } }
+            return
+        }
         changeSheet = ReviewCommentRequest(
             purpose: .changes(files: 1), subject: item.id,
             suggestions: request.commentSuggestions(excluding: item),
             send: { text in
                 worked()
-                Task { await model.decide(request, item: item, status: .changesRequested, comment: text) }
+                Task { await model.submitDecision(request, item: item, status: .changesRequested, comment: text) }
             })
+    }
+
+    /// The comment typed in this card's field and not sent, which any decision takes with it.
+    private var typedNote: String? {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    private func clearDraft() {
+        draft = ""
+        writing = false
+        ReviewDraftNotes.shared.forget(request: request, item: item)
     }
 
     private func decide(_ status: ReviewStatus) {
         worked()
-        Task { await model.decide(request, item: item, status: status) }
+        let note = typedNote
+        Task { if await model.submitDecision(request, item: item, status: status, comment: note) { clearDraft() } }
     }
 
     private func openComment() {
@@ -877,7 +1131,11 @@ private struct ReviewDecisionButtons: View {
     let request: ReviewRequest
     let item: ReviewItem
     let group: ReviewGroup
+    /// The comment typed and not sent: a decision sends it along.
+    let note: String
     let decided: (ReviewStatus) -> Void
+    /// The decision (with the comment) was written or chosen: the field can go.
+    let sent: () -> Void
     /// Changes opens the message sheet: it is never sent without one.
     let askChanges: () -> Void
     let comment: () -> Void
@@ -888,27 +1146,34 @@ private struct ReviewDecisionButtons: View {
                 if group.pickOne && group.items.count > 1 {
                     decisionButton("Pick This", "checkmark.circle.fill", .approved, tint: .green) { await pickThis() }
                 } else {
-                    decisionButton("Approve", "checkmark", .approved, tint: .green) {
-                        await model.decide(request, item: item, status: .approved)
-                    }
+                    decisionButton("Approve", "checkmark", .approved, tint: .green) { await submit(.approved) }
                 }
                 Button(action: askChanges) {
                     decisionLabel("Changes", "pencil", .changesRequested, tint: .orange)
                 }
                 .buttonStyle(.plain)
                 .help(blocked ?? "Ask for changes: say what to change")
-                decisionButton("Reject", "xmark", .rejected, tint: .red) {
-                    await model.decide(request, item: item, status: .rejected)
-                }
-                decisionButton("Acknowledge", "eye", .acknowledged, tint: .teal) {
-                    await model.decide(request, item: item, status: .acknowledged)
-                }
+                decisionButton("Reject", "xmark", .rejected, tint: .red) { await submit(.rejected) }
+                decisionButton("Acknowledge", "eye", .acknowledged, tint: .teal) { await submit(.acknowledged) }
             }
             .disabled(blocked != nil)
-            if item.status != .pending, blocked == nil {
+            if model.isHeld(request, item), blocked == nil {
+                Button {
+                    model.clearHeld(request, itemID: item.id)
+                    // Picking another option held this one's rejection too.
+                    for other in group.items where other.id != item.id && model.held(request).decisions[other.id]?.pick == true {
+                        model.clearHeld(request, itemID: other.id)
+                    }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward.circle").frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .help("Clear the chosen answer")
+                .accessibilityLabel("Clear chosen answer")
+            } else if item.status != .pending, blocked == nil {
                 Button {
                     decided(.pending)
-                    Task { await model.decide(request, item: item, status: .pending) }
+                    Task { await submit(.pending) }
                 } label: {
                     Image(systemName: "arrow.uturn.backward").frame(width: 28, height: 28)
                 }
@@ -927,14 +1192,20 @@ private struct ReviewDecisionButtons: View {
 
     private var blocked: String? { model.decisionBlockedReason(request) }
 
-    /// Approve this variant and reject the group's other pending variants.
+    /// Approve this variant and reject the group's other variants (chosen now, written when the
+    /// answers are sent).
     private func pickThis() async {
-        await model.decide(request, item: item, status: .approved)
-        for other in group.items where other.id != item.id && other.status == .pending {
-            if let fresh = model.reviewRequest(request.ref) {
-                await model.decide(fresh, item: other, status: .rejected)
-            }
-        }
+        if await model.submitPick(request, item: item, comment: typedNote) { sent() }
+    }
+
+    private var typedNote: String? {
+        let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    /// A decision with the comment typed and not sent; the draft stays when it fails.
+    private func submit(_ status: ReviewStatus) async {
+        if await model.submitDecision(request, item: item, status: status, comment: typedNote) { sent() }
     }
 
     private func decisionButton(
@@ -952,12 +1223,22 @@ private struct ReviewDecisionButtons: View {
     }
 
     private func decisionLabel(_ title: String, _ symbol: String, _ status: ReviewStatus, tint: Color) -> some View {
-        let selected = item.status == status
-        return Label(title, systemImage: symbol)
+        let selected = model.shownStatus(request, item) == status
+        let held = selected && model.isHeld(request, item)
+        // The words on one line, never broken mid-word ("Ap-prove"); the icon alone when they do not fit.
+        return ViewThatFits(in: .horizontal) {
+            Label(title, systemImage: symbol).fixedSize()
+            Image(systemName: symbol).fixedSize()
+        }
+            .accessibilityLabel(title)
             .font(.callout.weight(.medium))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 7)
             .background(tint.opacity(selected ? 0.24 : 0.09), in: RoundedRectangle(cornerRadius: 8))
+            // Chosen, not sent: a dashed outline.
+            .overlay {
+                if held { RoundedRectangle(cornerRadius: 8).strokeBorder(tint, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])) }
+            }
             .foregroundStyle(selected ? tint : .primary)
             .contentShape(Rectangle())
     }
@@ -965,13 +1246,26 @@ private struct ReviewDecisionButtons: View {
 
 private struct StatusChip: View {
     let status: ReviewStatus
+    /// Chosen and not sent yet: drawn dashed, and says so.
+    var held = false
 
     var body: some View {
-        Label(status == .pending ? "Waiting for you" : status.title, systemImage: Self.symbol(status))
+        let tint = held ? ReviewHeldStyle.color : Self.color(status)
+        // One line, never wrapped: the title beside it gives way first. When the full words do not
+        // fit it falls back to the status alone, then to the icon.
+        let symbol = held ? ReviewHeldStyle.symbol : Self.symbol(status)
+        let full = held ? ReviewHeldStyle.pillTitle(status) : (status == .pending ? "Waiting for you" : status.title)
+        ViewThatFits(in: .horizontal) {
+            Label(full, systemImage: symbol).fixedSize()
+            if held { Label(status.title, systemImage: symbol).fixedSize() }
+            Image(systemName: symbol).fixedSize()
+        }
+            .lineLimit(1)
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Self.color(status).opacity(status == .pending ? 0.16 : 0.15), in: Capsule())
-            .foregroundStyle(Self.color(status))
+            .background(tint.opacity(status == .pending ? 0.16 : 0.15), in: Capsule())
+            .overlay { if held { Capsule().strokeBorder(tint, style: StrokeStyle(lineWidth: 1, dash: [3, 2])) } }
+            .foregroundStyle(tint)
             .accessibilityIdentifier("reviewItemStatus")
     }
 
@@ -1004,13 +1298,16 @@ private struct AssetView: View {
     @Environment(AppModel.self) private var model
     let request: ReviewRequest
     let item: ReviewItem
+    let markUp: (() -> Void)?
     @State private var quickLook: URL?
+    @State private var pair: ReviewImagePair?
     @State private var isPreparing = false
 
     var body: some View {
         content
             .overlay { if isPreparing { ProgressView() } }
             .quickLookPreview($quickLook)
+            .reviewImagePair($pair, request: request)
     }
 
     @ViewBuilder private var content: some View {
@@ -1018,8 +1315,29 @@ private struct AssetView: View {
         case .image:
             ReviewImage(request: request, file: item.file, maxPixel: 1200)
                 .contentShape(Rectangle())
-                .onTapGesture { Task { await openQuickLook(item.file) } }
-                .help("Click to enlarge")
+                // Hold the mouse button: the original shows until release. Click: the picture opens
+                // as the drawing canvas with its decision bar (the Mark Up button still has its own window).
+                .reviewHoldCompare(request: request, item: item, maxPixel: 1200) {
+                    pair = ReviewImagePair(before: item.before, after: item.file,
+                                           afterLabel: item.before == nil ? item.id : "After", itemID: item.id)
+                }
+                .help(item.before != nil ? "Click to mark up, hold to see the original" : "Open image")
+                .overlay(alignment: .bottomTrailing) {
+                    HStack {
+                        if let before = item.before {
+                            Button("Compare", systemImage: "rectangle.split.2x1") {
+                                pair = ReviewImagePair(before: before, after: item.file, itemID: item.id)
+                            }
+                            .accessibilityIdentifier("openReviewComparison")
+                        }
+                        if let markUp {
+                            Button("Mark Up", systemImage: "pencil.tip", action: markUp)
+                                .accessibilityIdentifier("openReviewMarkup")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(10)
+                }
         case .model:
             ZStack(alignment: .bottomTrailing) {
                 if let preview = item.preview {
@@ -1034,9 +1352,13 @@ private struct AssetView: View {
         case .audio:
             AudioPlayerView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .video:
-            VideoAssetView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
+            VideoAssetView(key: "\(request.folder)/\(item.id)", title: request.title,
+                           fileName: (item.file as NSString).lastPathComponent,
+                           url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .animation:
             AnimationAssetView(request: request, item: item)
+        case .other where ReviewDocument.isText(item.file):
+            ReviewDocumentView(request: request, item: item)
         case .other:
             VStack(spacing: 12) {
                 Image(systemName: "doc").font(.system(size: 44)).foregroundStyle(.tertiary)
@@ -1103,21 +1425,85 @@ private struct AudioPlayerView: View {
     }
 }
 
+/// A video in a review: its first frame with a play button. Clicking it plays the video in its
+/// own window (ReviewVideoWindow), sized to the video, with speeds and Download.
 private struct VideoAssetView: View {
+    let key: String
+    let title: String
+    let fileName: String
     let url: URL?
     let fallback: () async -> URL?
-    @State private var player: AVPlayer?
+    @State private var source: URL?
+    @State private var poster: CGImage?
+    @State private var duration: Double?
+    @State private var failed = false
 
     var body: some View {
-        Group {
-            if let player { VideoPlayer(player: player) } else { ProgressView() }
+        ZStack {
+            Color.black.opacity(0.85)
+            if let poster {
+                Image(decorative: poster, scale: 1).resizable().scaledToFit()
+            }
+            if failed {
+                Label("The video could not be loaded.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.white.opacity(0.8))
+            } else if source == nil {
+                ProgressView().tint(.white)
+            } else {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 64))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .black.opacity(0.45))
+                    .shadow(radius: 6)
+            }
         }
-        .task {
-            let resolved: URL?
-            if let url { resolved = url } else { resolved = await fallback() }
-            if let resolved { player = AVPlayer(url: resolved) }
+        .overlay(alignment: .bottomTrailing) {
+            if let duration {
+                Text(Duration.seconds(duration).formatted(.time(pattern: duration >= 3600 ? .hourMinuteSecond : .minuteSecond)))
+                    .font(.caption.monospacedDigit())
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .foregroundStyle(.white)
+                    .padding(10)
+            }
         }
-        .onDisappear { player?.pause() }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture { play() }
+        .contextMenu {
+            Button("Play in Window", systemImage: "play.rectangle") { play() }
+            Button("Download Video…", systemImage: "arrow.down.circle") { download() }
+        }
+        .help("Click to play the video in a window")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Video \(fileName)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { play() }
+        .accessibilityIdentifier("reviewVideo")
+        .task(id: key) { await load() }
+    }
+
+    private func load() async {
+        let resolved: URL?
+        if let url { resolved = url } else { resolved = await fallback() }
+        guard let resolved else { failed = true; return }
+        source = resolved
+        let asset = AVURLAsset(url: resolved)
+        if let seconds = try? await asset.load(.duration).seconds, seconds.isFinite, seconds > 0 { duration = seconds }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1600, height: 1600)
+        poster = try? await generator.image(at: .zero).image
+    }
+
+    private func play() {
+        guard let source else { return }
+        ReviewVideoWindow.show(key: key, title: title, fileName: fileName, source: source, download: fallback)
+    }
+
+    private func download() {
+        guard let source else { return }
+        Task { _ = try? await ReviewVideoWindow.save(fileName: fileName, local: fallback, source: source) }
     }
 }
 
@@ -1188,15 +1574,29 @@ private struct ReviewLinkButtons: View {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    /// The link, for one file resolved first: a file in the bucket is not at the host's page for
+    /// its path, so the link is found when it is used and not when the menu is built.
+    private func link() async -> URL? {
+        guard let file else { return model.reviewLink(request) }
+        return await model.reviewFileLink(request, file: file)
+    }
+
+    private func missingLink() {
+        model.errorMessage = "This file has no web link: it is in storage without a public address."
+    }
+
     var body: some View {
-        let link = model.reviewLink(request, file: file)
+        let local = model.reviewLink(request, file: file)?.isFileURL == true
         Button(file == nil ? "Copy Link to Request" : "Copy Link to File", systemImage: "link") {
-            if let link { copy(link.isFileURL ? link.path : link.absoluteString) }
+            Task {
+                guard let link = await link() else { return missingLink() }
+                copy(link.isFileURL ? link.path : link.absoluteString)
+            }
         }
-        .disabled(link == nil)
         Button("Copy Path", systemImage: "doc.on.doc") { copy(model.reviewPath(request, file: file)) }
-        if let link {
-            Button(link.isFileURL ? "Show in Finder" : "Open in Browser", systemImage: link.isFileURL ? "folder" : "safari") {
+        Button(local ? "Show in Finder" : "Open in Browser", systemImage: local ? "folder" : "safari") {
+            Task {
+                guard let link = await link() else { return missingLink() }
                 if link.isFileURL { NSWorkspace.shared.activateFileViewerSelecting([link]) } else { NSWorkspace.shared.open(link) }
             }
         }

@@ -94,8 +94,8 @@ targets:
           - _gitkanban._tcp
         # The mic button next to a task's text (GITKITTIE-140). Recognition is on the phone when
         # the language supports it; nothing is recorded or kept.
-        NSSpeechRecognitionUsageDescription: Tasks turns what you say into the text of a task. Recognition happens on your iPhone when your language supports it.
-        NSMicrophoneUsageDescription: Tasks listens while you dictate a task. The audio is not recorded or kept.
+        NSSpeechRecognitionUsageDescription: Tasks turns what you say into draft text. Recognition happens on your iPhone when your language supports it.
+        NSMicrophoneUsageDescription: Tasks listens while you dictate text. The audio is not recorded or kept.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           # A browser check's page can be plain http:// on a tailnet (ReviewSpec § 3.5): web
@@ -136,6 +136,8 @@ targets:
       - path: ../../swift/TasksUI/BoardColor.swift
       # The screenshot markup editor, the same in the app and on the Mac.
       - path: ../../swift/TasksUI/ImageMarkupEditor.swift
+      - path: ../../swift/TasksUI/DictationButton.swift
+      - path: ../../swift/TasksUI/WritingTools.swift
     dependencies:
       - package: GitKanbanKit
         product: GitKanbanKit
@@ -200,6 +202,8 @@ targets:
       - path: Shared
       - path: ../../swift/TasksUI/BoardColor.swift
       - path: ../../swift/TasksUI/ImageMarkupEditor.swift
+      - path: ../../swift/TasksUI/DictationButton.swift
+      - path: ../../swift/TasksUI/WritingTools.swift
     dependencies:
       - package: GitKanbanKit
         product: GitKanbanKit
@@ -257,6 +261,41 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: true
+
+  # Snapshot harness (GKT-022, tools/snap): the app's real screens hosted in a window in the
+  # simulator over a fixture folder board, drawn to PNGs. The app's sources are built into the
+  # bundle (as the Mac's GitKanbanTests does), so no app is launched: no restore, no push
+  # registration, no network.
+  GitKanbanSnapshots:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: GitKanban
+        excludes:
+          - Info.plist
+          - GitKanban.entitlements
+      - path: Shared
+      - path: ../../swift/TasksUI
+      - path: ../../swift/GitKittieUI
+      - path: ../../swift/TasksSnapshots
+        excludes:
+          - Fixtures
+      - path: Snapshots
+    dependencies:
+      - package: GitKittieKit
+        product: AppStoreUpdates
+      - package: GitKanbanKit
+        product: GitKanbanKit
+      - package: git-pont
+        product: GitPontCore
+      - package: GitKittieKit
+        product: GitKittieKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkanban.snapshots
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: ""
+        BUNDLE_LOADER: ""
 
   GitKanbanUITests:
     type: bundle.ui-testing

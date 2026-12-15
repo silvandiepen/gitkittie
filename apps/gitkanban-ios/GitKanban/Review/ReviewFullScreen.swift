@@ -9,36 +9,61 @@ import UIKit
 // closes the viewer when not zoomed. Approve, Changes and Reject sit in the thumb zone; after a
 // decision the viewer goes on to the next file that waits, says what was done and offers Undo.
 
-/// What opens the viewer: the pages, fixed by the review screen, and the file tapped.
+/// What opens the viewer: the review screen's filter and the file tapped.
 struct ReviewFullScreenStart: Identifiable {
     let id = UUID()
-    let pager: ReviewPager
+    let filter: ReviewFilter
+    let visibility: ReviewVisibility
     let itemID: String
 }
 
 struct ReviewFullScreenView: View {
+    private struct ImageFeedback: Identifiable {
+        let request: ReviewRequest
+        let item: ReviewItem
+
+        var id: String { item.id }
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let ref: ReviewRef
-    let pager: ReviewPager
+    let filter: ReviewFilter
+    @State private var visibility: ReviewVisibility
     @State private var selection: String
     /// How far a swipe down has pulled the page towards closing, 0...1.
     @State private var pull: CGFloat = 0
     /// The bars over the picture are hidden (a single tap on the picture).
     @State private var chromeHidden = false
     @State private var commenting: ReviewCommentRequest?
+    @State private var markingUp: ImageFeedback?
+    @State private var comparison: ReviewImagePair?
     @State private var undo: ReviewUndo?
     @State private var undoTimer: Task<Void, Never>?
     @State private var finished = false
+    /// Opens the next waiting request when the reviewer taps "Next Review"; `nil` where there is no such way on.
+    private let onNextReview: ((ReviewRequest) -> Void)?
+    /// "Back to Reviews" / "Done" on the finished state.
+    private let onBack: () -> Void
 
-    init(ref: ReviewRef, start: ReviewFullScreenStart) {
+    init(ref: ReviewRef, start: ReviewFullScreenStart,
+         onNextReview: ((ReviewRequest) -> Void)? = nil, onBack: @escaping () -> Void = {}) {
+        self.onNextReview = onNextReview
+        self.onBack = onBack
         self.ref = ref
-        pager = start.pager
+        filter = start.filter
+        _visibility = State(initialValue: start.visibility)
         _selection = State(initialValue: start.itemID)
     }
 
     private var request: ReviewRequest? { model.reviewRequest(ref) }
+    private var pager: ReviewPager {
+        guard let request else { return ReviewPager(itemIDs: []) }
+        return ReviewPager(itemIDs: request.groups.flatMap(\.items).filter {
+            visibility.visibleIDs.contains("item:\($0.id)")
+        }.map(\.id))
+    }
 
     var body: some View {
         ZStack {
@@ -53,7 +78,12 @@ struct ReviewFullScreenView: View {
                             isNear: abs(index - position) <= 1,
                             onPull: { pull = $0 },
                             onDismiss: { dismiss() },
-                            onTap: { withAnimation(.easeInOut(duration: 0.2)) { chromeHidden.toggle() } }
+                            onTap: { withAnimation(.easeInOut(duration: 0.2)) { chromeHidden.toggle() } },
+                            onPlayingChange: { playing in
+                                // Only the page on screen hides the bars; stopping always brings them back.
+                                guard !playing || item.id == selection else { return }
+                                withAnimation(.easeInOut(duration: 0.2)) { chromeHidden = playing }
+                            }
                         )
                         .tag(item.id)
                     }
@@ -68,11 +98,47 @@ struct ReviewFullScreenView: View {
         .overlay(alignment: .bottom) {
             if let request, !chromeHidden { bottomBar(request).opacity(Double(1 - pull)) }
         }
+        .overlay {
+            // Everything answered and sent: the way on, as a tap (never a jump).
+            if finished, let onNextReview, let request, model.isReviewFinished(request) {
+                ZStack {
+                    Color.black.opacity(0.78).ignoresSafeArea()
+                    ReviewFinishedCard(title: String(MarkdownPage.inline(request.title).characters),
+                                       next: model.nextWaitingReview(after: ref),
+                                       onNext: onNextReview, onDone: onBack)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: finished)
         .statusBarHidden()
         .preferredColorScheme(.dark)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("reviewFullScreen")
         .sheet(item: $commenting) { request in ReviewCommentSheet(request: request) }
+        .fullScreenCover(item: $comparison) { pair in
+            if let request {
+                ReviewImageComparison(request: request, pair: pair) { status, before in
+                    // A decision made in the comparison goes on as one made here: Undo, then the next file.
+                    if let item = before.items.first(where: { $0.id == pair.itemID }) { didDecide(item, status, before: before) }
+                }
+            }
+        }
+        .onChange(of: request, initial: true) { _, updated in
+            guard let updated else { return }
+            visibility = ReviewVisibility(request: updated, filter: filter, previous: visibility)
+            if let next = pager.start(at: selection, in: updated) {
+                if selection != next { go(to: next) }
+            } else {
+                dismiss()
+            }
+            if pager.waitingCount(in: updated) > 0 { finished = false }
+        }
+        .fullScreenCover(item: $markingUp) { target in
+            ReviewImageFeedback(request: target.request, item: target.item) {
+                didDecide(target.item, .changesRequested, before: target.request)
+            }
+        }
         .onDisappear { undoTimer?.cancel() }
     }
 
@@ -81,7 +147,9 @@ struct ReviewFullScreenView: View {
     private func topBar(_ request: ReviewRequest) -> some View {
         let items = pager.items(in: request)
         let current = items.first { $0.id == selection }
-        let waiting = pager.waitingCount(in: request)
+        let states = items.map { model.markState(request, .item($0)) }
+        let waiting = states.filter { $0 == .waiting }.count
+        let notSent = states.filter { $0 == .held }.count
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 Button { dismiss() } label: {
@@ -100,13 +168,41 @@ struct ReviewFullScreenView: View {
                             .accessibilityIdentifier("fullScreenPosition")
                         Text("·")
                         Text(waiting == 0 ? "all answered" : "\(waiting) waiting").monospacedDigit()
+                        if notSent > 0 {
+                            Text("·")
+                            Label("\(notSent) not sent", systemImage: ReviewHeldStyle.symbol)
+                                .labelStyle(.titleAndIcon).monospacedDigit()
+                                .foregroundStyle(ReviewHeldStyle.color)
+                        }
                     }
                     .font(.caption).foregroundStyle(.white.opacity(0.75))
                 }
                 Spacer(minLength: 8)
-                if let current { FullScreenStatus(status: current.status) }
+                if let current {
+                    if let before = current.before {
+                        Button {
+                            comparison = ReviewImagePair(before: before, after: current.file, itemID: current.id)
+                        } label: {
+                            Image(systemName: "rectangle.split.2x1")
+                                .frame(width: 40, height: 40)
+                                .background(.white.opacity(0.16), in: Circle())
+                        }
+                        .accessibilityLabel("Compare")
+                        .accessibilityIdentifier("openReviewComparison")
+                    }
+                    if current.kind == .image, !model.isReadOnly(request) {
+                        Button { askChanges(current) } label: {
+                            Image(systemName: "pencil.tip").font(.body.weight(.semibold))
+                                .frame(width: 40, height: 40)
+                                .background(.white.opacity(0.16), in: Circle())
+                        }
+                        .accessibilityLabel("Mark Up")
+                        .accessibilityIdentifier("openReviewMarkup")
+                    }
+                    FullScreenStatus(status: model.shownStatus(request, current), held: model.isHeld(request, current) && model.shownStatus(request, current) != .pending)
+                }
             }
-            ReviewProgressStrip(marks: pager.marks(in: request), position: items.firstIndex { $0.id == selection } ?? 0) { index in
+            ReviewProgressStrip(marks: states, position: items.firstIndex { $0.id == selection } ?? 0) { index in
                 if items.indices.contains(index) { go(to: items[index].id) }
             }
         }
@@ -158,6 +254,9 @@ struct ReviewFullScreenView: View {
                 }
                 .disabled(model.isSaving || model.isReadOnly(request))
             }
+            // The shared Send Answer button: answers here are chosen, and sent together.
+            ReviewSendAnswersBar(request: request)
+                .padding(.horizontal, -16)
             if let next, next != selection {
                 Button { go(to: next) } label: {
                     Label("Next waiting", systemImage: "forward.fill")
@@ -177,7 +276,7 @@ struct ReviewFullScreenView: View {
 
     private func decisionButton(_ item: ReviewItem, _ title: String, _ symbol: String, _ status: ReviewStatus,
                                 _ tint: Color, _ identifier: String) -> some View {
-        let selected = item.status == status
+        let selected = request.map { model.shownStatus($0, item) == status } ?? (item.status == status)
         return Button {
             if status.needsComment {
                 askChanges(item)
@@ -207,6 +306,17 @@ struct ReviewFullScreenView: View {
 
     private func askChanges(_ item: ReviewItem) {
         guard let request else { return }
+        if item.kind == .image, ReviewDraftNotes.shared.text(request: request, item: item) == nil {
+            // The picture opens as the drawing canvas, with the decision bar.
+            comparison = ReviewImagePair(before: item.before, after: item.file,
+                                         afterLabel: item.before == nil ? item.id : "After", itemID: item.id)
+            return
+        }
+        // A comment already typed in the file's field says what to change: it goes as it is.
+        if ReviewDraftNotes.shared.text(request: request, item: item) != nil {
+            Task { await decide(item, .changesRequested) }
+            return
+        }
         commenting = ReviewCommentRequest(
             purpose: .changes(files: 1), subject: item.id,
             suggestions: request.commentSuggestions(excluding: item),
@@ -216,12 +326,19 @@ struct ReviewFullScreenView: View {
     private func decide(_ item: ReviewItem, _ status: ReviewStatus, comment: String? = nil) async {
         guard let before = model.reviewRequest(ref) else { return }
         let written: Bool
+        // A comment typed in the file's field and not sent goes with the decision.
+        let note = ReviewDraftNotes.combine(comment, ReviewDraftNotes.shared.text(request: before, item: item))
         if status == .approved, isChoice(item, in: before) {
-            written = await model.pick(before, item: item)
+            written = await model.submitPick(before, item: item, comment: note)
         } else {
-            written = await model.decide(before, item: item, status: status, comment: comment)
+            written = await model.submitDecision(before, item: item, status: status, comment: note)
         }
-        guard written, let after = model.reviewRequest(ref) else { return }
+        if written { ReviewDraftNotes.shared.clear(request: before, id: item.id) }
+        if written { didDecide(item, status, before: before) }
+    }
+
+    private func didDecide(_ item: ReviewItem, _ status: ReviewStatus, before: ReviewRequest) {
+        guard let after = model.reviewRequest(ref) else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         offerUndo(ReviewUndo(ref: ref, itemID: item.id, status: status, before: before, after: after))
         if let next = pager.nextWaiting(after: item.id, in: after) {
@@ -260,15 +377,18 @@ struct ReviewFullScreenView: View {
 /// The decision of the file on screen, as plainly as it can be said.
 private struct FullScreenStatus: View {
     let status: ReviewStatus
+    /// Chosen and not sent: its own colour, the paper plane, and the words.
+    var held = false
 
     var body: some View {
         let waiting = status == .pending
-        Label(waiting ? "Waiting" : status.title, systemImage: ReviewColor.symbol(status))
+        Label(held ? "\(status.title) · not sent" : (waiting ? "Waiting" : status.title),
+              systemImage: held ? ReviewHeldStyle.symbol : ReviewColor.symbol(status))
             .font(.caption.weight(.bold))
             .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(waiting ? AnyShapeStyle(Theme.accentFill) : AnyShapeStyle(ReviewColor.status(status)), in: Capsule())
+            .background(held ? AnyShapeStyle(ReviewHeldStyle.color) : (waiting ? AnyShapeStyle(Theme.accentFill) : AnyShapeStyle(ReviewColor.status(status))), in: Capsule())
             .foregroundStyle(.white)
-            .accessibilityIdentifier("fullScreenStatus-\(waiting ? "Waiting" : status.title)")
+            .accessibilityIdentifier("fullScreenStatus-\(held ? "NotSent" : (waiting ? "Waiting" : status.title))")
     }
 }
 
@@ -282,6 +402,8 @@ private struct FullScreenPage: View {
     let onPull: (CGFloat) -> Void
     let onDismiss: () -> Void
     let onTap: () -> Void
+    /// A video started or stopped: its bars make way while it plays.
+    let onPlayingChange: (Bool) -> Void
 
     var body: some View {
         Group {
@@ -290,9 +412,18 @@ private struct FullScreenPage: View {
             } else {
                 switch item.kind {
                 case .image:
-                    ZoomablePicture(request: request, file: item.file, onPull: onPull, onDismiss: onDismiss, onTap: onTap)
-                case .other where ReviewText.isText(item.file):
-                    ReviewTextPage(request: request, item: item)
+                    ZoomablePicture(request: request, file: item.file, menu: item.before == nil, onPull: onPull, onDismiss: onDismiss, onTap: onTap)
+                        .reviewHoldCompare(request: request, item: item, maxPixel: 2400, onDark: true)
+                case .video:
+                    VideoAssetView(url: model.streamURL(request, file: item.file),
+                                   fallback: { await model.localAssetURL(request, file: item.file) },
+                                   onPlayingChange: onPlayingChange)
+                        .ignoresSafeArea()
+                case .other where ReviewDocument.isText(item.file):
+                    ReviewDocumentView(request: request, item: item)
+                        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 12)
+                        .environment(\.colorScheme, .dark)
                         .safeAreaPadding(.vertical, 120)
                 default:
                     ReviewAssetView(request: request, item: item)
@@ -305,66 +436,13 @@ private struct FullScreenPage: View {
     }
 }
 
-// MARK: - Text files
-
-enum ReviewText {
-    /// Files shown as text in the viewer rather than as a file to open.
-    static func isText(_ file: String) -> Bool {
-        ["md", "markdown", "txt", "text", "json", "yaml", "yml", "csv", "log", "swift", "ts", "js", "html", "css", "xml"]
-            .contains((file as NSString).pathExtension.lowercased())
-    }
-
-    static func isMarkdown(_ file: String) -> Bool {
-        ["md", "markdown"].contains((file as NSString).pathExtension.lowercased())
-    }
-}
-
-/// A text or Markdown file, readable: Markdown drawn, anything else in a monospaced font.
-private struct ReviewTextPage: View {
-    @Environment(AppModel.self) private var model
-    let request: ReviewRequest
-    let item: ReviewItem
-    @State private var text: String?
-    @State private var failed = false
-
-    var body: some View {
-        ScrollView {
-            Group {
-                if let text {
-                    if ReviewText.isMarkdown(item.file) {
-                        MarkdownPage(markdown: text)
-                    } else {
-                        Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                } else if failed {
-                    Label("Can't read \(item.file)", systemImage: "doc.badge.exclamationmark").foregroundStyle(.secondary)
-                } else {
-                    ProgressView()
-                }
-            }
-            .padding(20)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 16))
-            .padding(.horizontal, 12)
-        }
-        .foregroundStyle(.white)
-        .task {
-            guard let data = await model.assetData(request, file: item.file) else { failed = true; return }
-            // A review's notes and documents are small; a very large file is cut, not frozen on.
-            text = String(decoding: data.prefix(400_000), as: UTF8.self)
-        }
-    }
-}
-
 // MARK: - Progress
 
 /// Every page as a tick: waiting ones bright in the accent, answered ones in a dim tint of their
-/// decision, the page on screen taller. Tap or drag along it to go to a page. Drawn in one
+/// decision, ones answered but not sent yet as an outlined purple tick (not filled), the page on screen taller. Tap or drag along it to go to a page. Drawn in one
 /// canvas, so a request of hundreds of files costs no more than one of ten.
 struct ReviewProgressStrip: View {
-    let marks: [ReviewStatus]
+    let marks: [ReviewMarkState]
     let position: Int
     let go: (Int) -> Void
 
@@ -376,10 +454,23 @@ struct ReviewProgressStrip: View {
             for (index, mark) in marks.enumerated() {
                 let x = CGFloat(index) * (width + gap)
                 let current = index == position
-                let height: CGFloat = current ? size.height : (mark == .pending ? size.height * 0.7 : size.height * 0.4)
+                let height: CGFloat = current ? size.height : (mark == .waiting ? size.height * 0.7 : (mark == .held ? size.height * 0.6 : size.height * 0.4))
                 let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
-                let color: Color = mark == .pending ? Theme.accent : ReviewColor.status(mark).opacity(0.45)
-                context.fill(Path(roundedRect: rect, cornerRadius: min(width, height) / 2), with: .color(current ? .white : color))
+                let path = Path(roundedRect: rect, cornerRadius: min(width, height) / 2)
+                if mark == .held, !current {
+                    // Answered, not sent: outlined, so it differs from filled ticks without colour too.
+                    context.fill(path, with: .color(ReviewHeldStyle.color.opacity(0.25)))
+                    let inset = rect.insetBy(dx: min(0.75, width / 4), dy: min(0.75, height / 4))
+                    context.stroke(Path(roundedRect: inset, cornerRadius: min(inset.width, inset.height) / 2), with: .color(ReviewHeldStyle.color), lineWidth: 1.5)
+                    continue
+                }
+                let color: Color
+                switch mark {
+                case .waiting: color = Theme.accent
+                case .held: color = ReviewHeldStyle.color
+                case .decided(let status): color = ReviewColor.status(status).opacity(0.45)
+                }
+                context.fill(path, with: .color(current ? .white : color))
             }
         }
         .frame(height: 10)
@@ -389,7 +480,7 @@ struct ReviewProgressStrip: View {
         .onPreferenceChange(StripWidthKey.self) { width = $0 }
         .accessibilityElement()
         .accessibilityLabel("Progress")
-        .accessibilityValue("\(marks.filter { $0 == .pending }.count) of \(marks.count) waiting")
+        .accessibilityValue("\(marks.filter { $0 == .waiting }.count) of \(marks.count) waiting, \(marks.filter { $0 == .held }.count) answered, not sent")
         .accessibilityIdentifier("fullScreenProgress")
     }
 
@@ -417,6 +508,9 @@ private struct ZoomablePicture: View {
     @Environment(AppModel.self) private var model
     let request: ReviewRequest
     let file: String
+    /// A long press opens Copy Image and Share. A picture with an original keeps the long
+    /// press for showing the original.
+    let menu: Bool
     let onPull: (CGFloat) -> Void
     let onDismiss: () -> Void
     let onTap: () -> Void
@@ -426,7 +520,7 @@ private struct ZoomablePicture: View {
     var body: some View {
         Group {
             if let image {
-                ZoomingImageView(image: image, onPull: onPull, onDismiss: onDismiss, onTap: onTap)
+                ZoomingImageView(image: image, menu: menu, onPull: onPull, onDismiss: onDismiss, onTap: onTap)
                     .ignoresSafeArea()
                     .accessibilityIdentifier("fullScreenImage")
             } else if failed {
@@ -447,6 +541,7 @@ private struct ZoomablePicture: View {
 
 private struct ZoomingImageView: UIViewRepresentable {
     let image: UIImage
+    let menu: Bool
     let onPull: (CGFloat) -> Void
     let onDismiss: () -> Void
     let onTap: () -> Void
@@ -464,6 +559,7 @@ private struct ZoomingImageView: UIViewRepresentable {
         context.coordinator.onPull = onPull
         context.coordinator.onDismiss = onDismiss
         context.coordinator.onTap = onTap
+        view.menuEnabled = menu
         if view.imageView.image !== image { view.show(image) }
     }
 
@@ -477,8 +573,9 @@ private struct ZoomingImageView: UIViewRepresentable {
 
 /// The scroll view that zooms one picture, centred, with a double tap to zoom in on a spot and
 /// out again, and a downward pan that pulls the picture away when it is not zoomed.
-private final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+private final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
     let imageView = UIImageView()
+    var menuEnabled = false
     weak var coordinator: ZoomingImageView.Coordinator?
     private lazy var pullGesture = UIPanGestureRecognizer(target: self, action: #selector(pulled(_:)))
 
@@ -505,6 +602,29 @@ private final class ZoomingScrollView: UIScrollView, UIScrollViewDelegate, UIGes
         addGestureRecognizer(tap)
         pullGesture.delegate = self
         addGestureRecognizer(pullGesture)
+        addInteraction(UIContextMenuInteraction(delegate: self))
+    }
+
+    /// Long press: copy or share the picture.
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        guard menuEnabled, let image = imageView.image else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            UIMenu(children: [
+                UIAction(title: "Copy Image", image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.image = image },
+                UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { _ in self?.share(image) },
+            ])
+        }
+    }
+
+    private func share(_ image: UIImage) {
+        var responder: UIResponder? = self
+        while let next = responder?.next, !(responder is UIViewController) { responder = next }
+        guard let controller = responder as? UIViewController else { return }
+        let sheet = UIActivityViewController(activityItems: [image], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = self
+        sheet.popoverPresentationController?.sourceRect = CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
+        controller.present(sheet, animated: true)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }

@@ -69,7 +69,14 @@ without a handle, so nothing is ever recorded under a guessed name.
 
 ## 3. The start of every session
 
-Post an update when you begin work, at meaningful milestones, and when you stop. Use `tasks update-post --kind progress --card <card> "…"`; finish with `--kind done` when complete, `--kind blocked` when blocked, or `--kind question` when a human needs to decide. A question creates a Review request and links it from the update; use that Review for the answer instead of making a duplicate request.
+Post an Update when starting, when there is a meaningful milestone, and at handoff. Group related findings into one post and avoid polling the board or posting unchanged status. Give each entry a short title that names the actual change, result, blocker, or decision. Use the summary for the outcome or next step. The kind already shows the status in the feed.
+
+`tasks update-post --kind progress --card PROJ-12 --title "Docking layout verified on iPad" "The panel stays in place when switching between portrait and landscape."`
+
+Use `--kind done` for completed work, `--kind blocked` for a blocker, or `--kind question` when a person needs to decide. A question creates and links a Review request for the answer. If the provider is rate-limited, wait until its reset before posting again.
+
+Give the Update a short, specific `--title` and use the main text for a summary. Add
+`--detail-file` for longer Markdown and `--image` when a screenshot helps.
 
 Before you write code, in this order:
 
@@ -259,9 +266,20 @@ writes their answer back to the board.
 - **Questions** are for decisions: each has options, `select: one` (default) or `many`, and
   `other: true` when they may write their own answer. Never turn options into little files to
   approve.
+- **Questions about something visual carry the pictures.** A question takes an `image` and every
+  option takes its own `image` (with `image_alt`, one line for VoiceOver): the form shows the
+  question's picture under its detail and each option's picture as a thumbnail in its row, tap to
+  enlarge. Hand a picture over as `image_file_name` + `image_base64`, or name a file already in the
+  request's folder with `image`. Use it whenever the choice is "which of these looks right" (letter
+  shapes, icons, colours, layouts); never describe the alternatives in words only, and never make
+  them items to approve. Markdown images in a question's `detail` (`![alt](file.png)`) load from the
+  request's folder too.
 - **Items** are files to approve or reject (`kind`: image, model, audio, animation, video, other).
   Items in one `group` are shown side by side; `pick_one` makes the reviewer choose one of them. A
-  model or video needs a `preview` PNG.
+  model or video needs a `preview` PNG. For a before/after comparison, submit one image item with
+  the after image as `file_name` + `content_base64` and the baseline as `before_file_name` +
+  `before_base64`. Use `before` to reference a baseline already in the request folder. This
+  opens the pair side by side or as an overlay while keeping one review decision.
 - **Browser checks** are for "look at this page": a `url`, `sizes` and a `checklist`, which the
   reviewer answers pass or fail at each size (with a screenshot) and then approves, sends back or
   rejects as a whole. Never send a folder of screenshots to approve instead. See below.
@@ -274,6 +292,35 @@ writes their answer back to the board.
   answer. `normal` (the default, also when left out) is an ordinary notification. `silent` sends no
   notification: the request only counts on the badge and in the Reviews list (an FYI, a decision that
   can wait for the next look). To change it later: `create_review` with `"request"` and `"notify"`.
+
+For a font review, upload one PNG per glyph as a separate image item. Use stable IDs such as
+`u0041` for A, with the glyph name and any context in the item's note. Keep the items independently
+decidable. Changes on an image can include freehand markup, a written note, or both. When a returned
+comment has an `image` path, open the annotated copy with `get_review_file` before making the revision.
+
+What the reviewer's markup means: the annotated copy is a PNG of the image with the drawing burnt in.
+Colour carries a verdict: green (with a check mark) is good, red (with a cross) is bad, blue (with an
+"i") is a note or fine; other inks are only emphasis. Boxed text on the picture is a text label the
+reviewer wrote. Numbered circles are pins on a spot. The comment text lists the pins in the same
+numbers, one per line, with the spot as a percentage of the image, so you do not need to read them off
+the picture:
+
+```
+Pins on the image:
+1. Footer is clipped (left 32%, top 41%)
+2. Nice (left 90%, top 10%)
+```
+
+The reviewer's own comment comes first, then this list. There is no other file: the markup is the PNG
+and the comment.
+
+**Text files** (`.md`, `.txt`, code and data files, submitted as `kind: other`) are read in the app
+and the reviewer can remark on a passage or rewrite it. A **remark** is a comment that starts with the
+passage quoted (`> …` lines), then the remark: act on it at that passage. **Edits** arrive as one
+comment whose `image` is the whole edited file (`annotations/<item>-<id>.md`, same extension as the
+item) and whose text is `Suggested edits to <file> (N changes); …` followed by a ```` ```diff ```` block
+(`-` lines taken out, `+` lines put in, `@@` between changes). Take the edited file as the reviewer's
+version: fetch it with `get_review_file` (or apply the diff), then submit the revision as a new item.
 
 Creating one goes through `create_review`. From the command line, `tasks review create` takes the
 common case as options (files are read and sent for you), and `tasks review check` asks for a
@@ -315,6 +362,13 @@ tasks raw create_review --board MyProject - <<'JSON'
   ]
 }
 JSON
+```
+
+A question with pictures (the option pictures are local files here, sent for you by the CLI through
+`image_path`; the tool itself takes `image_file_name` + `image_base64`):
+
+```sh
+tasks review create --card FONT-3 --title "Senglea Sans: the l" '{"questions": [{"id": "l", "question": "Which l?", "image_path": "specimen.png", "image_alt": "The word hello set in both forms", "options": [{"id": "tailed", "label": "Tailed l (recommended)", "image_path": "l-tailed.png", "image_alt": "A tailed l"}, {"id": "plain", "label": "Plain l", "image_path": "l-plain.png", "image_alt": "A plain l"}]}]}'
 ```
 
 Files are sent base64-encoded in `items` (`"content_base64": "<base64 of the file>"`, e.g. from
@@ -399,6 +453,11 @@ is answered, or an empty list when the time is up (call it again).
   done: no response, no comment needed, and it is neither an accept nor a reject (no actions run,
   it never decides the request's outcome). Don't ship or redo it; just
   `tasks review handle <request> <item>` so the request can finish.
+- **A comment on the whole request** (`comments` on the request itself, with
+  `comments_to_handle: true`) is the reviewer's word on everything in it ("same outline on all
+  of these"): apply it to every item it concerns, also in redos, then
+  `tasks review handle <request> comments`. A newer comment makes it to handle again. Until you
+  handle it the request is listed under `to_handle` and is not cleared away.
 - Handling sets `handled_at`. Never set `approved`, `acknowledged`, an answer, or any of the reviewer's fields
   yourself, and only ever append to `comments`.
 - **Closing:** a request whose every item, check and question is decided and handled removes itself (pass
@@ -420,8 +479,56 @@ is answered, or an empty list when the time is up (call it again).
   names (`after-small-phone.png`), under about 2 MB, mentioned in the log or Handoff. Things that
   need an approve/reject go through a review instead. If `tasks` says it cannot read the file (a
   sandboxed copy), pass it on standard input: `tasks attach <card> - --name shot.png < shot.png`.
+  **Reading attachments:** `tasks show <card>` (`get_card`) lists them; fetch one with
+  `tasks attachment <card> <name> -o <file>` (`get_attachment`) and open that file. Pictures are
+  often kept outside the repository: in a clone of the board an attachment can be a short text file
+  starting `gitkittie-media 1`, a pointer, not the picture. Never conclude from a clone that a task
+  has no pictures.
 - **Activity log.** `tasks comment <card> "<text>"`, or `--activity` / `-m` on `update` and `move`
   (`activity` on `update_card`). One sentence per event, standing on its own.
+
+### Listening to a board
+
+The app has no push for agents; listening is a long poll. `tasks watch --board <board>`
+(`wait_for_changes`) holds a call open until something changes, then returns what changed and a new
+**cursor** (an opaque string: keep it as it is and pass it back as `since`, with the same `card` and
+`events`, so nothing is missed or reported twice). The first call has no cursor and returns at once
+with one: that is the point you listen from. A call ends after `timeout_seconds` (up to 240) with
+`timed_out` and no changes; call again with the cursor to go on.
+
+The events are what the app sees between two reads of the board, nothing more: `card_created`,
+`card_moved` (with `from` and `lane`), `card_updated` (fields or body changed, not the log),
+`card_deleted`, `activity` (new activity log entries, where comments live; `comment` is accepted),
+`review_created`, and `review_decided` (the reviewer decided, answered or commented on something you
+have not handled). Your own changes are reported too. There is no author for a card edit.
+
+```sh
+tasks watch --board MyProject --events activity,review_decided
+tasks watch --card PROJ-12 --json
+```
+
+To have a Claude Code session told about changes when it starts and before each prompt, add
+`tasks hook` as a hook. It reads the hook's JSON on standard input, keeps its cursor per board and
+working directory in the user's cache folder, waits at most a few seconds, and prints a short summary
+of what changed since the last run, or nothing (also when the app is not running; it never opens it
+and always exits 0). Its output becomes context for the session. In `~/.claude/settings.json` or the
+project's `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "tasks hook --board MyProject" }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "tasks hook --board MyProject" }] }
+    ]
+  }
+}
+```
+
+Use the board's name from `tasks boards`; `TASKS_BOARD` works instead of `--board`. The first run
+only saves the starting point (print nothing); `tasks hook --reset` forgets it.
 
 ## 8. Rules at a glance
 
@@ -433,6 +540,11 @@ What the app enforces (a call that breaks these is refused, exit code 1):
 - No claim over someone else's unexpired lease.
 - A doc is only replaced when you pass the text you read; a review is only closed when finished.
 - No change without an agent handle (command line).
+- **Agents archive, they never delete.** There is no tool or command that deletes a card, and
+  none will be added for agents. A card that is obsolete, a duplicate or abandoned is retired by
+  moving it to the board's end lane (the lane the board's rules mark `terminal`, or its archive /
+  cancelled lane when it has one) with an activity entry saying why. Deleting a card is something
+  only the person does, in the app. (`delete_doc` removes a documentation page, never a card.)
 
 What the contract asks of you (nobody stops you, so it is on you):
 

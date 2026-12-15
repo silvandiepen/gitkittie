@@ -9,6 +9,7 @@ struct ImageMarkupEditor: View {
     @Binding var image: TaskImage
     /// Problems the analysis found in the image, offered first as one-tap comments.
     var foundIssues: [String] = []
+    var allowsDictation = true
     @Environment(\.dismiss) private var dismiss
 
     @State private var preview: CGImage?
@@ -135,7 +136,16 @@ struct ImageMarkupEditor: View {
     }
 
     private func commentBar(index: Int) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let id = image.annotations[index].id
+        let comment = Binding(
+            get: { image.annotations.first { $0.id == id }?.comment ?? "" },
+            set: { text in
+                if let index = image.annotations.firstIndex(where: { $0.id == id }) {
+                    image.annotations[index].comment = text
+                }
+            }
+        )
+        return VStack(alignment: .leading, spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(suggestions(for: image.annotations[index]), id: \.self) { suggestion in
@@ -150,13 +160,17 @@ struct ImageMarkupEditor: View {
                 }
                 .padding(.horizontal, 16)
             }
+            WritingTools(text: comment, identifier: "annotationComment", allowsDictation: allowsDictation, context: .reviewFeedback)
+                .id(id)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, 16)
             HStack(spacing: 12) {
                 Text("\(index + 1)")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
                     .frame(width: 22, height: 22)
                     .background(color, in: Circle())
-                TextField("What is wrong here?", text: $image.annotations[index].comment, axis: .vertical)
+                TextField("What is wrong here?", text: comment, axis: .vertical)
                     .lineLimit(1...3)
                     .focused($commentFocused)
                     .submitLabel(.done)

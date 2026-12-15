@@ -7,6 +7,24 @@ import Testing
 
 @MainActor
 struct ProviderReadCacheTests {
+    @Test func lowCoreQuotaStopsProviderCallsBeforeExhaustion() async throws {
+        let reset = Date(timeIntervalSince1970: Date.now.timeIntervalSince1970.rounded(.up) + 60)
+        let edge = QuotaEdge(reset: reset)
+        let client = ProviderHTTPClient(base: edge, counter: ProviderCallCounter())
+        let url = try #require(URL(string: "https://api.example.com/repos"))
+        let request = HTTPRequest(method: "GET", url: url)
+
+        _ = try await client.send(request)
+        do {
+            _ = try await client.send(request)
+            Issue.record("Expected the provider quota reserve to stop this request")
+        } catch let GitPontError.rateLimited(resetAt, retryAfter) {
+            #expect(resetAt == reset)
+            #expect(retryAfter == nil)
+        }
+        #expect(await edge.calls == 1)
+    }
+
     @Test func agentReadsUseTheOpenBoardAndDiscoveryReadsNoCards() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
@@ -169,6 +187,22 @@ struct ProviderReadCacheTests {
         }
 
         func cleanUp() { AppModel.removeTestStorage(suite) }
+    }
+}
+
+private actor QuotaEdge: HTTPClient {
+    let reset: Date
+    private(set) var calls = 0
+
+    init(reset: Date) { self.reset = reset }
+
+    func send(_ request: HTTPRequest) -> HTTPResponse {
+        calls += 1
+        return HTTPResponse(statusCode: 200, headers: [
+            "X-RateLimit-Resource": "core",
+            "X-RateLimit-Remaining": "250",
+            "X-RateLimit-Reset": String(Int(reset.timeIntervalSince1970))
+        ])
     }
 }
 

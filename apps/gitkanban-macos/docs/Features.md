@@ -214,6 +214,37 @@ The S3 code (`S3StorageService` in GitKittieKit) is shared with GitKittie Folder
   Guide**. Prose: `swift/GitKanbanKit/Sources/TasksAgentTools/AgentGuide.md`; the reference is
   generated from the command table and tool list (`docs/decisions/TASKS-18.md`).
 
+- **History, Home, backup, idle** (GKT-018): a task's **History** (Mac inspector tab and panel section, iOS Activity sheet's
+  History segment) lists every change, newest first and grouped by day — "Priority: P2 → P1", lane moves as "To do → In Progress",
+  when, and who (the signed-in login for edits made here; blank for what was only seen in git) — with the activity log's comments
+  among them. **Home** (⌘0, and All Tasks on the iPhone/iPad; "By Board" keeps the old list) shows Overdue, Due this week
+  (to the end of the locale's calendar week), In progress (yours first) and Recently changed across every board, from the local
+  store, so it opens at once and offline. ⌘K searches the store's full-text index (in-memory matches fill in what it misses).
+  A **daily JSON backup** of every board is written to the app container's `Backups/` (14 kept), once a day when the app has
+  restored, no timer. **Export Board as JSON… / Export All Boards as JSON… / Import from JSON…** (File menu on the Mac, the board
+  menu's Backup submenu on iOS: share sheet out, file importer in). Each task carries its whole file text, so a round trip is
+  lossless. Import plans first and shows a summary sheet (new / unchanged / differ / skipped); a task that exists and differs
+  is kept unless "Replace" is chosen; new ones go through the normal write path (outbox, batched commit). Code:
+  `CardHistoryTimeline.swift`, `HomeSections.swift`, `BoardExport.swift`, `AppModel+Backup.swift`,
+  `swift/TasksUI/{CardHistoryView,TasksHomeView,BoardTransfer}.swift`; tests: `HomeHistoryBackupTests`.
+
+### Idle performance (GKT-018)
+
+Measured on the Mac Debug build (build 52 vs the build 51 before it), launched from the scratch build folder with the offline demo
+board open (`GITKANBAN_DEMO=1`, `-ApplePersistenceIgnoreState YES`), sampled every 5 s for 2 minutes with
+`ps -o %cpu,rss,time -p <pid>` after 25 s of settling:
+
+| Build | CPU time used in 120 s | `%cpu` | RSS |
+|---|---|---|---|
+| 51 (before) | 0.00 s (0:00.62 → 0:00.62) | 0.0 | 57–107 MB |
+| 52 (after) | 0.09 s (0:00.61 → 0:00.70) | 0.0 (one 0.2 sample) | 59–109 MB |
+
+Both are idle to the resolution of `ps`; this is a Debug build with a demo board, not a Release build with a real account
+(that would run the relay socket, news checks and the agent server, which a demo does not). The only continuous drawing found
+in the code was `TasksMark`'s `TimelineView(.animation)` on the welcome screen (no boards added), which ticks at the display's
+refresh rate; it now runs at 30 fps and stops while the window is not the active scene. That screen was not measured. Everything
+else that wakes the app is a coarse wait: the 4-minute news check, the 3 s outbox burst delay, the relay's 25 s keep-alive.
+
 ---
 
 ## Sync
