@@ -7,7 +7,10 @@ import AppKit
 import UIKit
 #endif
 
-/// Posts a notification when a session's agent starts needing the user, finishes a turn or asks for permission.
+/// Posts a notification when a session's agent starts needing the user: a permission request, a question, a limit
+/// offer or a reply it waits for. These are the "Needs you" inbox's items, and only they notify (GITKITTIE-211): an item
+/// notifies once, never when it was marked done or snoozed, and the notifications of one device (host) share a thread.
+/// A finished agent is no longer news unless asked for in Settings.
 /// The text carries the session, host and agent names only, never conversation content, commands or paths.
 /// The Mac also tells about waiting and finished agents; a permission request is the same on the Mac and iOS.
 @MainActor
@@ -15,6 +18,9 @@ import UIKit
     static let shared = TerminalNotifications()
     static let needsYouKey = "terminal.notifyNeedsYou"
     static let finishedKey = "terminal.notifyFinished"
+    /// Items already announced on this device, by their inbox key, so none is announced twice.
+    private static let announcedKey = "terminal.announcedInboxItems"
+    private static let announcedLimit = 400
     static let approvalCategory = "terminal.approval"
     static let approveAction = "terminal.approval.approve"
     static let declineAction = "terminal.approval.decline"
@@ -50,8 +56,21 @@ import UIKit
     var pendingOpen: OpenRequest?
     var pendingAnswer: AnswerRequest?
     var pendingLimit: LimitRequest?
-    /// Switches already announced, so one is never announced twice by later refreshes.
-    private var announcedSwitches: Set<String> = []
+    private var announcedItems: [String] = UserDefaults.standard.stringArray(forKey: TerminalNotifications.announcedKey) ?? []
+
+    /// The notifications of one device (a host) stack under one thread.
+    nonisolated static func thread(hostID: UUID) -> String { "terminal.host.\(hostID.uuidString)" }
+
+    /// True the first time an item is announced. An item with no key (an older host sends no start time) is announced
+    /// by the change that revealed it, as before.
+    private func firstAnnouncement(of key: String?) -> Bool {
+        guard let key else { return true }
+        guard !announcedItems.contains(key) else { return false }
+        announcedItems.append(key)
+        if announcedItems.count > Self.announcedLimit { announcedItems.removeFirst(announcedItems.count - Self.announcedLimit) }
+        UserDefaults.standard.set(announcedItems, forKey: Self.announcedKey)
+        return true
+    }
 
     private var center: UNUserNotificationCenter { .current() }
 
@@ -89,12 +108,6 @@ import UIKit
         return before?.state != "offer" || before?.from != now.from || before?.to != now.to
     }
 
-    /// A switch the host made by itself in the last few minutes, which this device has not announced.
-    nonisolated static func switchIsNews(_ change: TerminalAccountSwitch?, now: Date = .now) -> Bool {
-        guard let change, change.kind == "automatic" || change.kind == "queued" else { return false }
-        return now.timeIntervalSince1970 - change.at < 10 * 60
-    }
-
     nonisolated static func limitIdentifier(hostID: UUID, identity: [String]) -> String {
         "terminal.limit.\(hostID.uuidString).\(identity.joined(separator: "|"))"
     }
@@ -125,12 +138,12 @@ import UIKit
 
     /// `previous` holds only live sessions from the last successful refresh; `current` the new live ones.
     func inventoryChanged(on host: TerminalHost, previous: [TerminalSession], current: [TerminalSession],
-                          selected: SessionSelection?) {
+                          selected: SessionSelection?, isPutAway: (String) -> Bool = { _ in false }) {
         let old = Dictionary(previous.map { ($0.stableIdentity, $0) }, uniquingKeysWith: { first, _ in first })
         let defaults = UserDefaults.standard
         let wantsNeedsYou = defaults.object(forKey: Self.needsYouKey) as? Bool ?? true
         #if os(macOS)
-        let wantsFinished = defaults.object(forKey: Self.finishedKey) as? Bool ?? true
+        let wantsFinished = defaults.object(forKey: Self.finishedKey) as? Bool ?? false
         #endif
         for session in current {
             let identifier = Self.identifier(hostID: host.id, identity: session.stableIdentity)
@@ -142,22 +155,21 @@ import UIKit
                 // The banner on the open session is the offer already; a notification is for a session out of view.
                 if watching {
                     center.removeDeliveredNotifications(withIdentifiers: [limitID])
-                } else if wantsNeedsYou, Self.limitOfferIsNew(before: before?.limit_switch, now: offer, sessionKnown: before != nil) {
+                } else if wantsNeedsYou, Self.limitOfferIsNew(before: before?.limit_switch, now: offer, sessionKnown: before != nil),
+                          !putAway(session, .limit, isPutAway), firstAnnouncement(of: TerminalInbox.key(for: session, kind: .limit)) {
                     postLimitOffer(offer, hit: session.limit_hit, session: session, host: host, identifier: limitID)
                 }
             } else if before?.limit_switch?.state == "offer" {
                 center.removeDeliveredNotifications(withIdentifiers: [limitID])
             }
-            if let change = session.account_switch, Self.switchIsNews(change, now: .now), !watching, wantsNeedsYou {
-                let marker = "\(host.id.uuidString)/\(session.lineage ?? session.stableIdentity.joined(separator: "|"))/\(change.at)"
-                if announcedSwitches.insert(marker).inserted { postSwitched(change, session: session, host: host) }
-            }
+            // A switch the host made by itself is in the inbox's Handled tier: it needs nobody, so it does not notify.
             if let approval = session.pending_approval {
                 // The request itself is the news: the generic waiting or attention notice would only repeat it.
                 if watching {
                     center.removeDeliveredNotifications(withIdentifiers: [identifier, approvalID])
                 } else if wantsNeedsYou, Self.approvalIsNew(before: before?.pending_approval, now: approval,
-                                                             sessionKnown: before != nil) {
+                                                             sessionKnown: before != nil),
+                          !putAway(session, .approval, isPutAway), firstAnnouncement(of: TerminalInbox.key(for: session, kind: .approval)) {
                     postApproval(approval, session: session, host: host, identifier: approvalID)
                 }
                 continue
@@ -169,7 +181,8 @@ import UIKit
                 if watching {
                     center.removeDeliveredNotifications(withIdentifiers: [identifier, questionsID])
                 } else if wantsNeedsYou, Self.questionsAreNew(before: before?.pending_questions, now: asked,
-                                                              sessionKnown: before != nil) {
+                                                              sessionKnown: before != nil),
+                          !putAway(session, .question, isPutAway), firstAnnouncement(of: TerminalInbox.key(for: session, kind: .question)) {
                     postQuestions(asked, session: session, host: host, identifier: questionsID)
                 }
                 continue
@@ -185,12 +198,21 @@ import UIKit
             guard let before,
                   let kind = Self.kind(from: before.agentActivity?.state, to: state) else { continue }
             switch kind {
-            case .waitingForInput, .needsAttention: guard wantsNeedsYou else { continue }
+            case .waitingForInput:
+                guard wantsNeedsYou, !putAway(session, .waiting, isPutAway),
+                      firstAnnouncement(of: TerminalInbox.key(for: session, kind: .waiting)) else { continue }
+            case .needsAttention:
+                guard wantsNeedsYou, !putAway(session, .attention, isPutAway),
+                      firstAnnouncement(of: TerminalInbox.key(for: session, kind: .attention)) else { continue }
             case .finished: guard wantsFinished else { continue }
             }
             post(kind, session: session, host: host, identifier: identifier)
             #endif
         }
+    }
+
+    private func putAway(_ session: TerminalSession, _ kind: TerminalInboxKind, _ isPutAway: (String) -> Bool) -> Bool {
+        TerminalInbox.key(for: session, kind: kind).map(isPutAway) ?? false
     }
 
     private func isWatching(_ session: TerminalSession, on host: TerminalHost, selected: SessionSelection?) -> Bool {
@@ -214,6 +236,7 @@ import UIKit
         content.sound = .default
         content.categoryIdentifier = Self.approvalCategory
         content.userInfo = userInfo(host: host, session: session).merging(["approval": approval.id]) { $1 }
+        content.threadIdentifier = Self.thread(hostID: host.id)
         #if os(iOS)
         content.interruptionLevel = .timeSensitive
         #endif
@@ -227,6 +250,7 @@ import UIKit
         content.body = asked.notificationBody
         content.sound = .default
         content.userInfo = userInfo(host: host, session: session)
+        content.threadIdentifier = Self.thread(hostID: host.id)
         #if os(iOS)
         content.interruptionLevel = .timeSensitive
         #endif
@@ -243,24 +267,11 @@ import UIKit
         content.sound = .default
         content.categoryIdentifier = Self.limitCategory
         content.userInfo = userInfo(host: host, session: session)
+        content.threadIdentifier = Self.thread(hostID: host.id)
         #if os(iOS)
         content.interruptionLevel = .timeSensitive
         #endif
         schedule(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
-    }
-
-    private func postSwitched(_ change: TerminalAccountSwitch, session: TerminalSession, host: TerminalHost) {
-        let content = UNMutableNotificationContent()
-        content.title = session.name
-        content.subtitle = host.name
-        content.body = change.kind == "queued"
-            ? "Continued on \(change.to_title ?? "another account") now that the task is done"
-            : "Continued on \(change.to_title ?? "another account") after \(change.from_title ?? "the previous account") hit its limit"
-        content.sound = .default
-        content.userInfo = userInfo(host: host, session: session)
-        schedule(UNNotificationRequest(
-            identifier: Self.limitIdentifier(hostID: host.id, identity: session.stableIdentity) + ".switched",
-            content: content, trigger: nil))
     }
 
     func clearLimit(hostID: UUID, identity: [String]) {
@@ -275,6 +286,7 @@ import UIKit
         content.body = "Couldn’t answer the request. \(reason)"
         content.sound = .default
         content.userInfo = ["host": hostID.uuidString, "identity": identity]
+        content.threadIdentifier = Self.thread(hostID: hostID)
         schedule(UNNotificationRequest(identifier: Self.approvalIdentifier(hostID: hostID, identity: identity) + ".failure",
                                        content: content, trigger: nil))
     }
@@ -296,6 +308,7 @@ import UIKit
         }
         content.sound = .default
         content.userInfo = userInfo(host: host, session: session)
+        content.threadIdentifier = Self.thread(hostID: host.id)
         schedule(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
     }
 

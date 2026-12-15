@@ -75,7 +75,7 @@ private struct TerminalStartupSettings: View {
     @AppStorage(TerminalCommandFolds.preferenceKey) private var collapseCommands = true
     @AppStorage(MacServerMode.reopenAfterCrashKey) private var reopenAfterCrash = false
     @AppStorage(TerminalNotifications.needsYouKey) private var notifyNeedsYou = true
-    @AppStorage(TerminalNotifications.finishedKey) private var notifyFinished = true
+    @AppStorage(TerminalNotifications.finishedKey) private var notifyFinished = false
     @Environment(MacServerMode.self) private var serverMode
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var issue: String?
@@ -100,6 +100,8 @@ private struct TerminalStartupSettings: View {
             Section("Live Terminal") {
                 Toggle("Collapse Command Output", isOn: $collapseCommands)
             }
+
+            TerminalDraftSettingsView()
 
             Section("Notifications") {
                 Toggle("Notify When an Agent Needs You", isOn: $notifyNeedsYou)
@@ -310,6 +312,8 @@ private struct HostViewState: Codable {
     /// this device), and whether this device may change them.
     var sidebarShared: Bool?
     var sidebarMayEdit: Bool?
+    /// The host keeps the inbox's done and later state for every device (nil on older hosts).
+    var inboxShared: Bool?
 
     var canGroupByProject: Bool {
         sessions.count >= 6 && sessions.contains { $0.projectID != nil }
@@ -361,6 +365,9 @@ struct TerminalBrowser: View {
     @State private var states: [UUID: HostViewState] = [:]
     @State private var deviceStats: [UUID: TerminalDeviceStats] = [:]
     @State private var selection: SessionSelection?
+    /// The "Needs you" inbox is showing in the detail column instead of a session.
+    @State private var inboxOpen = false
+    @State private var inbox = TerminalInboxModel()
     /// The restore chain of the selected session. A session that continues on another account (or is restored) is a new
     /// tmux session with a new id, so the selection follows the chain rather than the id.
     @State private var selectionLineage: String?
@@ -518,6 +525,42 @@ struct TerminalBrowser: View {
             }
         }
         saveInventory()
+    }
+
+    /// What each host reports, for the inbox.
+    private var inboxSources: [TerminalInboxSource] {
+        hosts.compactMap { host in
+            guard let state = states[host.id] else { return nil }
+            return TerminalInboxSource(host: host, sessions: state.sessions, recoverable: state.recoverable ?? [],
+                                       shared: state.inboxShared == true, canAttach: { state.canAttach(to: $0) })
+        }
+    }
+
+    private var inboxItems: [TerminalInboxItem] { TerminalInbox.items(from: inboxSources) }
+
+    private var inboxBadge: Int { inbox.needsYouCount(inboxItems) }
+
+    private func showInbox() {
+        inboxOpen = true
+        preferredCompactColumn = .detail
+    }
+
+    private func restoreInboxItem(_ item: TerminalInboxItem) {
+        guard let lost = item.recovery, let projects = states[item.host.id]?.projects else { return }
+        starting = NewSessionDestinations(choices: [SessionDestination(host: item.host, projects: projects)], recovery: lost)
+    }
+
+    private func inboxSessionChanged(_ host: TerminalHost, _ updated: TerminalSession) {
+        inventoryRevision[host.id, default: 0] += 1
+        if let index = states[host.id]?.sessions.firstIndex(where: { $0.stableIdentity == updated.stableIdentity }) {
+            states[host.id]?.sessions[index].pending_approval = updated.pending_approval
+            states[host.id]?.sessions[index].pending_questions = updated.pending_questions
+            saveInventory()
+        }
+    }
+
+    private func openInboxItem(_ item: TerminalInboxItem) {
+        if let session = item.session { select(session, on: item.host) }
     }
 
     private var usageHosts: [TerminalHost] {
@@ -822,7 +865,10 @@ struct TerminalBrowser: View {
     }
 
     @ViewBuilder private var workspaceDetail: some View {
-        if let selection, let host = hosts.first(where: { $0.id == selection.hostID }),
+        if inboxOpen {
+            TerminalInboxView(items: inboxItems, sources: inboxSources, model: inbox, open: openInboxItem,
+                              restore: restoreInboxItem, sessionChanged: inboxSessionChanged)
+        } else if let selection, let host = hosts.first(where: { $0.id == selection.hostID }),
            let state = states[host.id],
            let target = state.sessions.first(where: { SessionSelection(hostID: host.id, session: $0) == selection }) {
             SessionPane(host: host, terminal: target, projectName: target.projectID.map { state.projectName(for: $0) },
@@ -900,6 +946,34 @@ struct TerminalBrowser: View {
         }
     }
 
+    /// The top sidebar entry, above All Sessions: how many things wait on the person, and a way into the inbox.
+    private var inboxEntry: some View {
+        let count = inboxBadge
+        return Button { showInbox() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "tray.full.fill")
+                    .foregroundStyle(count > 0 ? Color.orange : Color.secondary)
+                    .frame(width: 20)
+                Text("Needs you").font(.body.weight(.medium))
+                Spacer(minLength: 4)
+                if count > 0 {
+                    Text(count.formatted())
+                        .font(.caption.weight(.semibold)).monospacedDigit()
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.22), in: Capsule())
+                }
+            }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .selectionDisabled()
+        #endif
+        .accessibilityLabel(count > 0 ? "Needs you, \(count) waiting" : "Needs you")
+        .accessibilityIdentifier("terminal-inbox-entry")
+    }
+
     #if os(iOS)
     private var mobileWorkspace: some View {
         NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
@@ -915,6 +989,7 @@ struct TerminalBrowser: View {
                     }
                     .onMove(perform: moveDevices)
                 } else {
+                    Section { inboxEntry }
                     sessionSections
                 }
             }
@@ -993,8 +1068,10 @@ struct TerminalBrowser: View {
             // highlight and its click handling are what made rows ignore clicks.
             List {
                 Section {
+                    inboxEntry
                     Button {
                         showingFavorites = false
+                        inboxOpen = false
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "square.stack.3d.up.fill")
@@ -1220,6 +1297,7 @@ struct TerminalBrowser: View {
                                            commands: { paletteCommands }, run: runPalette, toggle: togglePalette))
         .onChange(of: selection) { _, selected in
             if selected != requestedInput { requestedInput = nil }
+            if selected != nil { inboxOpen = false }
         }
         #if os(macOS)
         .focusedSceneValue(\.navigateTerminalSessions, navigateSessions)
@@ -2760,6 +2838,8 @@ struct TerminalBrowser: View {
         await answerNotificationRequest()
         answerLimitRequest()
         saveInventory()
+        let live = Set(inboxSources.flatMap { source in source.sessions.map { TerminalInboxModel.liveKey(hostID: source.host.id, session: $0) } })
+        inbox.track(inboxItems, live: live)
     }
 
     private func applyInventory(_ inventory: TerminalInventory, hostID id: UUID) {
@@ -2770,7 +2850,8 @@ struct TerminalBrowser: View {
             TerminalNotifications.shared.inventoryChanged(
                 on: host,
                 previous: (live?.sessions ?? []).filter { live?.socketErrors[$0.socket] == nil },
-                current: inventory.sessions, selected: selection)
+                current: inventory.sessions, selected: selection,
+                isPutAway: { [inbox] key in inbox.isHidden(hostID: host.id, key: key) })
         }
         let retained = (previous?.sessions ?? []).filter { inventory.errors[$0.socket] != nil }
         let timestamp = Date.now
@@ -2801,7 +2882,9 @@ struct TerminalBrowser: View {
                                    sessionMove: inventory.session_move,
                                    accountSwitch: inventory.account_switch,
                                    sidebarShared: inventory.sidebar == nil ? nil : true,
-                                   sidebarMayEdit: inventory.sidebar?.may_edit)
+                                   sidebarMayEdit: inventory.sidebar?.may_edit,
+                                   inboxShared: inventory.inbox == nil ? nil : true)
+        if let remote = inventory.inbox, let host = hosts.first(where: { $0.id == id }) { inbox.receive(remote, from: host) }
         if let remote = inventory.sidebar { receiveSidebar(remote, hostID: id) }
         followSelectionToSuccessor(in: inventory.sessions, hostID: id)
     }
@@ -2925,6 +3008,7 @@ struct TerminalBrowser: View {
             collapsedProjects.remove(ProjectGroup(hostID: host.id, projectID: projectID))
         }
         let target = SessionSelection(hostID: host.id, session: session)
+        inboxOpen = false
         #if os(macOS)
         if !session.isLogin, session.job_id == nil {
             let managedID = session.backend_name.flatMap { name in
