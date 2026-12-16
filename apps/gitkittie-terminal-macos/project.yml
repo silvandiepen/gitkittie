@@ -92,7 +92,10 @@ targets:
     entitlements:
       path: TerminalMobile.entitlements
       properties:
-        com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal, group.app.hakobs.gitkittie.shared]
+        # `group.app.hakobs.gitkittie.shared` (the waiting-reviews count from Tasks) is not here: with automatic signing
+        # the device build already fails on the profile's groups, with or without it (docs/Decisions.md, "Reviews under
+        # Needs you"). Add it here once the profiles carry the groups; Terminal reads it already.
+        com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal]
     dependencies:
       - package: SwiftTerm
       - package: GitPont
