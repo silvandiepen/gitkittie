@@ -313,12 +313,19 @@ struct ReviewDetailView: View {
     var jumpToUnanswered = 0
     /// The request on show: starts as `ref`, and moves on when "Next Review" is tapped.
     @State private var shown: ReviewRef?
+    /// The one player for this request's sounds (the select grid, the pages): one sounds at a
+    /// time, and it stops when the request is left.
+    @State private var audio = ReviewAudioPlayer()
 
     var body: some View {
         let current = shown ?? ref
         ReviewDetailPage(ref: current, embedded: embedded, jumpToUnanswered: jumpToUnanswered,
                          onOpenNext: embedded ? nil : { shown = $0 })
             .id(current)
+            .environment(audio)
+            .onAppear { audio.prepare = ReviewAudio.prepare }
+            .onChange(of: current) { _, _ in audio.stop() }
+            .onDisappear { audio.stop() }
     }
 }
 
@@ -819,12 +826,12 @@ private struct ReviewSelectGrid: View {
                     Section {
                         ForEach(section.items) { item in
                             let isChosen = chosen.contains(item.id)
-                            Button {
-                                if isChosen { chosen.remove(item.id) } else { chosen.insert(item.id) }
-                            } label: {
-                                ReviewThumbnail(request: request, item: item, isChosen: isChosen)
-                            }
-                            .buttonStyle(.plain)
+                            // Not a Button: an audio file's play button sits inside, and takes its own tap.
+                            ReviewThumbnail(request: request, item: item, isChosen: isChosen)
+                                .onTapGesture {
+                                    if isChosen { chosen.remove(item.id) } else { chosen.insert(item.id) }
+                                }
+                                .accessibilityAddTraits(.isButton)
                             .accessibilityLabel("\(item.id), \(item.status == .pending ? "waiting" : item.status.title)")
                             .accessibilityAddTraits(isChosen ? .isSelected : [])
                             .accessibilityIdentifier("reviewSelectItem-\(item.id)")
@@ -906,6 +913,11 @@ private struct ReviewThumbnail: View {
                 Text(item.id).font(.caption2.weight(.medium)).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(state == .waiting ? .primary : .secondary)
             }
+            // The file's name stays in sight under a sound, which has no picture to tell it by.
+            if item.kind == .audio {
+                Text((item.file as NSString).lastPathComponent).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
         }
         .contentShape(Rectangle())
     }
@@ -922,7 +934,22 @@ private struct ReviewThumbnail: View {
             } else {
                 symbol("cube.transparent")
             }
-        case .audio: symbol("waveform")
+        case .audio:
+            ZStack {
+                Image(systemName: "waveform").font(.system(size: 30)).foregroundStyle(.tertiary).offset(y: -22)
+                ReviewAudioButton(key: ReviewAudioKey.make(request, item),
+                                  url: model.streamURL(request, file: item.file),
+                                  fallback: { await model.localAssetURL(request, file: item.file) }, size: 40)
+                    .offset(y: 8)
+                VStack {
+                    Spacer()
+                    ReviewAudioTimeLabel(key: ReviewAudioKey.make(request, item))
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .padding(.bottom, 6)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .video: symbol("film")
         case .other: symbol(ReviewDocument.isText(item.file) ? "doc.text" : "doc")
         }
@@ -1412,7 +1439,8 @@ struct ReviewAssetView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .audio:
-            AudioPlayerView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
+            AudioPlayerView(key: ReviewAudioKey.make(request, item), name: (item.file as NSString).lastPathComponent,
+                            url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .video:
             VideoAssetView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .animation:
@@ -1536,51 +1564,26 @@ struct QuickLookItem: Identifiable {
 }
 
 private struct AudioPlayerView: View {
+    @Environment(ReviewAudioPlayer.self) private var audio
+    let key: String
+    let name: String
     let url: URL?
     let fallback: () async -> URL?
-    @State private var player: AVPlayer?
-    @State private var isPlaying = false
-    @State private var progress: Double = 0
-    @State private var duration: Double = 0
 
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "waveform").font(.system(size: 56)).foregroundStyle(.tint)
-            Button {
-                guard let player else { return }
-                if isPlaying { player.pause() } else {
-                    if progress >= duration, duration > 0 { player.seek(to: .zero) }
-                    ReviewAudio.prepare()
-                    player.play()
-                }
-                isPlaying.toggle()
-            } label: {
-                Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 52))
-            }
-            .disabled(player == nil)
-            if duration > 0 {
-                ProgressView(value: min(progress, duration), total: duration).padding(.horizontal, 32)
-                Text("\(ReviewFormat.time(progress)) / \(ReviewFormat.time(duration))")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        VStack(spacing: 12) {
+            Image(systemName: "waveform").font(.system(size: 40)).foregroundStyle(.tint)
+            ReviewAudioButton(key: key, url: url, fallback: fallback, size: 64)
+            Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .padding(.horizontal, 16)
+            if let length = audio.durations[key] {
+                ProgressView(value: min(audio.isActive(key) ? audio.progress : 0, length), total: length).padding(.horizontal, 32)
+                ReviewAudioTimeLabel(key: key).font(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task {
-            let resolved: URL?
-            if let url { resolved = url } else { resolved = await fallback() }
-            guard let resolved else { return }
-            let player = AVPlayer(url: resolved)
-            self.player = player
-            if let seconds = try? await player.currentItem?.asset.load(.duration).seconds, seconds.isFinite {
-                duration = seconds
-            }
-            while !Task.isCancelled {
-                progress = player.currentTime().seconds
-                if isPlaying, duration > 0, progress >= duration - 0.05 { isPlaying = false }
-                try? await Task.sleep(nanoseconds: 200_000_000)
-            }
-        }
-        .onDisappear { player?.pause() }
+        // Paged away from: it stops, rather than playing on behind another file.
+        .onDisappear { if audio.isActive(key) { audio.stop() } }
     }
 }
 

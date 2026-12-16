@@ -394,6 +394,9 @@ private struct ReviewDetailView: View {
     @State private var notesExpanded = false
     /// Every comment in the request, in a sheet.
     @State private var showsComments = false
+    /// The one player for this request's sounds: every audio card plays through it, so only one
+    /// sounds at a time, and it stops when the request is left.
+    @State private var audio = ReviewAudioPlayer()
 
     var body: some View {
         if let request = model.reviewRequest(ref) {
@@ -547,6 +550,23 @@ private struct ReviewDetailView: View {
                 .opacity(0).allowsHitTesting(false).accessibilityHidden(true)
             }
             .sheet(item: $selectionSheet) { ReviewCommentSheet(request: $0) }
+            .environment(audio)
+            // Space plays or pauses the chosen sound (else the one last worked on). In a text
+            // field, and with no sound chosen, it is left alone.
+            .focusable()
+            .focusEffectDisabled()
+            .onKeyPress(.space) {
+                guard !(NSApp.keyWindow?.firstResponder is NSText),
+                      let item = spaceTarget(request) else { return .ignored }
+                Task {
+                    await audio.toggle(key: ReviewAudioKey.make(request, item),
+                                       url: model.streamURL(request, file: item.file),
+                                       fallback: { await model.localAssetURL(request, file: item.file) })
+                }
+                return .handled
+            }
+            .onChange(of: ref) { _, _ in audio.stop() }
+            .onDisappear { audio.stop() }
             .onAppear {
                 notesExpanded = notes.count <= preview
             }
@@ -649,6 +669,13 @@ private struct ReviewDetailView: View {
             }
             selection.formUnion(shown[min(from, to)...max(from, to)])
         }
+    }
+
+    /// The sound Space plays: the first chosen audio file, else the audio file last worked on.
+    private func spaceTarget(_ request: ReviewRequest) -> ReviewItem? {
+        let audioItems = request.items.filter { $0.kind == .audio }
+        return audioItems.first { selection.contains($0.id) } ?? audioItems.first { "item:\($0.id)" == current }
+            ?? (audioItems.count == 1 ? audioItems.first : nil)
     }
 
     /// ⌘A: every file on show. In a text field it selects the text, as it always does.
@@ -1350,7 +1377,8 @@ private struct AssetView: View {
                     .padding(10)
             }
         case .audio:
-            AudioPlayerView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
+            AudioPlayerView(key: ReviewAudioKey.make(request, item), name: (item.file as NSString).lastPathComponent,
+                            url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .video:
             VideoAssetView(key: "\(request.folder)/\(item.id)", title: request.title,
                            fileName: (item.file as NSString).lastPathComponent,
@@ -1376,52 +1404,24 @@ private struct AssetView: View {
 }
 
 private struct AudioPlayerView: View {
+    @Environment(ReviewAudioPlayer.self) private var audio
+    let key: String
+    let name: String
     let url: URL?
     let fallback: () async -> URL?
-    @State private var player: AVPlayer?
-    @State private var isPlaying = false
-    @State private var progress: Double = 0
-    @State private var duration: Double = 0
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "waveform").font(.system(size: 48)).foregroundStyle(.tint)
-            Button {
-                guard let player else { return }
-                if isPlaying { player.pause() } else {
-                    if progress >= duration, duration > 0 { player.seek(to: .zero) }
-                    player.play()
-                }
-                isPlaying.toggle()
-            } label: {
-                Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 44))
-            }
-            .buttonStyle(.plain)
-            .disabled(player == nil)
-            .accessibilityLabel(isPlaying ? "Pause" : "Play")
-            if duration > 0 {
-                ProgressView(value: min(progress, duration), total: duration).padding(.horizontal, 32)
-                Text("\(ReviewFormat.time(progress)) / \(ReviewFormat.time(duration))")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        VStack(spacing: 12) {
+            Image(systemName: "waveform").font(.system(size: 40)).foregroundStyle(.tint)
+            ReviewAudioButton(key: key, url: url, fallback: fallback, size: 56)
+            Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .padding(.horizontal, 16)
+            if let length = audio.durations[key] {
+                ProgressView(value: min(audio.isActive(key) ? audio.progress : 0, length), total: length).padding(.horizontal, 32)
+                ReviewAudioTimeLabel(key: key).font(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task {
-            let resolved: URL?
-            if let url { resolved = url } else { resolved = await fallback() }
-            guard let resolved else { return }
-            let player = AVPlayer(url: resolved)
-            self.player = player
-            if let seconds = try? await player.currentItem?.asset.load(.duration).seconds, seconds.isFinite {
-                duration = seconds
-            }
-            while !Task.isCancelled {
-                progress = player.currentTime().seconds
-                if isPlaying, duration > 0, progress >= duration - 0.05 { isPlaying = false }
-                try? await Task.sleep(nanoseconds: 200_000_000)
-            }
-        }
-        .onDisappear { player?.pause() }
     }
 }
 
