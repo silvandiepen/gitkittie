@@ -79,6 +79,9 @@ targets:
       path: GitKanban/GitKanban.entitlements
       properties:
         com.apple.security.app-sandbox: true
+        # The waiting-reviews count GitKittie Terminal shows under Needs you (GITKITTIE-214, WaitingReviewsShare).
+        # Team-prefixed, so macOS accepts it without a provisioning profile.
+        com.apple.security.application-groups: [38MGF83L2L.app.hakobs.gitkittie.shared]
         com.apple.security.network.client: true
         # Review checks can open an exactly sized window in Safari or Chrome (TASKS-28).
         com.apple.security.automation.apple-events: true

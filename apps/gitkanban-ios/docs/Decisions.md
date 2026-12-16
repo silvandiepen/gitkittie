@@ -177,3 +177,7 @@ instead of the system greys. The rules and the reasons are shared with the Mac a
   commit); adopting the core's fractional rank keys is a future refinement. (Open.)
 - **Archive vs delete** and **`updated` stored vs derived** — board-wide questions iOS inherits.
   (Open.)
+
+## The waiting-reviews count and the Reviews link (GITKITTIE-214)
+
+Same as the Mac: `gitkittie-tasks://reviews` opens the Reviews sheet (`onOpenURL` -> `AppModel.openURL`), and the count is written to the App Group `group.app.hakobs.gitkittie.shared`. See the Mac app's `docs/decisions/GITKITTIE-214.md`.
