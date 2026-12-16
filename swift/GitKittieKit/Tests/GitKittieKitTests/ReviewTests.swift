@@ -190,3 +190,30 @@ Made with Tripo.
     let items = Review.parse(text, folder: "B/review/x").items
     #expect(items.map(\.kind) == [.audio, .other, .video])
 }
+
+/// Arvik's sounds live on its own https host (`url:` instead of `file:`): they are items, they play,
+/// and a decision on them can be written back. Plain http, or no file and no url, is refused.
+@Test func webItemsAreItemsThatPlay() throws {
+    let text = """
+    ---
+    config: review
+    id: x
+    items:
+      - id: sheep
+        kind: audio
+        url: https://media.arvik.app/review/ARVIK-845/village-sheep.m4a
+      - id: wolf
+        url: https://media.arvik.app/review/ARVIK-845/village-wolf.m4a
+      - id: insecure
+        url: http://example.com/a.m4a
+    ---
+    """
+    let items = Review.parse(text, folder: "A/review/x").items
+    #expect(items.map(\.id) == ["sheep", "wolf"])
+    #expect(items.map(\.kind) == [.audio, .audio])
+    #expect(Review.remoteURL(items[0].file)?.host == "media.arvik.app")
+    try Review.validateForWrite("---\nid: x\nitems:\n  - id: a\n    url: https://media.arvik.app/a.m4a\n---\n", folder: "A/review/x")
+    #expect(throws: ReviewWriteValidationError.self) {
+        try Review.validateForWrite("---\nid: x\nitems:\n  - id: a\n    url: http://media.arvik.app/a.m4a\n---\n", folder: "A/review/x")
+    }
+}

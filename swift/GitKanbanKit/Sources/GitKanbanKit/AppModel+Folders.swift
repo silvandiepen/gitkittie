@@ -616,6 +616,7 @@ extension AppModel {
     /// A URL that streams an asset (AVPlayer, image loading) when the source can address
     /// files directly; `nil` otherwise — use `localAssetURL` then.
     public func streamURL(_ request: ReviewRequest, file: String) -> URL? {
+        if let remote = Review.remoteURL(file) { return remote }
         guard let path = request.assetPath(file), let linking = reviewSource(for: request) as? any AssetLinkingSource else { return nil }
         return linking.assetURL(path)
     }
@@ -670,6 +671,7 @@ extension AppModel {
     /// A local file URL for an asset (Quick Look / RealityKit need one). Local folders
     /// return the file itself; other sources download it once into the caches folder.
     public func localAssetURL(_ request: ReviewRequest, file: String) async -> URL? {
+        if let remote = Review.remoteURL(file) { return await downloadedRemoteAsset(request, remote) }
         guard let source = reviewSource(for: request), let path = request.assetPath(file) else { return nil }
         if source is LocalFolderSource, let url = (source as? any AssetLinkingSource)?.assetURL(path) { return url }
         let target = cachedAssetURL(request, path: path)
@@ -685,11 +687,36 @@ extension AppModel {
         }
     }
 
+    /// A web item (`url:`) downloaded once into the caches folder, under the request's folder and
+    /// the address's own file name, for Quick Look, sharing and images.
+    func downloadedRemoteAsset(_ request: ReviewRequest, _ remote: URL) async -> URL? {
+        let name = remote.lastPathComponent.isEmpty ? "file" : remote.lastPathComponent
+        guard let path = request.assetPath("web/" + (remote.host ?? "host") + "/" + name) else { return nil }
+        let target = cachedAssetURL(request, path: path)
+        if FileManager.default.fileExists(atPath: target.path) { return target }
+        do {
+            let (data, response) = try await URLSession.shared.data(from: remote)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: target, options: .atomic)
+            return target
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
     /// Raw bytes of an asset (images, sprite sheets). From a repository or a server the
     /// file is downloaded once and kept in the caches folder: a review file is never
     /// changed under the same name, and fetching it again on every look is what makes
     /// reviewing slow.
     public func assetData(_ request: ReviewRequest, file: String) async -> Data? {
+        if let remote = Review.remoteURL(file) {
+            guard let local = await downloadedRemoteAsset(request, remote) else { return nil }
+            return try? Data(contentsOf: local, options: .mappedIfSafe)
+        }
         guard let source = reviewSource(for: request), let path = request.assetPath(file) else { return nil }
         if source is LocalFolderSource { return try? await source.readData(path) }
         let target = cachedAssetURL(request, path: path)

@@ -542,8 +542,14 @@ public enum Review {
                 throw ReviewWriteValidationError("review.md \"items\" must be a YAML list.")
             }
             for item in sequence {
+                if item.mapping?["file"] == nil, let url = string(item.mapping?["url"]) {
+                    guard remoteURL(url) != nil else {
+                        throw ReviewWriteValidationError("Item url \"\(url)\" must be an https address.")
+                    }
+                    continue
+                }
                 guard item.mapping != nil, let file = string(item.mapping?["file"]) else {
-                    throw ReviewWriteValidationError("Every review item needs a file inside the request folder.")
+                    throw ReviewWriteValidationError("Every review item needs a file inside the request folder, or an https url.")
                 }
                 let path = file.replacingOccurrences(of: "\\\\", with: "/")
                 guard !path.hasPrefix("/"), !path.contains(":"),
@@ -731,7 +737,11 @@ public enum Review {
     }
 
     private static func parseItem(_ node: Node, index: Int) -> ReviewItem? {
-        guard let map = node.mapping, let file = string(map["file"]) else { return nil }
+        // A file in the request folder, or (`url:`) a file an agent put on its own https host, such as
+        // Arvik's media.arvik.app sounds. A web item keeps its address as `file`; see `Review.remoteURL`.
+        guard let map = node.mapping,
+              let file = string(map["file"]) ?? string(map["url"]).flatMap({ Review.remoteURL($0)?.absoluteString })
+        else { return nil }
         // "other" is what an agent writes when it doesn't know better; a file the app can play or show
         // (an .mp3 sent as kind: other) is shown as what it is, not as a file without a player.
         let declared = string(map["kind"]).flatMap(ReviewKind.init(rawValue:))
@@ -1286,6 +1296,13 @@ public enum Review {
 
     /// Normalize `relative` against a source-relative `base`; `nil` for absolute paths or
     /// paths that climb above the source root.
+    /// The address of an item that lives on the web (`url: https://…` in review.md), else nil.
+    /// Only https: the app streams it and the reviewer never sees a plain-http or file address.
+    public static func remoteURL(_ text: String) -> URL? {
+        guard let url = URL(string: text), url.scheme?.lowercased() == "https", url.host?.isEmpty == false else { return nil }
+        return url
+    }
+
     public static func joinRelative(_ base: String, _ relative: String) -> String? {
         if relative.hasPrefix("/") || relative.contains("\\") || relative.contains("\0") { return nil }
         var out = base.split(separator: "/").map(String.init)
