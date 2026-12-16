@@ -118,7 +118,7 @@ class DesktopState:
                 "--tmux", tmux, "--tmux-config", str(self.tmux_config),
                 "--no-default", "--socket", str(self.terminal_socket)]
         if "lan_address" in config:
-            args += ["--local-port", str(LOCAL_PORT), "--bind-address", config["lan_address"],
+            args += ["--local-port", str(LOCAL_PORT), "--bind-address", config["lan_address"], "--follow-interfaces",
                      "--relay-port", str(RELAY_PORT),
                      "--name", config["lan_name"],
                      "--port", str(LAN_PORT), "--tls-certificate", str(self.certificate), "--tls-key", str(self.key)]

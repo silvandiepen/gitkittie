@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import pty
 import re
@@ -1931,7 +1932,10 @@ class Host:
                 await stream()
             except ConnectionError:
                 pass
-            await ws.close()
+            try:
+                await ws.close()
+            except ConnectionError:
+                pass  # the client is gone: there is nobody to say goodbye to
 
         await ws.prepare(request)
         self.viewers.setdefault(key, set()).add(viewer)
@@ -2435,20 +2439,99 @@ def mount_jobs(app, host):
     app.on_startup.append(recover)
 
 
-async def serve_local_and_network(app, local_port, address, port, tls, relay_port=None):
-    runner = web.AppRunner(app, access_log=None)
+# aiohttp sets SO_KEEPALIVE when a connection is made. On macOS that fails with EINVAL when the client has already reset
+# the connection (a request it gave up on), which aborted the connection setup and logged a traceback each time.
+# Dead peers are found without it: attachments ping every 20 s and idle HTTP connections are closed after the
+# keep-alive timeout.
+SERVER_OPTIONS = {"tcp_keepalive": False}
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+INTERFACE_POLL_SECONDS = 5
+
+
+def network_addresses(addresses=None, stats=None):
+    """IPv4 addresses the network listener should serve: this Mac's LAN (up `en*` interfaces, no link-local) and its
+    Tailscale address (100.64.0.0/10, on a `utun*` interface). Sorted, so a change is easy to see."""
+    addresses = psutil.net_if_addrs() if addresses is None else addresses
+    stats = psutil.net_if_stats() if stats is None else stats
+    found = set()
+    for name, entries in addresses.items():
+        if name not in stats or not stats[name].isup:
+            continue
+        for entry in entries:
+            if entry.family != socket.AF_INET:
+                continue
+            try:
+                address = ipaddress.ip_address(entry.address)
+            except ValueError:
+                continue
+            if address.is_link_local or address.is_loopback:
+                continue
+            if address in TAILNET or name.startswith("en"):
+                found.add(str(address))
+    return sorted(found)
+
+
+class NetworkSites:
+    """The network listener on every address `wanted()` names, kept in step with the interfaces.
+
+    The helper used to bind the one LAN address it saw at start. A tailnet client (or any device away from home) was
+    refused, and a changed LAN address left a dead binding until the helper restarted. Addresses that appear get a
+    site, addresses that go away lose theirs, and one that cannot be bound yet is tried again on the next look.
+    """
+
+    def __init__(self, runner, port, tls, wanted, start=None):
+        self.runner, self.port, self.tls, self.wanted = runner, port, tls, wanted
+        self.sites: dict[str, web.TCPSite] = {}
+        self.start = start or self.start_site
+
+    async def start_site(self, address):
+        site = web.TCPSite(self.runner, address, self.port, ssl_context=self.tls)
+        await site.start()
+        return site
+
+    async def sync(self):
+        wanted = set(self.wanted())
+        for address in sorted(self.sites.keys() - wanted):
+            await self.sites.pop(address).stop()
+            logging.getLogger("terminal_host").info("stopped serving on %s", address)
+        for address in sorted(wanted - self.sites.keys()):
+            try:
+                self.sites[address] = await self.start(address)
+                logging.getLogger("terminal_host").info("serving on %s", address)
+            except OSError as error:
+                logging.getLogger("terminal_host").warning("cannot serve on %s yet: %s", address, error)
+
+    async def follow(self, interval=INTERFACE_POLL_SECONDS):
+        while True:
+            await self.sync()
+            await asyncio.sleep(interval)
+
+
+async def serve_local_and_network(app, local_port, address, port, tls, relay_port=None, follow=None):
+    """Serve loopback and the network. With `follow` (a function returning the addresses to serve) the network sites
+    follow the interfaces; otherwise the one `address` is bound."""
+    runner = web.AppRunner(app, access_log=None, **SERVER_OPTIONS)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, stop.set)
+    following = None
     try:
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", local_port).start()
-        await web.TCPSite(runner, address, port, ssl_context=tls).start()
+        if follow is None:
+            await web.TCPSite(runner, address, port, ssl_context=tls).start()
+        else:
+            sites = NetworkSites(runner, port, tls, follow)
+            await sites.sync()
+            following = asyncio.create_task(sites.follow())
         if relay_port is not None:
             await web.TCPSite(runner, "127.0.0.1", relay_port).start()
         await stop.wait()
     finally:
+        if following is not None:
+            following.cancel()
+            await asyncio.gather(following, return_exceptions=True)
         await runner.cleanup()
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(signum)
@@ -2463,6 +2546,8 @@ def main(argv=None, *, boot_id=None):
     parser.add_argument("--local-port", type=int, help="Also listen for the local Mac on loopback")
     parser.add_argument("--relay-port", type=int, help="Listen for a private HTTPS proxy on loopback")
     parser.add_argument("--bind-address", type=ipaddress.ip_address, default="127.0.0.1")
+    parser.add_argument("--follow-interfaces", action="store_true",
+                        help="Serve the network listener on every LAN and Tailscale address, as they change")
     parser.add_argument("--tls-certificate", type=Path)
     parser.add_argument("--tls-key", type=Path)
     parser.add_argument("--tmux", default="tmux")
@@ -2560,10 +2645,13 @@ def main(argv=None, *, boot_id=None):
         app.on_startup.append(advertisement.start)
         app.on_cleanup.append(advertisement.close)
     if args.local_port is None:
-        web.run_app(app, host=str(args.bind_address), port=args.port, ssl_context=ssl_context, access_log=None)
+        web.run_app(app, host=str(args.bind_address), port=args.port, ssl_context=ssl_context, access_log=None,
+                    **SERVER_OPTIONS)
     else:
         asyncio.run(serve_local_and_network(app, args.local_port, str(args.bind_address), args.port,
-                                            ssl_context, args.relay_port))
+                                            ssl_context, args.relay_port,
+                                            follow=(lambda: network_addresses() or [str(args.bind_address)])
+                                            if args.follow_interfaces else None))
 
 
 if __name__ == "__main__":
