@@ -2228,6 +2228,8 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
         async def refresh_paired_access():
             while True:
                 await asyncio.sleep(1)
+                if not any(viewer.paired_id is not None for viewers in host.viewers.values() for viewer in viewers):
+                    continue  # nobody paired is attached: nothing to revoke, so no database look
                 active = host.pairing.active_devices()
                 revoked = []
                 changed = set()

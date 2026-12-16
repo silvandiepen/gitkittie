@@ -32,7 +32,7 @@ MAX_RESULT = 8 * 1024
 MAX_TRANSCRIPT_PATH = 1024
 # A page request may wait this long for the file to grow, checking every WAIT_STEP seconds.
 MAX_WAIT = 25
-WAIT_STEP = 0.15
+WAIT_STEP = 0.4
 LARGE_RECORD = "A very large record was skipped"
 THREAD = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 AGENTS = ("claude", "codex")
