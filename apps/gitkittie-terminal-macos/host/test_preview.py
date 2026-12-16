@@ -190,7 +190,7 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
                   f"{shlex.join([sys.executable, str(self.root / 'server.py')])}; read stopped")
         self.addCleanup(subprocess.run, ["tmux", "-S", str(self.socket), "kill-server"], capture_output=True)
         credentials = {"a" * 32: Device("Mac", True), "b" * 32: Device("Viewer", False)}
-        self.host = Host(Tmux("tmux", {"test": str(self.socket)}), credentials)
+        self.host = Host(Tmux("tmux", {"test": str(self.socket)}, share_seconds=0), credentials)
         self.client = TestClient(TestServer(create_app(self.host)))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)

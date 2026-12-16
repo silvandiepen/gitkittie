@@ -362,7 +362,7 @@ def test_switching_against_a_real_tmux_pane():
     try:
         subprocess.run([*tmux, "new-session", "-d", "-s", "fake", "-x", "100", "-y", "20", sys.executable, str(script)],
                        check=True, env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "LANG": "en_US.UTF-8"})
-        pane = agent_mode.TmuxPane(Tmux("tmux", {"s": str(socket)}), "s", "fake")
+        pane = agent_mode.TmuxPane(Tmux("tmux", {"s": str(socket)}, share_seconds=0), "s", "fake")
         deadline = time.monotonic() + 5
         while agent_mode.claude_view(run(pane.screen())) is None and time.monotonic() < deadline:
             time.sleep(0.05)

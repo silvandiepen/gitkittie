@@ -9,9 +9,11 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import pty
 import re
+import resource
 import secrets
 import shlex
 import signal
@@ -32,6 +34,7 @@ from uuid import UUID
 
 from aiohttp import WSCloseCode, WSMsgType, web
 import psutil
+from process_tree import ANSWERS, tree_details
 from codex_runtime_activity import RESUME_ID, codex_home, rollout_path as codex_rollout_path, resumed_codex_state, resumed_conversation
 import job_sandbox
 import limit_switch
@@ -198,13 +201,11 @@ def codex_screen_state(output: bytes) -> str | None:
 
 
 def claude_foreground(pane_pid, terminal):
-    try:
-        pane = psutil.Process(pane_pid)
-        candidates = [pane, *pane.children(recursive=True)]
-    except psutil.Error:
-        return False
-    return any((details := process_details(process.pid)) and details.foreground
-               and agent_on_terminal(details, "claude", terminal) for process in candidates)
+    """Whether Claude Code is the foreground program on the pane's terminal. Kept for a few seconds per pane."""
+    def look():
+        return any(agent_on_terminal(details, "claude", terminal) and details.foreground
+                   for details in tree_details(pane_pid).values())
+    return ANSWERS.get(("claude", pane_pid, terminal), look)
 
 
 def claude_screen_state(output: bytes) -> str | None:
@@ -310,11 +311,26 @@ class Device:
         return self.projects | {HOME_DESTINATION} if self.shell else self.projects
 
 
+# tmux commands that only look. Anything else may change what the next inventory shows.
+READ_ONLY_TMUX = {"list-sessions", "list-panes", "list-windows", "list-clients", "capture-pane", "display-message",
+                  "show-options", "show-environment", "show-messages", "has-session", "list-commands"}
+# The agent screens and process tables behind one inventory are shared by clients asking within this long.
+INVENTORY_SECONDS = 1.5
+# At most this many tmux children run at once, so a pile of slow requests cannot run the host out of descriptors.
+TMUX_CHILDREN = 8
+
+
 class Tmux:
-    def __init__(self, executable: str, sockets: dict[str, str | None], config: Path | None = None):
+    def __init__(self, executable: str, sockets: dict[str, str | None], config: Path | None = None, *,
+                 share_seconds: float = INVENTORY_SECONDS):
         self.executable = executable
+        self.share_seconds = share_seconds
         self.sockets = sockets
         self.config = config
+        self.slots = asyncio.Semaphore(TMUX_CHILDREN)
+        # Bumped by every command that can change the inventory; a shared look from before it is not reused.
+        self.changes = 0
+        self.looks: dict[str, tuple[float, int, asyncio.Task]] = {}
 
     def command(self, socket: str, *args: str, allow_start=False) -> list[str]:
         path = self.sockets[socket]
@@ -325,6 +341,12 @@ class Tmux:
                 *(["-S", path] if path else []), *args]
 
     async def run(self, socket: str, *args: str, allow_start=False) -> tuple[int, bytes, bytes]:
+        if not args or args[0] not in READ_ONLY_TMUX:
+            self.changes += 1
+        async with self.slots:
+            return await self.spawn(socket, *args, allow_start=allow_start)
+
+    async def spawn(self, socket: str, *args: str, allow_start=False) -> tuple[int, bytes, bytes]:
         env = {key: value for key, value in os.environ.items()
                if key not in {"TMUX", "TMUX_PANE", "ITERM2_COOKIE", "ITERM2_KEY"}}
         try:
@@ -342,7 +364,31 @@ class Tmux:
                 process.kill()
             await process.wait()
             raise web.HTTPServiceUnavailable(text=f"tmux did not reply for {socket}")
+        except asyncio.CancelledError:
+            # A client that gave up must not leave a child and its pipes behind.
+            if process.returncode is None:
+                process.kill()
+            raise
         return process.returncode, out, err
+
+    async def inventory(self, socket: str) -> list[Session]:
+        """`sessions(read_activity=True)`, shared by requests that arrive within `INVENTORY_SECONDS`.
+
+        One refresh per poll is the cost of the screens and process trees; several clients (the Mac, a phone, a tablet)
+        asking at once pay it once. A command that changes tmux ends the sharing. A failure is not kept.
+        """
+        now = time.monotonic()
+        look = self.looks.get(socket)
+        if look is None or look[1] != self.changes or now - look[0] >= self.share_seconds:
+            task = asyncio.ensure_future(self.sessions(socket, read_activity=True))
+            look = self.looks[socket] = (now, self.changes, task)
+            task.add_done_callback(lambda done, current=look: self.forget_failed(socket, current, done))
+        return await asyncio.shield(look[2])
+
+    def forget_failed(self, socket, look, task):
+        failed = task.cancelled() or task.exception() is not None  # reading it also marks it as retrieved
+        if failed and self.looks.get(socket) is look:
+            del self.looks[socket]
 
     async def sessions(self, socket: str, *, read_activity: bool = False) -> list[Session]:
         status, out, err = await self.run(socket, "list-sessions", "-F", FORMAT)
@@ -361,15 +407,18 @@ class Tmux:
                 if stat.S_ISSOCK(mode):
                     return []
             raise web.HTTPServiceUnavailable(text=f"tmux could not list sessions for {socket}")
-        result = []
+        rows = []
         for line in out.decode("utf-8", errors="replace").rstrip("\n").split("\n") if out else []:
             fields = line.split("\t")
             if len(fields) != 16:
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
+            if not SESSION_ID.fullmatch(fields[0]) or not all(s.isascii() and s.isdecimal() for s in fields[1:6]):
+                raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
+            rows.append(fields)
+
+        async def describe(fields):
             (identity, pid, started, created, windows, clients, backend_name, label, project,
              report, foreground, terminal, pane_pid, pane, last_activity, directory) = fields
-            if not SESSION_ID.fullmatch(identity) or not all(s.isascii() and s.isdecimal() for s in fields[1:6]):
-                raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
             job = backend_name.removeprefix(JOB_PREFIX) if backend_name.startswith(JOB_PREFIX) else None
             ordinary_pane = not job and not backend_name.startswith(LOGIN_PREFIX)
             if (read_activity and ordinary_pane and pane_pid.isdecimal()
@@ -426,13 +475,15 @@ class Tmux:
                 activity["agent_state"] = "running"
             found = quick_branch(directory) if directory and ordinary_pane else None
             branch = {"branch": found[0], "worktree": found[1]} if found else {}
-            result.append(Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
+            return Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
                                   int(windows), int(clients), kind="login" if backend_name.startswith(LOGIN_PREFIX) else "tmux",
                                   project=project, backend_name=backend_name,
                                   job_id=job, last_used_at=int(last_activity) if last_activity.isdecimal() else None,
                                   codex_conversation=conversation, directory=directory, pane=pane,
-                                  pane_pid=int(pane_pid) if pane_pid.isdecimal() else None, **branch, **activity))
-        return result
+                                  pane_pid=int(pane_pid) if pane_pid.isdecimal() else None, **branch, **activity)
+
+        # Panes are read side by side; `Tmux.run` limits how many tmux and `ps` children run at once.
+        return list(await asyncio.gather(*(describe(fields) for fields in rows)))
 
     async def resolve(self, socket: str, identity: str, generation: str, *, read_activity: bool = False) -> Session:
         if socket not in self.sockets or not SESSION_ID.fullmatch(identity):
@@ -933,7 +984,7 @@ class Host:
         device = self.authenticate(request)
         observed_at = time.time_ns()
         previously_live = self.new_sessions.live_before_inventory() if self.new_sessions else {}
-        sources = {socket: self.tmux.sessions(socket, read_activity=True) for socket in self.tmux.sockets}
+        sources = {socket: self.tmux.inventory(socket) for socket in self.tmux.sockets}
         if self.native is not None:
             sources["iterm2"] = self.native_sessions()
         results = await asyncio.gather(*sources.values(), return_exceptions=True)
@@ -1931,7 +1982,10 @@ class Host:
                 await stream()
             except ConnectionError:
                 pass
-            await ws.close()
+            try:
+                await ws.close()
+            except ConnectionError:
+                pass  # the client is gone: there is nobody to say goodbye to
 
         await ws.prepare(request)
         self.viewers.setdefault(key, set()).add(viewer)
@@ -2174,6 +2228,8 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
         async def refresh_paired_access():
             while True:
                 await asyncio.sleep(1)
+                if not any(viewer.paired_id is not None for viewers in host.viewers.values() for viewer in viewers):
+                    continue  # nobody paired is attached: nothing to revoke, so no database look
                 active = host.pairing.active_devices()
                 revoked = []
                 changed = set()
@@ -2435,23 +2491,116 @@ def mount_jobs(app, host):
     app.on_startup.append(recover)
 
 
-async def serve_local_and_network(app, local_port, address, port, tls, relay_port=None):
-    runner = web.AppRunner(app, access_log=None)
+# aiohttp sets SO_KEEPALIVE when a connection is made. On macOS that fails with EINVAL when the client has already reset
+# the connection (a request it gave up on), which aborted the connection setup and logged a traceback each time.
+# Dead peers are found without it: attachments ping every 20 s and idle HTTP connections are closed after the
+# keep-alive timeout.
+SERVER_OPTIONS = {"tcp_keepalive": False}
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+INTERFACE_POLL_SECONDS = 5
+
+
+def network_addresses(addresses=None, stats=None):
+    """IPv4 addresses the network listener should serve: this Mac's LAN (up `en*` interfaces, no link-local) and its
+    Tailscale address (100.64.0.0/10, on a `utun*` interface). Sorted, so a change is easy to see."""
+    addresses = psutil.net_if_addrs() if addresses is None else addresses
+    stats = psutil.net_if_stats() if stats is None else stats
+    found = set()
+    for name, entries in addresses.items():
+        if name not in stats or not stats[name].isup:
+            continue
+        for entry in entries:
+            if entry.family != socket.AF_INET:
+                continue
+            try:
+                address = ipaddress.ip_address(entry.address)
+            except ValueError:
+                continue
+            if address.is_link_local or address.is_loopback:
+                continue
+            if address in TAILNET or name.startswith("en"):
+                found.add(str(address))
+    return sorted(found)
+
+
+class NetworkSites:
+    """The network listener on every address `wanted()` names, kept in step with the interfaces.
+
+    The helper used to bind the one LAN address it saw at start. A tailnet client (or any device away from home) was
+    refused, and a changed LAN address left a dead binding until the helper restarted. Addresses that appear get a
+    site, addresses that go away lose theirs, and one that cannot be bound yet is tried again on the next look.
+    """
+
+    def __init__(self, runner, port, tls, wanted, start=None):
+        self.runner, self.port, self.tls, self.wanted = runner, port, tls, wanted
+        self.sites: dict[str, web.TCPSite] = {}
+        self.start = start or self.start_site
+
+    async def start_site(self, address):
+        site = web.TCPSite(self.runner, address, self.port, ssl_context=self.tls)
+        await site.start()
+        return site
+
+    async def sync(self):
+        wanted = set(self.wanted())
+        for address in sorted(self.sites.keys() - wanted):
+            await self.sites.pop(address).stop()
+            logging.getLogger("terminal_host").info("stopped serving on %s", address)
+        for address in sorted(wanted - self.sites.keys()):
+            try:
+                self.sites[address] = await self.start(address)
+                logging.getLogger("terminal_host").info("serving on %s", address)
+            except OSError as error:
+                logging.getLogger("terminal_host").warning("cannot serve on %s yet: %s", address, error)
+
+    async def follow(self, interval=INTERFACE_POLL_SECONDS):
+        while True:
+            await self.sync()
+            await asyncio.sleep(interval)
+
+
+async def serve_local_and_network(app, local_port, address, port, tls, relay_port=None, follow=None):
+    """Serve loopback and the network. With `follow` (a function returning the addresses to serve) the network sites
+    follow the interfaces; otherwise the one `address` is bound."""
+    runner = web.AppRunner(app, access_log=None, **SERVER_OPTIONS)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, stop.set)
+    following = None
     try:
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", local_port).start()
-        await web.TCPSite(runner, address, port, ssl_context=tls).start()
+        if follow is None:
+            await web.TCPSite(runner, address, port, ssl_context=tls).start()
+        else:
+            sites = NetworkSites(runner, port, tls, follow)
+            await sites.sync()
+            following = asyncio.create_task(sites.follow())
         if relay_port is not None:
             await web.TCPSite(runner, "127.0.0.1", relay_port).start()
         await stop.wait()
     finally:
+        if following is not None:
+            following.cancel()
+            await asyncio.gather(following, return_exceptions=True)
         await runner.cleanup()
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(signum)
+
+
+def raise_descriptor_limit():
+    """launchd starts the helper with a soft limit of 256 open files. Each tmux child, `ps` and connection takes
+    several, so a burst of requests could use them all and fail anything that opens a file, even a database write.
+    Take what the hard limit allows, up to 4096."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+        except (ValueError, OSError) as error:
+            logging.getLogger("terminal_host").warning("could not raise the open-file limit from %s: %s", soft, error)
+    return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
 
 
 def main(argv=None, *, boot_id=None):
@@ -2463,6 +2612,8 @@ def main(argv=None, *, boot_id=None):
     parser.add_argument("--local-port", type=int, help="Also listen for the local Mac on loopback")
     parser.add_argument("--relay-port", type=int, help="Listen for a private HTTPS proxy on loopback")
     parser.add_argument("--bind-address", type=ipaddress.ip_address, default="127.0.0.1")
+    parser.add_argument("--follow-interfaces", action="store_true",
+                        help="Serve the network listener on every LAN and Tailscale address, as they change")
     parser.add_argument("--tls-certificate", type=Path)
     parser.add_argument("--tls-key", type=Path)
     parser.add_argument("--tmux", default="tmux")
@@ -2477,6 +2628,7 @@ def main(argv=None, *, boot_id=None):
     parser.add_argument("--advertise-url", help="HTTPS endpoint announced to nearby clients")
     parser.add_argument("--advertise-interface", help="IPv4 address of the local interface to announce on")
     args = parser.parse_args(argv)
+    raise_descriptor_limit()
     ssl_context = None
     if args.tls_certificate or args.tls_key:
         if not args.tls_certificate or not args.tls_key:
@@ -2560,10 +2712,13 @@ def main(argv=None, *, boot_id=None):
         app.on_startup.append(advertisement.start)
         app.on_cleanup.append(advertisement.close)
     if args.local_port is None:
-        web.run_app(app, host=str(args.bind_address), port=args.port, ssl_context=ssl_context, access_log=None)
+        web.run_app(app, host=str(args.bind_address), port=args.port, ssl_context=ssl_context, access_log=None,
+                    **SERVER_OPTIONS)
     else:
         asyncio.run(serve_local_and_network(app, args.local_port, str(args.bind_address), args.port,
-                                            ssl_context, args.relay_port))
+                                            ssl_context, args.relay_port,
+                                            follow=(lambda: network_addresses() or [str(args.bind_address)])
+                                            if args.follow_interfaces else None))
 
 
 if __name__ == "__main__":

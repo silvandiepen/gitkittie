@@ -161,7 +161,7 @@ class ContinueTests(unittest.IsolatedAsyncioTestCase):
             "c" * 32: Device("Other", True, projects=frozenset({"website"})),
             "e" * 32: Device("Elsewhere", True, projects=frozenset({"other"})),
         }
-        self.host = Host(Tmux("tmux", {"project": self.socket}), self.credentials, boot_id=self.boot,
+        self.host = Host(Tmux("tmux", {"project": self.socket}, share_seconds=0), self.credentials, boot_id=self.boot,
                          restart_db=self.root / "restarts.sqlite3",
                          projects={"website": Project("Website", self.project, "project")})
         self.sessions = self.host.new_sessions

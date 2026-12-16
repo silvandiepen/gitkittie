@@ -13,6 +13,7 @@ Mac app starts its own helper on `127.0.0.1:47842` ("This Mac"). Overview: `docs
 | `agent_approval.py`, `agent_mode.py` | Approval prompts and permission mode (`/v1/session-approval`, `/v1/session-agent-mode`) |
 | `limit_switch.py` | Pure parts: recognise a limit-reached message, validate fallback settings, pick the account, anti-flapping history |
 | `limit_switch_host.py` | Host side: scan sessions, Ask vs Automatic, the switch itself (`/v1/session-limit-switch`) |
+| `process_tree.py` | Shared process-table read (2 s), one `ps` per pane tree, per-pane answers kept 12 s (`TTLCache`); see Decisions, "Inventory cost and caching" |
 | `sidebar_layout.py`, `session_git.py`, `session_move*.py`, `new_sessions.py`, `project_jobs.py` | Layout store, git per session, moving sessions, new sessions, jobs |
 
 ## Invariants

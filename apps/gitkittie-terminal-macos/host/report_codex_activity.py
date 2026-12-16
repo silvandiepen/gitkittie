@@ -62,6 +62,31 @@ def process_details(pid):
         return None
 
 
+def process_details_many(pids):
+    """`process_details` for several processes with one `ps` instead of one per process. Missing ones are absent."""
+    pids = list(dict.fromkeys(pids))
+    if not pids:
+        return {}
+    if sys.platform.startswith("linux"):
+        return {pid: details for pid in pids if (details := process_details(pid))}
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-o", "pid=", "-o", "ppid=", "-o", "lstart=", "-o", "tty=", "-o", "pgid=", "-o", "tpgid=",
+             "-o", "state=", "-o", "comm=", "-p", ",".join(map(str, pids))],
+            capture_output=True, text=True, timeout=1.5, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in result.stdout.splitlines():
+        try:
+            pid, parent, day, month, date, clock, year, terminal, group, foreground, state, command = line.split(maxsplit=11)
+            found[int(pid)] = ProcessDetails(int(parent), " ".join((day, month, date, clock, year)), terminal,
+                                             "Z" not in state and group == foreground, Path(command.strip()).name)
+        except ValueError:
+            continue
+    return found
+
+
 def agent_on_terminal(details, agent, terminal):
     if not details or details.command not in PROCESS_COMMANDS[agent] or not terminal.startswith("/dev/"):
         return False

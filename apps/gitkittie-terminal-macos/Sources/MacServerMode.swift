@@ -532,6 +532,11 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             options += ["--app-pid", String(ProcessInfo.processInfo.processIdentifier)]
         }
         process.arguments = options + arguments + [operation]
+        // The host answers every device's refreshes and carries the live terminal. On a Mac loaded with builds and
+        // simulators it waited in the same run queue as all of them and timed out ("Can't reach Air"), so it runs at the
+        // interactive QoS: the scheduler serves it before default and background work. The tmux server it starts once
+        // keeps running across host restarts, so the agents and their builds are not raised with it.
+        if operation == "serve" || operation == "watch-app" { process.qualityOfService = .userInteractive }
         return process
     }
 

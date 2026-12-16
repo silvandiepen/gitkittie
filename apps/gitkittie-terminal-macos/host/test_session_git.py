@@ -361,7 +361,7 @@ class HostGitTests(unittest.IsolatedAsyncioTestCase):
             "c" * 32: Device("Viewer", False),
             "d" * 32: Device("Admin", True, restart=True, manage_host=True, shell=True),
         }
-        self.host = Host(Tmux("tmux", {"t": str(self.socket)}), credentials, restart_db=self.root / "db.sqlite3")
+        self.host = Host(Tmux("tmux", {"t": str(self.socket)}, share_seconds=0), credentials, restart_db=self.root / "db.sqlite3")
         self.host.new_sessions.home = self.home
         self.client = TestClient(TestServer(create_app(self.host)))
         await self.client.start_server()

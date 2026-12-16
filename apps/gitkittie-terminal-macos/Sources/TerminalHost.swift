@@ -423,7 +423,7 @@ struct TerminalRestoreResult: Decodable, Identifiable {
     let message: String?
 }
 
-struct TerminalDeviceStats: Decodable {
+struct TerminalDeviceStats: Decodable, Equatable {
     let platform: String
     let uptime_seconds: Int64
     let load_one_minute: Double
@@ -437,7 +437,7 @@ struct TerminalDeviceStats: Decodable {
 }
 
 /// The Terminal host software a host runs: the app's version and build, and for a checkout the last commit.
-struct TerminalHostVersion: Decodable {
+struct TerminalHostVersion: Decodable, Equatable {
     let protocol_version: Int?
     let version: String?
     let build: String?
@@ -661,8 +661,12 @@ struct TerminalHTTP {
         return request
     }
 
-    static func inventory(on host: TerminalHost, freshConnection: Bool = false) async throws -> TerminalInventory {
-        let request = try request(host.endpoint("sessions"), hostID: host.id)
+    static func inventory(on host: TerminalHost, freshConnection: Bool = false,
+                          timeout: TimeInterval = 20) async throws -> TerminalInventory {
+        var request = try request(host.endpoint("sessions"), hostID: host.id)
+        // A busy host answers slowly. Giving up at the 8 s default marked it offline although it was only slow; the last
+        // inventory stays on screen meanwhile.
+        request.timeoutInterval = timeout
         let (data, response) = try await load(request, on: host, freshConnection: freshConnection)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw TerminalHostError.http(code) }

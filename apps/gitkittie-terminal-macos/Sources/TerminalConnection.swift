@@ -18,6 +18,29 @@ struct TerminalAttachmentRecovery {
     }
 }
 
+/// How long to wait before attaching again after an attachment ended without the user asking: 1, 2, 4, 8 s, then every
+/// 15 s for as long as the pane is open. A host that restarted, a network that changed or a sleeping Mac all end an
+/// attachment; the pane must find its way back by itself instead of sitting on a dead screen until the next inventory.
+struct TerminalReconnectBackoff {
+    static let delays: [TimeInterval] = [1, 2, 4, 8, 15]
+    private(set) var failures = 0
+    /// "Keep Trying": a steady 5 s from now on, with no more diagnosis.
+    private(set) var keepsTrying = false
+
+    mutating func nextDelay() -> TimeInterval {
+        defer { failures += 1 }
+        if keepsTrying { return 5 }
+        return Self.delays[min(failures, Self.delays.count - 1)]
+    }
+
+    mutating func keepTrying() { keepsTrying = true }
+
+    mutating func reset() {
+        failures = 0
+        keepsTrying = false
+    }
+}
+
 @MainActor
 @Observable final class TerminalConnection {
     nonisolated static let takeInputOnTypingKey = "terminal.takeInputOnTyping"
@@ -84,6 +107,7 @@ struct TerminalAttachmentRecovery {
         mayRestart = false
         problem = nil
         replaced = false
+        TerminalOpenTrace.mark("attach-request")
         stream.resume()
         defer {
             stream.cancel(with: .goingAway, reason: nil)
@@ -106,8 +130,12 @@ struct TerminalAttachmentRecovery {
                 guard socket === stream else { return }
                 switch message {
                 case .data(let data):
+                    TerminalOpenTrace.mark("first-bytes")
                     if target.isNativeITerm { screenCapture = data }
-                    else if let output { output(data) }
+                    else if let output {
+                        output(data)
+                        TerminalOpenTrace.mark("first-render")
+                    }
                     else if buffered.count + data.count <= 512 * 1024 { buffered.append(data) }
                     else {
                         problem = "The terminal renderer could not keep up with the host."
@@ -115,6 +143,7 @@ struct TerminalAttachmentRecovery {
                     }
                 case .string(let text):
                     let state = try JSONDecoder().decode(Controller.self, from: Data(text.utf8))
+                    TerminalOpenTrace.mark("controller")
                     if state.revision >= revision {
                         let firstState = !connected
                         revision = state.revision
@@ -157,6 +186,7 @@ struct TerminalAttachmentRecovery {
         self.output = output
         if let output, !buffered.isEmpty {
             output(buffered)
+            TerminalOpenTrace.mark("first-render")
             buffered.removeAll(keepingCapacity: false)
         }
     }

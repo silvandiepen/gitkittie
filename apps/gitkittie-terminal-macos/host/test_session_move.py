@@ -607,7 +607,7 @@ class TwoHostTests(RepositoryCase, unittest.IsolatedAsyncioTestCase):
     async def start_host(self, name, home, projects):
         socket = str(self.root / f"{name}.sock")
         self.addCleanup(lambda: subprocess.run(["tmux", "-S", socket, "kill-server"], capture_output=True))
-        host = Host(Tmux("tmux", {"default": socket}), {"a" * 32: self.mac, "b" * 32: Device("Viewer", False)},
+        host = Host(Tmux("tmux", {"default": socket}, share_seconds=0), {"a" * 32: self.mac, "b" * 32: Device("Viewer", False)},
                     boot_id=f"boot-{name}", restart_db=self.root / f"{name}.sqlite3", name=name,
                     projects={"code": Project("Code", projects, "default")})
         host.new_sessions.home = home
