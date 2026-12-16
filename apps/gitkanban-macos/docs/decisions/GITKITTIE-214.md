@@ -26,10 +26,11 @@ and `updated_at` says how old that is.
   writes into the group's folder through `containerURL(forSecurityApplicationGroupIdentifier:)`; Terminal reads the same
   folder. Terminal being unsandboxed it could read the folder by path alone, but with the entitlement macOS treats it as
   a member and does not ask the person for access to another app's data. One shared group, no other channel.
-- **iOS.** The group `group.app.hakobs.gitkittie.shared` is added to both iOS apps. An App Group on iOS must be in each
-  app's provisioning profile; automatic signing adds it when the profile is made. Result of the signed device build is in
-  the pull request. If a profile lacks it, the entitlement is taken out on iOS and Terminal's Reviews entry shows
-  without a count (the link still works).
+- **iOS.** The group `group.app.hakobs.gitkittie.shared` is added to Tasks iOS. An App Group on iOS must be in the
+  app's provisioning profile; a signed device build with automatic signing (`-allowProvisioningUpdates`, team
+  38MGF83L2L) succeeded and the built app carries both its own group and the shared one. Terminal iOS cannot join yet:
+  its own device build fails on the profile's groups with or without the new one (see Terminal's `docs/Decisions.md`),
+  so on iOS Terminal's Reviews entry shows without a count until that is fixed. The link works.
 
 ## Not done
 
