@@ -42,8 +42,12 @@ extension View {
 struct GitKittieTerminalApp: App {
     #if os(macOS)
     @NSApplicationDelegateAdaptor(TerminalMacAppDelegate.self) private var appDelegate
+    init() { TerminalHangWatchdog.shared.start() }
     #else
-    init() { TerminalNotifications.shared.activate() }
+    init() {
+        TerminalHangWatchdog.shared.start()
+        TerminalNotifications.shared.activate()
+    }
     #endif
 
     var body: some Scene {
@@ -446,6 +450,9 @@ struct TerminalBrowser: View {
     @State private var restoreProblems: [UUID: String] = [:]
     @State private var appearanceAfterStats: TerminalHost?
     @State private var preferredCompactColumn = NavigationSplitViewColumn.sidebar
+    @State private var savedHostsMemo = MemoizedDecoding<[TerminalHost]>()
+    @State private var sidebarOrderMemo = MemoizedDecoding<TerminalSidebarOrder>()
+    @State private var favoritesMemo = MemoizedDecoding<Set<[String]>>()
     @State private var revisions = InventoryRevisions()
     @State private var healthBook = TerminalHostHealthBook()
     private var inventoryRevision: InventoryRevisions { revisions }
@@ -487,10 +494,10 @@ struct TerminalBrowser: View {
     @AppStorage("terminal.lastOpenedSession") private var lastOpenedSession = Data()
     #endif
 
-    private var savedHosts: [TerminalHost] { (try? JSONDecoder().decode([TerminalHost].self, from: stored)) ?? [] }
+    private var savedHosts: [TerminalHost] { savedHostsMemo.decode(stored, fallback: []) }
 
     private var sidebarOrder: TerminalSidebarOrder {
-        (try? JSONDecoder().decode(TerminalSidebarOrder.self, from: storedSidebarOrder)) ?? TerminalSidebarOrder()
+        sidebarOrderMemo.decode(storedSidebarOrder, fallback: TerminalSidebarOrder())
     }
 
     private var hosts: [TerminalHost] {
@@ -1185,7 +1192,7 @@ struct TerminalBrowser: View {
     }
 
     private var favoriteSessions: Set<[String]> {
-        (try? JSONDecoder().decode(Set<[String]>.self, from: storedFavorites)) ?? []
+        favoritesMemo.decode(storedFavorites, fallback: [])
     }
 
     private func toggleFavorite(_ key: [String]) {
@@ -2873,7 +2880,7 @@ struct TerminalBrowser: View {
                 guard !Task.isCancelled else { return }
                 guard inventoryRevision[id, default: 0] == revision else { continue }
                 if let inventory {
-                    applyInventory(inventory, hostID: id)
+                    TerminalHangContext.run("apply inventory") { applyInventory(inventory, hostID: id) }
                     #if os(macOS)
                     if sessionLinkRequest == nil, let host = hosts.first(where: { $0.id == id }) {
                         openInitialSession(on: host, inventory: inventory)
@@ -2889,7 +2896,7 @@ struct TerminalBrowser: View {
         #endif
         await answerNotificationRequest()
         answerLimitRequest()
-        saveInventory()
+        TerminalHangContext.run("save inventory") { saveInventory() }
         let live = Set(inboxSources.flatMap { source in source.sessions.map { TerminalInboxModel.liveKey(hostID: source.host.id, session: $0) } })
         inbox.track(inboxItems, live: live)
     }
@@ -3087,6 +3094,7 @@ struct TerminalBrowser: View {
             collapsedProjects.remove(ProjectGroup(hostID: host.id, projectID: projectID))
         }
         let target = SessionSelection(hostID: host.id, session: session)
+        TerminalOpenTrace.begin("\(host.name)/\(session.name)")
         inboxOpen = false
         #if os(macOS)
         if !session.isLogin, session.job_id == nil {

@@ -99,6 +99,7 @@ struct TerminalReconnectBackoff {
         mayRestart = false
         problem = nil
         replaced = false
+        TerminalOpenTrace.mark("attach-request")
         stream.resume()
         defer {
             stream.cancel(with: .goingAway, reason: nil)
@@ -121,8 +122,12 @@ struct TerminalReconnectBackoff {
                 guard socket === stream else { return }
                 switch message {
                 case .data(let data):
+                    TerminalOpenTrace.mark("first-bytes")
                     if target.isNativeITerm { screenCapture = data }
-                    else if let output { output(data) }
+                    else if let output {
+                        output(data)
+                        TerminalOpenTrace.mark("first-render")
+                    }
                     else if buffered.count + data.count <= 512 * 1024 { buffered.append(data) }
                     else {
                         problem = "The terminal renderer could not keep up with the host."
@@ -130,6 +135,7 @@ struct TerminalReconnectBackoff {
                     }
                 case .string(let text):
                     let state = try JSONDecoder().decode(Controller.self, from: Data(text.utf8))
+                    TerminalOpenTrace.mark("controller")
                     if state.revision >= revision {
                         let firstState = !connected
                         revision = state.revision
@@ -172,6 +178,7 @@ struct TerminalReconnectBackoff {
         self.output = output
         if let output, !buffered.isEmpty {
             output(buffered)
+            TerminalOpenTrace.mark("first-render")
             buffered.removeAll(keepingCapacity: false)
         }
     }
