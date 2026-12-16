@@ -1,5 +1,6 @@
 import SwiftUI
 import Security
+import os
 #if os(macOS)
 import AppKit
 import ServiceManagement
@@ -274,10 +275,12 @@ struct TerminalSheet<Content: View, SecondaryActions: View, PrimaryActions: View
     }
 }
 
-private struct HostViewState: Codable {
+private struct HostViewState: Codable, Equatable {
     var sessions: [TerminalSession] = []
     var problem: String?
     var needsKeychainAccess: Bool?
+    /// The last answer is kept while a refresh is failing and the host is not yet offline.
+    var stale: Bool?
     var socketErrors: [String: String] = [:]
     var lastSeen: Date?
     var projects: [TerminalProject]?
@@ -340,6 +343,37 @@ private struct HostViewState: Codable {
     }
 }
 
+/// The last inventory of each host, kept in the caches folder so the sidebar has sessions the moment the app opens.
+/// Written off the main thread, and only when it changed. (It used to be encoded and stored in user defaults on the main
+/// thread after every poll, which also redrew the window.)
+private enum TerminalInventoryCache {
+    private static let queue = DispatchQueue(label: "app.hakobs.gitkittie.terminal.inventory-cache", qos: .utility)
+    private static var written: Data?
+    private static let log = Logger(subsystem: "app.hakobs.gitkittie.terminal", category: "timing")
+
+    private static var url: URL {
+        URL.cachesDirectory.appending(path: "terminal-inventory.json")
+    }
+
+    static func load() -> [UUID: HostViewState]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode([UUID: HostViewState].self, from: data)
+    }
+
+    static func save(_ states: [UUID: HostViewState]) {
+        queue.async {
+            do {
+                let data = try JSONEncoder().encode(states)
+                guard data != written else { return }
+                try data.write(to: url, options: .atomic)
+                written = data
+            } catch {
+                log.error("could not save the inventory cache: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+}
+
 struct TerminalBrowser: View {
     private struct SessionTarget: Identifiable {
         let id = UUID()
@@ -359,7 +393,6 @@ struct TerminalBrowser: View {
     }
     @AppStorage("terminal.hosts") private var stored = Data()
     @AppStorage("terminal.sidebarOrder") private var storedSidebarOrder = Data()
-    @AppStorage("terminal.inventory") private var cachedInventory = Data()
     @AppStorage("terminal.groupByProject") private var groupByProject = false
     @AppStorage(LastTerminalRestart.storageKey) private var lastRestart = Data()
     @State private var states: [UUID: HostViewState] = [:]
@@ -413,7 +446,9 @@ struct TerminalBrowser: View {
     @State private var restoreProblems: [UUID: String] = [:]
     @State private var appearanceAfterStats: TerminalHost?
     @State private var preferredCompactColumn = NavigationSplitViewColumn.sidebar
-    @State private var inventoryRevision: [UUID: Int] = [:]
+    @State private var revisions = InventoryRevisions()
+    @State private var healthBook = TerminalHostHealthBook()
+    private var inventoryRevision: InventoryRevisions { revisions }
     @State private var sessionLinkRequest: URL?
     @State private var sessionLinkWork: Task<Void, Never>?
     @State private var problem: String?
@@ -1455,12 +1490,19 @@ struct TerminalBrowser: View {
         .onChange(of: TerminalNotifications.shared.pendingAnswer, initial: true) { _, _ in answerNotificationRequest() }
         .onChange(of: TerminalNotifications.shared.pendingLimit, initial: true) { _, _ in answerLimitRequest() }
         .task(id: stored) {
-            restoreInventory()
+            await restoreInventory()
             while !Task.isCancelled {
                 await refresh(hosts)
-                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                // A host that failed is tried again after 1, 2, 4 s… instead of waiting out the 8 s poll.
+                let delay = healthBook.nextDelay(for: hosts.map(\.id))
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await refresh(hosts) }
+        }
+        #endif
         .task(id: usageHosts.map(\.id)) {
             while !Task.isCancelled {
                 await usage.refresh(usageHosts)
@@ -1650,6 +1692,11 @@ struct TerminalBrowser: View {
             }
             if let restoreIssue = restoreProblems[host.id] {
                 Text(restoreIssue).font(.caption).foregroundStyle(.orange)
+            }
+            if state.stale == true {
+                Label("Updating…", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("terminal-host-updating")
             }
             if let issue = state.problem {
                 availabilityRow(issue, lastSeen: state.lastSeen)
@@ -2792,7 +2839,7 @@ struct TerminalBrowser: View {
     }
 
     private func refresh(_ hosts: [TerminalHost], manual: Bool = false) async {
-        await withTaskGroup(of: (UUID, Int, TerminalInventory?, String?, Bool).self) { tasks in
+        await withTaskGroup(of: (UUID, Int, TerminalInventory?, String?, Bool, Bool).self) { tasks in
             for host in hosts where manual || !retryingHosts.contains(host.id) {
                 inventoryRevision[host.id, default: 0] += 1
                 let revision = inventoryRevision[host.id, default: 0]
@@ -2808,15 +2855,21 @@ struct TerminalBrowser: View {
                 }
                 #endif
                 tasks.addTask {
-                    do { return (host.id, revision, try await TerminalHTTP.inventory(on: host, freshConnection: manual), nil, false) }
+                    do { return (host.id, revision, try await TerminalHTTP.inventory(on: host, freshConnection: manual), nil, false, false) }
                     catch TerminalHostError.credentials(let status) {
                         return (host.id, revision, nil, TerminalHostError.credentials(status).localizedDescription,
-                                status == errSecInteractionNotAllowed || status == errSecAuthFailed)
+                                status == errSecInteractionNotAllowed || status == errSecAuthFailed, true)
                     }
-                    catch { return (host.id, revision, nil, error.localizedDescription, false) }
+                    catch TerminalHostError.untrustedCertificate {
+                        return (host.id, revision, nil, TerminalHostError.untrustedCertificate.localizedDescription, false, true)
+                    }
+                    catch TerminalHostError.http(let code) where code == 401 || code == 403 {
+                        return (host.id, revision, nil, TerminalHostError.http(code).localizedDescription, false, true)
+                    }
+                    catch { return (host.id, revision, nil, error.localizedDescription, false, false) }
                 }
             }
-            for await (id, revision, inventory, error, needsKeychainAccess) in tasks {
+            for await (id, revision, inventory, error, needsKeychainAccess, definitive) in tasks {
                 guard !Task.isCancelled else { return }
                 guard inventoryRevision[id, default: 0] == revision else { continue }
                 if let inventory {
@@ -2827,8 +2880,7 @@ struct TerminalBrowser: View {
                     }
                     #endif
                 } else {
-                    states[id, default: HostViewState()].problem = error
-                    states[id]?.needsKeychainAccess = needsKeychainAccess
+                    refreshFailed(hostID: id, error: error, needsKeychainAccess: needsKeychainAccess, definitive: definitive)
                 }
             }
         }
@@ -2840,6 +2892,24 @@ struct TerminalBrowser: View {
         saveInventory()
         let live = Set(inboxSources.flatMap { source in source.sessions.map { TerminalInboxModel.liveKey(hostID: source.host.id, session: $0) } })
         inbox.track(inboxItems, live: live)
+    }
+
+    /// A refresh failed. Keep the last good inventory (marked as updating) until the host has failed for long enough to
+    /// count as offline; an answer that retrying cannot change (credentials, certificate, a refused token) shows at once.
+    private func refreshFailed(hostID id: UUID, error: String?, needsKeychainAccess: Bool, definitive: Bool) {
+        let now = Date.now
+        let health = healthBook.failed(id, at: now)
+        let hasInventory = states[id]?.lastSeen != nil
+        guard definitive || !hasInventory || health.isOffline(at: now) else {
+            if states[id]?.stale != true { states[id]?.stale = true }
+            return
+        }
+        var state = states[id, default: HostViewState()]
+        state.problem = error
+        state.needsKeychainAccess = needsKeychainAccess
+        state.stale = nil
+        if let seen = healthBook.lastSeen[id] { state.lastSeen = seen }
+        if state != states[id] { states[id] = state }
     }
 
     private func applyInventory(_ inventory: TerminalInventory, hostID id: UUID) {
@@ -2855,12 +2925,17 @@ struct TerminalBrowser: View {
         }
         let retained = (previous?.sessions ?? []).filter { inventory.errors[$0.socket] != nil }
         let timestamp = Date.now
-        deviceStats[id] = inventory.device_stats
+        // Load and memory move every poll; redrawing the sidebar for them every eight seconds is not worth it.
+        if let stats = inventory.device_stats, healthBook.shouldPublishStats(stats.load_one_minute, for: id, current: deviceStats[id], new: stats, at: timestamp) {
+            deviceStats[id] = stats
+        }
         let responding = Set(inventory.online_sources ?? inventory.sessions.map(\.socket))
         let known = responding.union(inventory.errors.keys)
-        var sourceLastSeen = (previous?.sourceLastSeen ?? [:]).filter { known.contains($0.key) }
-        for source in responding { sourceLastSeen[source] = timestamp }
-        states[id] = HostViewState(sessions: inventory.sessions + retained,
+        healthBook.succeeded(id, sources: responding, at: timestamp)
+        // The timestamps of this poll live in the health book, not in the state: a poll that found nothing new must
+        // not change the state, or every view that reads it is redrawn every eight seconds.
+        let sourceLastSeen = (healthBook.sourceSeen[id] ?? [:]).filter { known.contains($0.key) }
+        let next = HostViewState(sessions: inventory.sessions + retained,
                                    socketErrors: inventory.errors,
                                    lastSeen: timestamp, projects: inventory.projects,
                                    recoverable: inventory.recoverable, sourceLastSeen: sourceLastSeen,
@@ -2884,6 +2959,10 @@ struct TerminalBrowser: View {
                                    sidebarShared: inventory.sidebar == nil ? nil : true,
                                    sidebarMayEdit: inventory.sidebar?.may_edit,
                                    inboxShared: inventory.inbox == nil ? nil : true)
+        var comparable = next
+        comparable.lastSeen = previous?.lastSeen
+        comparable.sourceLastSeen = previous?.sourceLastSeen
+        if comparable != previous { states[id] = next }
         if let remote = inventory.inbox, let host = hosts.first(where: { $0.id == id }) { inbox.receive(remote, from: host) }
         if let remote = inventory.sidebar { receiveSidebar(remote, hostID: id) }
         followSelectionToSuccessor(in: inventory.sessions, hostID: id)
@@ -3036,18 +3115,21 @@ struct TerminalBrowser: View {
         preferredCompactColumn = .sidebar
     }
 
-    private func restoreInventory() {
-        guard let previous = try? JSONDecoder().decode([UUID: HostViewState].self, from: cachedInventory) else { return }
+    /// Show the last known inventory at once, marked as updating (never as offline): the host is probably fine and
+    /// answers within a second, and its sessions are what the person came for.
+    private func restoreInventory() async {
+        UserDefaults.standard.removeObject(forKey: "terminal.inventory")
+        guard let previous = await Task.detached(priority: .userInitiated, operation: { TerminalInventoryCache.load() }).value else { return }
         for host in hosts where states[host.id] == nil {
             guard var state = previous[host.id] else { continue }
-            state.problem = "Connecting to host…"
+            state.problem = nil
+            state.stale = true
             states[host.id] = state
         }
     }
 
     private func saveInventory() {
-        let previous = states.filter { $0.value.lastSeen != nil }
-        if let encoded = try? JSONEncoder().encode(previous) { cachedInventory = encoded }
+        TerminalInventoryCache.save(states.filter { $0.value.lastSeen != nil && $0.value.problem == nil })
         #if os(iOS)
         let available = hosts.flatMap { host -> [TerminalScreenshotTarget] in
             guard let state = states[host.id], state.imageUploads == true else { return [] }
@@ -3057,7 +3139,11 @@ struct TerminalBrowser: View {
                                                 hostName: host.name, sessionName: session.name)
             }
         }
-        do { try TerminalScreenshotInbox.publish(available) }
+        guard healthBook.publishedScreenshotTargets != available else { return }
+        do {
+            try TerminalScreenshotInbox.publish(available)
+            healthBook.publishedScreenshotTargets = available
+        }
         catch {
             // The share target shows the storage error in its own UI.
         }
