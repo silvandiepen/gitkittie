@@ -46,6 +46,8 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: app.hakobs.gitkittie.terminal.session
             CFBundleURLSchemes: [gitkittie-terminal]
+        # Whether GitKittie Tasks is installed, for the Reviews entry under Needs you.
+        LSApplicationQueriesSchemes: [gitkittie-tasks]
         NSLocalNetworkUsageDescription: Find GitKittie Terminal hosts on your local network.
         NSBonjourServices:
           - _gkt-terminal._tcp
@@ -54,6 +56,12 @@ targets:
             UTTypeConformsTo: [public.data]
           - UTTypeIdentifier: app.hakobs.gitkittie.terminal.sidebar-device
             UTTypeConformsTo: [public.data]
+    # Not sandboxed. The group is only for the waiting-reviews count GitKittie Tasks publishes (Decisions.md, "Reviews
+    # under Needs you"): with it macOS treats this app as a member and does not ask to reach another app's data.
+    entitlements:
+      path: TerminalMac.entitlements
+      properties:
+        com.apple.security.application-groups: [38MGF83L2L.app.hakobs.gitkittie.shared]
     dependencies:
       - package: SwiftTerm
       - package: GitPont
@@ -84,7 +92,7 @@ targets:
     entitlements:
       path: TerminalMobile.entitlements
       properties:
-        com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal]
+        com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal, group.app.hakobs.gitkittie.shared]
     dependencies:
       - package: SwiftTerm
       - package: GitPont

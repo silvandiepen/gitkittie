@@ -407,6 +407,7 @@ struct TerminalBrowser: View {
     /// The "Needs you" inbox is showing in the detail column instead of a session.
     @State private var inboxOpen = false
     @State private var inbox = TerminalInboxModel()
+    @State private var reviews = TerminalReviewsModel()
     /// The restore chain of the selected session. A session that continues on another account (or is restored) is a new
     /// tmux session with a new id, so the selection follows the chain rather than the id.
     @State private var selectionLineage: String?
@@ -1033,6 +1034,37 @@ struct TerminalBrowser: View {
         .accessibilityIdentifier("terminal-inbox-entry")
     }
 
+    /// Under "Needs you": the reviews waiting in GitKittie Tasks. Opens Tasks on its Reviews list; hidden when Tasks is
+    /// not installed. The badge shows only when the count is known and above 0.
+    @ViewBuilder private var reviewsEntry: some View {
+        if reviews.tasksInstalled {
+            let count = reviews.count ?? 0
+            Button { reviews.open() } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: count > 0 ? "checkmark.seal.fill" : "checkmark.seal")
+                        .foregroundStyle(count > 0 ? Color.orange : Color.secondary)
+                        .frame(width: 20)
+                    Text("Reviews").font(.body.weight(.medium))
+                    Spacer(minLength: 4)
+                    if count > 0 {
+                        Text(count.formatted())
+                            .font(.caption.weight(.semibold)).monospacedDigit()
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.22), in: Capsule())
+                    }
+                }
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            #if os(macOS)
+            .selectionDisabled()
+            #endif
+            .accessibilityLabel(count > 0 ? "Reviews, \(count) waiting. Opens Tasks" : "Reviews. Opens Tasks")
+            .accessibilityIdentifier("terminal-reviews-entry")
+        }
+    }
+
     #if os(iOS)
     private var mobileWorkspace: some View {
         NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
@@ -1048,7 +1080,7 @@ struct TerminalBrowser: View {
                     }
                     .onMove(perform: moveDevices)
                 } else {
-                    Section { inboxEntry }
+                    Section { inboxEntry; reviewsEntry }
                     sessionSections
                 }
             }
@@ -1128,6 +1160,7 @@ struct TerminalBrowser: View {
             List {
                 Section {
                     inboxEntry
+                    reviewsEntry
                     Button {
                         showingFavorites = false
                         inboxOpen = false
@@ -2899,6 +2932,7 @@ struct TerminalBrowser: View {
     }
 
     private func refresh(_ hosts: [TerminalHost], manual: Bool = false) async {
+        reviews.reload()
         await withTaskGroup(of: (UUID, Int, TerminalInventory?, String?, Bool, Bool).self) { tasks in
             for host in hosts where manual || !retryingHosts.contains(host.id) {
                 inventoryRevision[host.id, default: 0] += 1

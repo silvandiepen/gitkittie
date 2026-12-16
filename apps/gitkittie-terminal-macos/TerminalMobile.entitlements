@@ -5,6 +5,7 @@
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>group.app.hakobs.gitkittie.terminal</string>
+		<string>group.app.hakobs.gitkittie.shared</string>
 	</array>
 </dict>
 </plist>

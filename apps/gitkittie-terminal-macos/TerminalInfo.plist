@@ -31,6 +31,10 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>gitkittie-tasks</string>
+	</array>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_gkt-terminal._tcp</string>
