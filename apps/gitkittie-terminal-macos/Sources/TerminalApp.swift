@@ -966,7 +966,9 @@ struct TerminalBrowser: View {
                             detachSelection()
                             saveInventory()
                             Task { await refresh([host]) }
-                        } : nil)
+                        } : nil,
+                        problemAction: { action in handleProblemAction(action, on: host, session: target, state: state) },
+                        canWake: host.wakeRelayURL != nil && !host.isLocal)
                 .id(selection)
                 #if os(iOS)
                 .environment(\.terminalDraft, Binding(
@@ -1706,20 +1708,9 @@ struct TerminalBrowser: View {
                     .accessibilityIdentifier("terminal-host-updating")
             }
             if let issue = state.problem {
-                availabilityRow(issue, lastSeen: state.lastSeen)
-                if host.wakeRelayURL != nil, !host.isLocal {
-                    if let phase = wakingHosts[host.id] {
-                        ProgressView(phase.rawValue).controlSize(.small)
-                    } else {
-                        Button("Wake Host", systemImage: "bolt") {
-                            Task { await wake(host) }
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(retryingHosts.contains(host.id))
-                    }
-                    if let wakeIssue = wakeProblems[host.id] {
-                        Text(wakeIssue).font(.caption).foregroundStyle(.orange)
-                    }
+                hostProblemCard(for: host, issue: issue, state: state)
+                if let wakeIssue = wakeProblems[host.id] {
+                    Text(wakeIssue).font(.caption).foregroundStyle(.orange)
                 }
                 #if os(macOS)
                 if state.needsKeychainAccess == true {
@@ -2779,6 +2770,32 @@ struct TerminalBrowser: View {
         }
     }
 
+    /// A host problem in the sidebar says what is wrong and offers what can be done about it, with the same card the pane uses.
+    @ViewBuilder private func hostProblemCard(for host: TerminalHost, issue: String, state: HostViewState) -> some View {
+        let refused = issue.contains("rejected") || issue.contains("Keychain")
+        let seen = state.lastSeen.map { " Last seen \($0.formatted(.relative(presentation: .named)))." } ?? ""
+        let problem = TerminalProblem(
+            cause: refused ? .notAllowed : .unreachable,
+            title: refused ? "\(host.name) needs this device paired again" : "Can’t reach \(host.name)",
+            detail: issue + seen,
+            raw: "Host: \(host.name)\nAddress: \(host.url.absoluteString)\nError: \(issue)")
+        if let phase = wakingHosts[host.id] {
+            ProgressView(phase.rawValue).controlSize(.small)
+        } else {
+            TerminalProblemCard(problem: problem,
+                                actions: TerminalProblemCard.actions(for: problem, canWake: host.wakeRelayURL != nil && !host.isLocal)) { action in
+                switch action {
+                case .tryAgain: Task { await retryConnection(to: host) }
+                case .wake: Task { await wake(host) }
+                case .hostSettings: if host.isLocal { showingStats = host } else { editingWakeRelay = host }
+                case .pairAgain: adding = true
+                default: break
+                }
+            }
+            .disabled(retryingHosts.contains(host.id))
+        }
+    }
+
     private func availabilityRow(_ issue: String, lastSeen: Date?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(issue).foregroundStyle(.secondary)
@@ -2801,6 +2818,27 @@ struct TerminalBrowser: View {
         }
     }
     #endif
+
+    /// What a problem card asks of the workspace.
+    private func handleProblemAction(_ action: TerminalProblemAction, on host: TerminalHost, session: TerminalSession,
+                                     state: HostViewState) {
+        let destination = state.projects.map { [SessionDestination(host: host, projects: $0)] }
+        switch action {
+        case .wake: Task { await wake(host) }
+        case .hostSettings:
+            if !host.isLocal { editingWakeRelay = host }
+            else if canEditAppearance(host) { editingAppearance = host }
+            else { showingStats = host }
+        case .restore:
+            if let destination, let source = state.recoverable?.first(where: { $0.name == session.name }) {
+                starting = NewSessionDestinations(choices: destination, recovery: source)
+            }
+        case .startNew:
+            if let destination { starting = NewSessionDestinations(choices: destination, preferredHost: host.id) }
+        case .pairAgain: adding = true
+        case .tryAgain, .keepTrying, .openReadOnly, .close: break
+        }
+    }
 
     private func retryConnection(to host: TerminalHost) async {
         guard wakingHosts[host.id] == nil, retryingHosts.insert(host.id).inserted else { return }
@@ -3846,6 +3884,10 @@ private struct SessionPane: View {
     let moveSession: (() -> Void)?
     /// Present for a session in a git repository when this device may use git there.
     let git: SessionGit?
+    /// Lets the workspace do what a problem card offers that the pane cannot: wake, host settings, restore, start new, pair.
+    let problemAction: (TerminalProblemAction) -> Void
+    let canWake: Bool
+    @State private var diagnosis: TerminalProblem?
     @State private var showingChanges = false
     @AppStorage(TerminalConnection.takeInputOnTypingKey) private var takeInputOnTyping = false
     @AppStorage(TerminalConnection.takeInputOnFocusKey) private var takeInputOnFocus = true
@@ -4371,6 +4413,12 @@ private struct SessionPane: View {
         return commands
     }
 
+    @ViewBuilder private var connectionNotices: some View {
+        if let problem = connection.connected ? nil : availabilityIssue {
+            Text(problem).font(.callout).foregroundStyle(.orange).padding(8)
+        }
+    }
+
     private var sessionContent: some View {
         VStack(spacing: 0) {
             if uploadingImage {
@@ -4406,14 +4454,7 @@ private struct SessionPane: View {
                 Label(imageProblem, systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(.orange).padding(8)
             }
-            if reconnecting, !connection.connected {
-                Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.callout).foregroundStyle(.secondary).padding(8)
-                    .accessibilityIdentifier("terminal-reconnecting")
-            }
-            if let problem = connection.connected ? nil : availabilityIssue {
-                Text(problem).font(.callout).foregroundStyle(.orange).padding(8)
-            }
+            connectionNotices
             if terminal.isLogin, connection.connected, let url = connection.signInURL, let domain = url.host() {
                 HStack {
                     Link(destination: url) {
@@ -4463,12 +4504,7 @@ private struct SessionPane: View {
                         #endif
                         .allowsHitTesting(false)
                 }
-                TerminalConnectingOverlay(
-                    hostName: host.name, sessionName: terminal.name,
-                    backdropKey: TerminalScreenBackdrop.key(host: host, session: terminal), fontSize: fontSize,
-                    active: !connection.connected && !showsChat, reconnecting: reconnecting,
-                    problem: connection.connected ? nil : connection.problem,
-                    retry: { recovery = TerminalAttachmentRecovery(); reconnect() })
+                connectingOverlay
                 #if os(iOS)
                 if let historyDrag {
                     InlineTerminalHistory(host: host, session: terminal, fontSize: fontSize, distance: historyDrag.distance) {
@@ -4621,42 +4657,11 @@ private struct SessionPane: View {
             if canReceiveSharedScreenshot { await deliverSharedScreenshots() }
         }
         #endif
-        .task(id: attempt) {
-            if !terminal.isNativeITerm { await TerminalScreenBackdrop.refresh(host: host, session: terminal) }
-        }
-        .task(id: Attachment(retry: attempt, hasViewport: connection.hasViewport)) {
-            let current = connection
-            // Links to the session's own machine open in the preview; others take the system's route.
-            current.openLocalLink = { url in
-                guard TerminalPreviewAddress.isLoopback(url.host()) else { return false }
-                linkRequest = url
-                return true
-            }
-            guard current.hasViewport else { return }
-            let initialInput = requestInitialInput && attempt == 0
-            var requestInput = initialInput || wantsRestoredInput
-            #if os(macOS)
-            requestInput = requestInput || (autoInput && attempt == 0)
-            #endif
-            await current.run(host: host, target: terminal, requestInput: requestInput)
-            guard !Task.isCancelled, connection === current else { return }
-            if current.replaced {
-                // Retrying this session cannot work: it no longer exists. Let the workspace find the one that continues it.
-                sessionReplaced()
-                return
-            }
-            recovery.ended(wasConnected: current.wasConnected, at: .now)
-            // Attach again without waiting for the inventory to say the host is back.
-            if current.wasConnected { reconnectBackoff.reset() }
-            let delay = reconnectBackoff.nextDelay()
-            reconnecting = true
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            guard !Task.isCancelled, connection === current, !current.connected else { return }
-            reconnect()
-        }
+        .task(id: Attachment(retry: attempt, hasViewport: connection.hasViewport)) { await runAttachment() }
         .onChange(of: connection.connected) { _, connected in
             if connected {
                 reconnecting = false
+                diagnosis = nil
                 reconnectBackoff.reset()
             }
         }
@@ -4983,6 +4988,73 @@ private struct SessionPane: View {
                          onPinch: terminal.isNativeITerm ? nil : zoomText,
                          onHistoryDrag: connection.connected ? updateHistoryDrag : nil)
         #endif
+    }
+
+    private func runAttachment() async {
+        let current = connection
+        if !terminal.isNativeITerm, !current.connected { Task { await TerminalScreenBackdrop.refresh(host: host, session: terminal) } }
+        // Links to the session's own machine open in the preview; others take the system's route.
+        current.openLocalLink = { url in
+            guard TerminalPreviewAddress.isLoopback(url.host()) else { return false }
+            linkRequest = url
+            return true
+        }
+        guard current.hasViewport else { return }
+        let initialInput = requestInitialInput && attempt == 0
+        var requestInput = initialInput || wantsRestoredInput
+        #if os(macOS)
+        requestInput = requestInput || (autoInput && attempt == 0)
+        #endif
+        await current.run(host: host, target: terminal, requestInput: requestInput)
+        guard !Task.isCancelled, connection === current else { return }
+        if current.replaced {
+            // Retrying this session cannot work: it no longer exists. Let the workspace find the one that continues it.
+            sessionReplaced()
+            return
+        }
+        recovery.ended(wasConnected: current.wasConnected, at: .now)
+        // Attach again without waiting for the inventory to say the host is back.
+        if current.wasConnected { reconnectBackoff.reset() }
+        // After a few failed tries ask the host what is wrong, and say so with a card instead of a spinner.
+        if reconnectBackoff.failures >= 3, !reconnectBackoff.keepsTrying, diagnosis == nil {
+            diagnosis = await TerminalDiagnosis.run(host: host, session: terminal, attachError: current.problem)
+            guard !Task.isCancelled, connection === current else { return }
+        }
+        let delay = reconnectBackoff.nextDelay()
+        reconnecting = true
+        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        guard !Task.isCancelled, connection === current, !current.connected else { return }
+        reconnect()
+    }
+
+    private var connectingOverlay: some View {
+        TerminalConnectingOverlay(
+            hostName: host.name, sessionName: terminal.name,
+            backdropKey: TerminalScreenBackdrop.key(host: host, session: terminal), fontSize: fontSize,
+            active: !connection.connected && !showsChat, reconnecting: reconnecting,
+            problem: connection.connected ? nil : connection.problem,
+            retry: { recovery = TerminalAttachmentRecovery(); reconnect() },
+            card: connection.connected ? nil : diagnosis,
+            cardActions: diagnosis.map { TerminalProblemCard.actions(for: $0, canWake: canWake) } ?? [],
+            perform: performProblemAction)
+    }
+
+    private func performProblemAction(_ action: TerminalProblemAction) {
+        switch action {
+        case .tryAgain:
+            diagnosis = nil
+            reconnectBackoff.reset()
+            recovery = TerminalAttachmentRecovery()
+            reconnect()
+        case .keepTrying:
+            diagnosis = nil
+            reconnectBackoff.keepTrying()
+            recovery = TerminalAttachmentRecovery()
+            reconnect()
+        case .openReadOnly: showingHistory = true
+        case .close: detach()
+        case .wake, .hostSettings, .restore, .startNew, .pairAgain: problemAction(action)
+        }
     }
 
     private func reconnect() {

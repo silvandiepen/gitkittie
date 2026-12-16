@@ -42,6 +42,10 @@ struct TerminalConnectingOverlay: View {
     let reconnecting: Bool
     let problem: String?
     let retry: () -> Void
+    /// The diagnosed cause once automatic retries have not worked: a card with actions instead of the pill.
+    var card: TerminalProblem?
+    var cardActions: [TerminalProblemAction] = []
+    var perform: (TerminalProblemAction) -> Void = { _ in }
 
     @State private var visible = false
     @State private var slow = false
@@ -60,11 +64,17 @@ struct TerminalConnectingOverlay: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
-            pill.padding(8)
+            if let card {
+                TerminalProblemCard(problem: card, actions: cardActions, perform: perform)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                pill.padding(8)
+            }
         }
-        .opacity(visible ? 1 : 0)
+        .opacity(visible || card != nil ? 1 : 0)
         .animation(.easeOut(duration: 0.2), value: visible)
-        .allowsHitTesting(visible && problem != nil)
+        .allowsHitTesting((visible && problem != nil) || card != nil)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(visible ? Text("Connecting to \(sessionName) on \(hostName)") : Text(""))
         .accessibilityIdentifier("terminal-connecting")

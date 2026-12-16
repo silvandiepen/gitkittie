@@ -24,13 +24,21 @@ struct TerminalAttachmentRecovery {
 struct TerminalReconnectBackoff {
     static let delays: [TimeInterval] = [1, 2, 4, 8, 15]
     private(set) var failures = 0
+    /// "Keep Trying": a steady 5 s from now on, with no more diagnosis.
+    private(set) var keepsTrying = false
 
     mutating func nextDelay() -> TimeInterval {
         defer { failures += 1 }
+        if keepsTrying { return 5 }
         return Self.delays[min(failures, Self.delays.count - 1)]
     }
 
-    mutating func reset() { failures = 0 }
+    mutating func keepTrying() { keepsTrying = true }
+
+    mutating func reset() {
+        failures = 0
+        keepsTrying = false
+    }
 }
 
 @MainActor

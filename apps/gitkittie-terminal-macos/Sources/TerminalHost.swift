@@ -661,11 +661,12 @@ struct TerminalHTTP {
         return request
     }
 
-    static func inventory(on host: TerminalHost, freshConnection: Bool = false) async throws -> TerminalInventory {
+    static func inventory(on host: TerminalHost, freshConnection: Bool = false,
+                          timeout: TimeInterval = 20) async throws -> TerminalInventory {
         var request = try request(host.endpoint("sessions"), hostID: host.id)
         // A busy host answers slowly. Giving up at the 8 s default marked it offline although it was only slow; the last
         // inventory stays on screen meanwhile.
-        request.timeoutInterval = 20
+        request.timeoutInterval = timeout
         let (data, response) = try await load(request, on: host, freshConnection: freshConnection)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw TerminalHostError.http(code) }
