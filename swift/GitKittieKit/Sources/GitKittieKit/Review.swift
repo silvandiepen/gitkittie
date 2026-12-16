@@ -732,7 +732,10 @@ public enum Review {
 
     private static func parseItem(_ node: Node, index: Int) -> ReviewItem? {
         guard let map = node.mapping, let file = string(map["file"]) else { return nil }
-        let kind = string(map["kind"]).flatMap(ReviewKind.init(rawValue:)) ?? ReviewKind.forFile(file)
+        // "other" is what an agent writes when it doesn't know better; a file the app can play or show
+        // (an .mp3 sent as kind: other) is shown as what it is, not as a file without a player.
+        let declared = string(map["kind"]).flatMap(ReviewKind.init(rawValue:))
+        let kind = declared == nil || declared == .other ? ReviewKind.forFile(file) : declared!
         let status = string(map["status"]).flatMap(ReviewStatus.init(rawValue:)) ?? .pending
         let comments = parseComments(map["comments"])
         return ReviewItem(

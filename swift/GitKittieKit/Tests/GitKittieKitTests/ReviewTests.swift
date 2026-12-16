@@ -169,3 +169,24 @@ Made with Tripo.
         #expect(resolveEffectiveConfig(root, project).reviewPath == "review")
     }
 }
+
+/// An agent that sends a sound as `kind: other` still gets a player: "other" falls back to the file's own kind.
+@Test func otherKindFallsBackToTheFileKind() {
+    let text = """
+    ---
+    config: review
+    items:
+    - id: hammer
+      file: hammer.mp3
+      kind: other
+    - id: notes
+      file: notes.pdf
+      kind: other
+    - id: shot
+      file: shot.png
+      kind: video
+    ---
+    """
+    let items = Review.parse(text, folder: "B/review/x").items
+    #expect(items.map(\.kind) == [.audio, .other, .video])
+}
