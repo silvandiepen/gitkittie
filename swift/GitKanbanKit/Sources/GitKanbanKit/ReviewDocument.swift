@@ -11,8 +11,15 @@ import GitKittieKit
 public enum ReviewDocument {
     /// Files reviewed as text rather than opened in another app.
     public static func isText(_ file: String) -> Bool {
-        ["md", "markdown", "txt", "text", "json", "yaml", "yml", "csv", "log", "swift", "ts", "js", "html", "css", "xml"]
+        ["md", "markdown", "txt", "text", "json", "yaml", "yml", "csv", "log", "swift", "ts", "js", "html", "htm", "css", "xml"]
             .contains((file as NSString).pathExtension.lowercased())
+    }
+
+    /// Files shown as a rendered web page (with a View Source toggle), not as source text.
+    /// An item stays kind `other`: the extension decides, so an agent that sends `kind: other`
+    /// (or `html`-less) still gets a page.
+    public static func isWebPage(_ file: String) -> Bool {
+        ["html", "htm"].contains((file as NSString).pathExtension.lowercased())
     }
 
     public static func isMarkdown(_ file: String) -> Bool {

@@ -77,4 +77,33 @@ final class ReviewDocumentTests: XCTestCase {
         XCTAssertTrue(ReviewDocument.isEditedCopy("annotations/plan-1.md"))
         XCTAssertFalse(ReviewDocument.isEditedCopy("annotations/shot-1.png"))
     }
+
+    func testHTMLIsAPageByExtensionAndStaysKindOther() {
+        XCTAssertTrue(ReviewDocument.isWebPage("listen.html"))
+        XCTAssertTrue(ReviewDocument.isWebPage("a/Mock.HTM"))
+        XCTAssertFalse(ReviewDocument.isWebPage("notes.md"))
+        XCTAssertFalse(ReviewDocument.isWebPage("page.html.png"))
+        XCTAssertEqual(ReviewKind.forFile("listen.html"), .other)
+        let review = Review.parse("---\nconfig: review\nid: r\nitems:\n  - id: p\n    file: prototype.html\n    kind: other\n    status: pending\n    comments: []\n---\n", folder: "r")
+        XCTAssertEqual(review.items.first?.kind, .other)
+        XCTAssertTrue(ReviewDocument.isWebPage(review.items[0].file))
+    }
+
+    func testWebPagePolicyKeepsTheCardInsideTheRequestFolder() {
+        let root = URL(fileURLWithPath: "/tmp/req")
+        func decide(_ s: String, main: Bool = true, link: Bool = false) -> ReviewWebPolicy.Decision {
+            ReviewWebPolicy.decide(url: URL(string: s), root: root, isMainFrame: main, isLinkClick: link)
+        }
+        XCTAssertEqual(decide("file:///tmp/req/page.html"), .allow)
+        XCTAssertEqual(decide("file:///tmp/req/sub/a.html", link: true), .allow)
+        XCTAssertEqual(decide("file:///tmp/req/../secret.html"), .block)
+        XCTAssertEqual(decide("file:///tmp/request2/x.html"), .block)
+        XCTAssertEqual(decide("file:///etc/passwd", main: false), .block)
+        XCTAssertEqual(decide("https://example.com", link: true), .openExternally)
+        XCTAssertEqual(decide("mailto:a@b.c", link: true), .openExternally)
+        XCTAssertEqual(decide("https://example.com"), .block)
+        XCTAssertEqual(decide("https://example.com", main: false), .allow)
+        XCTAssertEqual(decide("javascript:alert(1)"), .block)
+        XCTAssertEqual(decide("about:blank"), .allow)
+    }
 }

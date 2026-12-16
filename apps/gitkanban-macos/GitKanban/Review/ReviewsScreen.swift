@@ -944,7 +944,7 @@ private struct ReviewItemView: View {
             AssetView(request: request, item: item, markUp: readOnly ? nil : openImageFeedback)
                 .frame(maxWidth: .infinity)
                 // A text file is read and edited in place (ReviewDocumentView), so it gets room.
-                .frame(height: item.kind == .other && ReviewDocument.isText(item.file) ? 560 : 300)
+                .frame(height: item.kind == .other && (ReviewDocument.isText(item.file) || ReviewDocument.isWebPage(item.file)) ? 560 : 300)
                 .background(Theme.panel, in: RoundedRectangle(cornerRadius: 12))
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 // Answered files step back, so the ones that wait stand out in a long request.
@@ -1385,6 +1385,8 @@ private struct AssetView: View {
                            url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .animation:
             AnimationAssetView(request: request, item: item)
+        case .other where ReviewDocument.isWebPage(item.file):
+            ReviewWebPageView(request: request, item: item)
         case .other where ReviewDocument.isText(item.file):
             ReviewDocumentView(request: request, item: item)
         case .other:

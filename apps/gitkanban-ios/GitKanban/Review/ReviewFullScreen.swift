@@ -419,6 +419,12 @@ private struct FullScreenPage: View {
                                    fallback: { await model.localAssetURL(request, file: item.file) },
                                    onPlayingChange: onPlayingChange)
                         .ignoresSafeArea()
+                case .other where ReviewDocument.isWebPage(item.file):
+                    ReviewWebPageView(request: request, item: item, isLarge: true)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 12)
+                        .safeAreaPadding(.vertical, 120)
                 case .other where ReviewDocument.isText(item.file):
                     ReviewDocumentView(request: request, item: item)
                         .background(Theme.panel, in: RoundedRectangle(cornerRadius: 16))

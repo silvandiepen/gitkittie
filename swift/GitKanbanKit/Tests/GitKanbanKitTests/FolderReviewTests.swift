@@ -110,6 +110,26 @@ final class FolderReviewTests: XCTestCase {
         model.closeRepo()
     }
 
+    func testAnHTMLItemLoadsFromTheRequestFolderAndNothingWider() async throws {
+        try write("Morrow/review/MORROW-1-dogs/listen.html", "<html><audio src=\"take.m4a\"></audio></html>")
+        try write("Morrow/review/MORROW-1-dogs/take.m4a", "audio")
+        try write("Morrow/review/MORROW-1-dogs/pointer.html", "gitkittie-media 1\nsha256 abc\n")
+        let model = AppModel()
+        await model.openBoard(entry(), folder: "Tasks/Morrow")
+        let request = model.reviews[0]
+        let page = await model.webPage(request, file: "listen.html")
+        let folder = root.appendingPathComponent("Morrow/review/MORROW-1-dogs").standardizedFileURL
+        XCTAssertEqual(page?.page.standardizedFileURL.path, folder.appendingPathComponent("listen.html").path)
+        XCTAssertEqual(page?.root.standardizedFileURL.path, folder.path)
+        XCTAssertTrue(ReviewWebPolicy.contains(folder.appendingPathComponent("take.m4a"), in: page!.root))
+        XCTAssertFalse(ReviewWebPolicy.contains(root.appendingPathComponent("Tasks/README.md"), in: page!.root))
+        let escaped = await model.webPage(request, file: "../../../Tasks/README.md")
+        XCTAssertNil(escaped, "a page outside the request folder is not loaded")
+        let unresolved = await model.webPage(request, file: "pointer.html")
+        XCTAssertNil(unresolved, "a media pointer the source could not resolve is not rendered as a page")
+        model.closeRepo()
+    }
+
     func testDecideAndCommentWriteOnlyReviewerFields() async throws {
         let model = AppModel()
         await model.openBoard(entry(), folder: "Tasks/Morrow")

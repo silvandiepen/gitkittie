@@ -659,7 +659,7 @@ extension AppModel {
 
     /// Where a downloaded copy of a request's file is kept. The name carries the request's
     /// source, so two repositories with the same path do not share a copy.
-    private func cachedAssetURL(_ request: ReviewRequest, path: String) -> URL {
+    func cachedAssetURL(_ request: ReviewRequest, path: String) -> URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("GitKanbanAssets", isDirectory: true)
         let origin = request.origin.isEmpty ? (activeRepo?.id ?? "source") : request.origin

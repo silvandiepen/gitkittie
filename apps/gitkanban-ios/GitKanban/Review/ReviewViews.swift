@@ -951,7 +951,7 @@ private struct ReviewThumbnail: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .video: symbol("film")
-        case .other: symbol(ReviewDocument.isText(item.file) ? "doc.text" : "doc")
+        case .other: symbol(ReviewDocument.isWebPage(item.file) ? "globe" : ReviewDocument.isText(item.file) ? "doc.text" : "doc")
         }
     }
 
@@ -1445,6 +1445,8 @@ struct ReviewAssetView: View {
             VideoAssetView(url: model.streamURL(request, file: item.file), fallback: { await model.localAssetURL(request, file: item.file) })
         case .animation:
             AnimationAssetView(request: request, item: item)
+        case .other where ReviewDocument.isWebPage(item.file):
+            ReviewWebPageView(request: request, item: item)
         case .other where ReviewDocument.isText(item.file):
             ReviewDocumentView(request: request, item: item)
         case .other:
