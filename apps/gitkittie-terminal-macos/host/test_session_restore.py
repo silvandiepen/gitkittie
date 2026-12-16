@@ -210,6 +210,31 @@ class RestoreTests(unittest.IsolatedAsyncioTestCase):
         async with client.post("/v1/sessions/restore-all", headers={"Authorization": f"Bearer {'a' * 32}"}) as response:
             self.assertEqual((await response.json())["sessions"], [])
 
+    async def test_forget_removes_a_session_from_the_recoverable_list_and_from_restore_all(self):
+        lost = self.add("Lost")
+        kept = self.add("Kept")
+        client = TestClient(TestServer(create_app(self.host)))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        mac, viewer = ({"Authorization": f"Bearer {token * 32}"} for token in "ab")
+        names = lambda: sorted(item["name"] for item in self.sessions.recoverable({"website"}, {"project": {}}))
+        self.assertEqual(names(), ["Kept", "Lost"])
+        async with client.post("/v1/sessions/forget", json={"id": lost}, headers=viewer) as response:
+            self.assertEqual(response.status, 403)
+        async with client.post("/v1/sessions/forget", json={"id": "missing"}, headers=mac) as response:
+            self.assertEqual(response.status, 404)
+        async with client.post("/v1/sessions/forget", json={}, headers=mac) as response:
+            self.assertEqual(response.status, 404)
+        async with client.post("/v1/sessions/forget", json={"id": lost}, headers=mac) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(names(), ["Kept"])
+        # Forgetting twice is not an entry any more.
+        async with client.post("/v1/sessions/forget", json={"id": lost}, headers=mac) as response:
+            self.assertEqual(response.status, 404)
+        async with client.post("/v1/sessions/restore-all", headers=mac) as response:
+            self.assertEqual([item["name"] for item in (await response.json())["sessions"]], ["Kept"])
+        self.assertIsNotNone(kept)
+
     def enable(self, value=True):
         with self.host.restarts.db:
             self.host.restarts.db.execute("""

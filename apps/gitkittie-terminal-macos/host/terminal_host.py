@@ -614,6 +614,20 @@ class Host:
         results = await self.new_sessions.restore_interrupted(device)
         return web.json_response({"sessions": results}, headers={"Cache-Control": "no-store"})
 
+    async def forget_session(self, request):
+        """Drop a session from the recoverable list (the inbox's Forget on an interrupted session)."""
+        device = self.authenticate(request)
+        if not device.control:
+            raise web.HTTPForbidden(text="This device cannot forget sessions.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid request.")
+        identity = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(identity, str) or not self.new_sessions.forget(device, identity):
+            raise web.HTTPNotFound(text="No such recoverable session.")
+        return web.json_response({"id": identity}, headers={"Cache-Control": "no-store"})
+
     async def automatic_restore(self, failed_sockets=None):
         """On the first complete look at the sockets in a new boot, restore the sessions the last boot lost, once.
 
@@ -2264,6 +2278,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     if host.new_sessions is not None:
         app.router.add_post("/v1/sessions", host.new_session)
         app.router.add_post("/v1/sessions/restore-all", host.restore_all)
+        app.router.add_post("/v1/sessions/forget", host.forget_session)
         app.router.add_get("/v1/session-directories", host.session_directories, allow_head=False)
         app.router.add_get("/v1/session-matches", host.matching_sessions, allow_head=False)
 

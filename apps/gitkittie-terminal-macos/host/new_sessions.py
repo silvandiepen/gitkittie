@@ -144,7 +144,7 @@ class NewSessions:
             for column, kind in (("worktree", "TEXT"), ("last_used_at", "INTEGER"), ("codex_thread", "TEXT"),
                                  ("codex_home", "TEXT"), ("codex_observed_at", "INTEGER"),
                                  ("claude_session", "TEXT"), ("claude_account", "TEXT"),
-                                 ("claude_observed_at", "INTEGER")):
+                                 ("claude_observed_at", "INTEGER"), ("forgotten_at", "INTEGER")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE new_sessions ADD COLUMN {column} {kind}")
             db.execute("CREATE INDEX IF NOT EXISTS session_replacement ON new_sessions(replaces)")
@@ -354,7 +354,8 @@ class NewSessions:
         rows = self.db.execute("""
             SELECT original.id, original.project, original.socket, COALESCE(original.display_label, original.label), original.launch_directory, original.last_live_boot, original.last_used_at, original.codex_thread, original.claude_session
             FROM new_sessions original
-            WHERE original.login IS NULL AND json_extract(original.result, '$.state') = 'created' AND NOT EXISTS (
+            WHERE original.login IS NULL AND original.forgotten_at IS NULL
+            AND json_extract(original.result, '$.state') = 'created' AND NOT EXISTS (
                 SELECT 1 FROM new_sessions replacement WHERE replacement.replaces = original.id
                 AND (replacement.result IS NULL OR json_extract(replacement.result, '$.state') = 'created')
             ) ORDER BY (COALESCE(original.last_live_boot, '') NOT IN ('', ?)) DESC, original.last_used_at DESC, original.rowid DESC
@@ -379,6 +380,21 @@ class NewSessions:
                 if len(result) == 20:
                     break
         return result
+
+    def forget(self, device, identity):
+        """Take a session out of the recoverable list without restoring it. Returns False when there is no such entry.
+
+        Only a device that may start sessions in the entry's project can forget it: the same rule that lets it see the
+        entry. The record stays (a restore chain may still point at it); it is just no longer offered."""
+        if not isinstance(identity, str) or not device.control:
+            return False
+        row = self.db.execute("SELECT project FROM new_sessions WHERE id = ? AND login IS NULL AND forgotten_at IS NULL",
+                              (identity,)).fetchone()
+        if row is None or row[0] not in device.session_destinations:
+            return False
+        with self.db:
+            self.db.execute("UPDATE new_sessions SET forgotten_at = ? WHERE id = ?", (int(time.time()), identity))
+        return True
 
     async def restore_interrupted(self, device):
         """Restore, one at a time, every session a restart interrupted that this device may restore."""
