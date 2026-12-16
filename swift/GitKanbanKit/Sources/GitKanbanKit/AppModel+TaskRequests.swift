@@ -22,6 +22,30 @@ extension AppModel {
         return true
     }
 
+    /// `gitkittie-tasks://reviews`: show the Reviews list, the screen the sidebar's (Mac) or home's (iPhone) Reviews
+    /// row opens. Before the app has restored (the link launched it) it waits for `restore()`, which would otherwise
+    /// reopen the last board over it.
+    public func openReviewsList() {
+        if isRestoring {
+            reviewsAwaitingRestore = true
+        } else {
+            showReviewsList()
+        }
+    }
+
+    func showReviewsList() {
+        #if os(iOS)
+        // The home screen presents the list as a sheet when it sees this.
+        wantsReviews = true
+        #else
+        isShowingAllTasks = false
+        isShowingDocs = false
+        isShowingAgentUpdates = false
+        reviewsFocusBoard = nil
+        isShowingReviews = true
+        #endif
+    }
+
     /// The request the new-task sheet starts with (or that arrived while it is up), handed
     /// over once.
     public func takeNewTaskRequest() -> NewTaskRequest? {

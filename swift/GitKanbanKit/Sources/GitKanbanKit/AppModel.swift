@@ -184,6 +184,8 @@ public final class AppModel {
     @ObservationIgnored var requestAwaitingBoard: NewTaskRequest?
     /// A request that arrived before `restore()` was done (it launched the app).
     @ObservationIgnored var requestAwaitingRestore: NewTaskRequest?
+    /// `gitkittie-tasks://reviews` arrived before `restore()` was done.
+    @ObservationIgnored var reviewsAwaitingRestore = false
     public var boardViewMode: BoardViewMode = .lanes
     public var showQuickCreate = false
 
@@ -427,9 +429,11 @@ public final class AppModel {
     public var reviewFolder: String?
     public var isLoadingReviews = false
     /// Review requests of every added board, per board (see AppModel+ReviewInbox.swift).
-    public internal(set) var reviewInbox: [BoardReviews] = [] { didSet { badgeInputsChanged() } }
+    public internal(set) var reviewInbox: [BoardReviews] = [] { didSet { badgeInputsChanged(); publishWaitingReviews() } }
     /// The number last put on the app icon (see AppModel+IconBadge.swift).
     @ObservationIgnored var shownBadgeCount: Int?
+    /// The waiting-reviews count last written for Terminal (see WaitingReviewsShare.swift).
+    @ObservationIgnored var publishedReviewCount: Int?
     public internal(set) var reviewInboxCompletion = 0
     public internal(set) var isLoadingReviewInbox = false
     /// Boards whose old project-assets review folder was not there at the last look, until when it is

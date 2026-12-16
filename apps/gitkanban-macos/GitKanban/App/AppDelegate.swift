@@ -23,7 +23,7 @@ final class TasksAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         // `gitkittie-tasks://new?…` from another app (GitKittie Mail's Make Task, GKM-033)
-        // arrives here too, beside the files.
+        // arrives here too, beside the files; so does `gitkittie-tasks://reviews` (GitKittie Terminal).
         // `gitkittie-tasks://github-installed` is GitHub's page after installing GitKittie Tasks.
         let installed = urls.contains { $0.scheme == "gitkittie-tasks" && $0.host == "github-installed" }
         let requests = urls.filter { !$0.isFileURL && !($0.scheme == "gitkittie-tasks" && $0.host == "github-installed") }
@@ -32,7 +32,7 @@ final class TasksAppDelegate: NSObject, NSApplicationDelegate {
             if installed { await model.registerForReviewPushes() }
             // Before the model has restored (a cold launch) it keeps them until then.
             if !files.isEmpty { await model.openFiles(files) }
-            if let request = requests.last { model.openTaskRequest(request) }
+            if let request = requests.last { model.openURL(request) }
             showMainWindow()
         }
     }

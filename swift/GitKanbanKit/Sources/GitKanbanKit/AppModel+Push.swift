@@ -188,10 +188,13 @@ extension AppModel {
     }
 
     /// A link that opened the app: GitHub's page after installing GitKittie Tasks
-    /// (`gitkittie-tasks://github-installed`), or a new task from another app.
+    /// (`gitkittie-tasks://github-installed`), the Reviews list (`gitkittie-tasks://reviews`, from GitKittie Terminal)
+    /// or a new task from another app.
     public func openURL(_ url: URL) {
         if url.scheme == "gitkittie-tasks", url.host == "github-installed" {
             Task { await registerForReviewPushes() }
+        } else if url.scheme?.lowercased() == "gitkittie-tasks", url.host?.lowercased() == "reviews" {
+            openReviewsList()
         } else {
             openTaskRequest(url)
         }

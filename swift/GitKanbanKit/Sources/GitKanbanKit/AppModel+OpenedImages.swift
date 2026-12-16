@@ -37,6 +37,10 @@ extension AppModel {
         let request = requestAwaitingRestore
         imagesAwaitingRestore = []
         requestAwaitingRestore = nil
+        if reviewsAwaitingRestore {
+            reviewsAwaitingRestore = false
+            showReviewsList()
+        }
         guard !images.isEmpty || request != nil else { return }
         requestNewTask(images: images, request: request)
     }

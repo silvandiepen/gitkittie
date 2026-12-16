@@ -214,4 +214,54 @@ final class TaskRequestTests: XCTestCase {
         XCTAssertNil(app.newTaskLane)
         XCTAssertNotNil(app.errorMessage)
     }
+
+    // MARK: gitkittie-tasks://reviews (from GitKittie Terminal's Needs you)
+
+    private func reviewsAreShown(_ app: AppModel) -> Bool {
+        #if os(iOS)
+        app.wantsReviews
+        #else
+        app.isShowingReviews
+        #endif
+    }
+
+    /// The link shows the Reviews list and starts no task, and not through the new-task path's error.
+    func testTheReviewsLinkShowsTheReviewsList() async throws {
+        await previousRunOpenedTheBoard()
+        let app = await restored()
+        XCTAssertFalse(reviewsAreShown(app))
+        app.openURL(URL(string: "gitkittie-tasks://reviews")!)
+        XCTAssertTrue(reviewsAreShown(app))
+        XCTAssertNil(app.newTaskLane)
+        XCTAssertNil(app.errorMessage)
+    }
+
+    /// A launch by the link waits for `restore()`, which reopens the last board and would otherwise undo it.
+    func testTheReviewsLinkThatLaunchedTheAppWaitsForRestore() async throws {
+        await previousRunOpenedTheBoard()
+        let app = launch()
+        XCTAssertTrue(app.isRestoring)
+        app.openURL(URL(string: "gitkittie-tasks://reviews")!)
+        XCTAssertFalse(reviewsAreShown(app))
+        await app.restore()
+        app.stopWatching()
+        XCTAssertTrue(reviewsAreShown(app))
+        XCTAssertNil(app.newTaskLane)
+    }
+
+    // MARK: The waiting count for Terminal
+
+    /// Only the number and a time go out, and they come back.
+    func testTheWaitingCountIsAFileWithANumberAndATime() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("gk-waiting-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertNil(WaitingReviewsShare.read(from: directory))
+        try WaitingReviewsShare.write(count: 4, now: Date(timeIntervalSince1970: 1_766_000_000), to: directory)
+        XCTAssertEqual(WaitingReviewsShare.read(from: directory), WaitingReviewsShare(count: 4, updated_at: 1_766_000_000))
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("reviews-waiting.json"))) as? [String: Any]
+        XCTAssertEqual(Set(json?.keys.map { $0 } ?? []), ["count", "updated_at"])
+        try WaitingReviewsShare.write(count: -2, to: directory)
+        XCTAssertEqual(WaitingReviewsShare.read(from: directory)?.count, 0)
+    }
 }
