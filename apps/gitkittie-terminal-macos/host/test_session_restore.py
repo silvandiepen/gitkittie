@@ -71,7 +71,7 @@ class RestoreTests(unittest.IsolatedAsyncioTestCase):
             "b" * 32: Device("Viewer", False, projects=frozenset({"website"})),
             "d" * 32: Device("Administrator", True, manage_host=True, projects=frozenset({"website"})),
         }
-        self.host = Host(Tmux("tmux", self.sockets), credentials, restart_db=self.db_path,
+        self.host = Host(Tmux("tmux", self.sockets, share_seconds=0), credentials, restart_db=self.db_path,
                          projects={"website": Project("Website", self.project, "project")}, boot_id=boot)
         self.sessions = self.host.new_sessions
         self.sessions.home = self.home

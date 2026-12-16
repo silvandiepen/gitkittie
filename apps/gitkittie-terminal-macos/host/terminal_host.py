@@ -33,6 +33,7 @@ from uuid import UUID
 
 from aiohttp import WSCloseCode, WSMsgType, web
 import psutil
+from process_tree import ANSWERS, tree_details
 from codex_runtime_activity import RESUME_ID, codex_home, rollout_path as codex_rollout_path, resumed_codex_state, resumed_conversation
 import job_sandbox
 import limit_switch
@@ -199,13 +200,11 @@ def codex_screen_state(output: bytes) -> str | None:
 
 
 def claude_foreground(pane_pid, terminal):
-    try:
-        pane = psutil.Process(pane_pid)
-        candidates = [pane, *pane.children(recursive=True)]
-    except psutil.Error:
-        return False
-    return any((details := process_details(process.pid)) and details.foreground
-               and agent_on_terminal(details, "claude", terminal) for process in candidates)
+    """Whether Claude Code is the foreground program on the pane's terminal. Kept for a few seconds per pane."""
+    def look():
+        return any(agent_on_terminal(details, "claude", terminal) and details.foreground
+                   for details in tree_details(pane_pid).values())
+    return ANSWERS.get(("claude", pane_pid, terminal), look)
 
 
 def claude_screen_state(output: bytes) -> str | None:
@@ -311,11 +310,26 @@ class Device:
         return self.projects | {HOME_DESTINATION} if self.shell else self.projects
 
 
+# tmux commands that only look. Anything else may change what the next inventory shows.
+READ_ONLY_TMUX = {"list-sessions", "list-panes", "list-windows", "list-clients", "capture-pane", "display-message",
+                  "show-options", "show-environment", "show-messages", "has-session", "list-commands"}
+# The agent screens and process tables behind one inventory are shared by clients asking within this long.
+INVENTORY_SECONDS = 1.5
+# At most this many tmux children run at once, so a pile of slow requests cannot run the host out of descriptors.
+TMUX_CHILDREN = 8
+
+
 class Tmux:
-    def __init__(self, executable: str, sockets: dict[str, str | None], config: Path | None = None):
+    def __init__(self, executable: str, sockets: dict[str, str | None], config: Path | None = None, *,
+                 share_seconds: float = INVENTORY_SECONDS):
         self.executable = executable
+        self.share_seconds = share_seconds
         self.sockets = sockets
         self.config = config
+        self.slots = asyncio.Semaphore(TMUX_CHILDREN)
+        # Bumped by every command that can change the inventory; a shared look from before it is not reused.
+        self.changes = 0
+        self.looks: dict[str, tuple[float, int, asyncio.Task]] = {}
 
     def command(self, socket: str, *args: str, allow_start=False) -> list[str]:
         path = self.sockets[socket]
@@ -326,6 +340,12 @@ class Tmux:
                 *(["-S", path] if path else []), *args]
 
     async def run(self, socket: str, *args: str, allow_start=False) -> tuple[int, bytes, bytes]:
+        if not args or args[0] not in READ_ONLY_TMUX:
+            self.changes += 1
+        async with self.slots:
+            return await self.spawn(socket, *args, allow_start=allow_start)
+
+    async def spawn(self, socket: str, *args: str, allow_start=False) -> tuple[int, bytes, bytes]:
         env = {key: value for key, value in os.environ.items()
                if key not in {"TMUX", "TMUX_PANE", "ITERM2_COOKIE", "ITERM2_KEY"}}
         try:
@@ -343,7 +363,31 @@ class Tmux:
                 process.kill()
             await process.wait()
             raise web.HTTPServiceUnavailable(text=f"tmux did not reply for {socket}")
+        except asyncio.CancelledError:
+            # A client that gave up must not leave a child and its pipes behind.
+            if process.returncode is None:
+                process.kill()
+            raise
         return process.returncode, out, err
+
+    async def inventory(self, socket: str) -> list[Session]:
+        """`sessions(read_activity=True)`, shared by requests that arrive within `INVENTORY_SECONDS`.
+
+        One refresh per poll is the cost of the screens and process trees; several clients (the Mac, a phone, a tablet)
+        asking at once pay it once. A command that changes tmux ends the sharing. A failure is not kept.
+        """
+        now = time.monotonic()
+        look = self.looks.get(socket)
+        if look is None or look[1] != self.changes or now - look[0] >= self.share_seconds:
+            task = asyncio.ensure_future(self.sessions(socket, read_activity=True))
+            look = self.looks[socket] = (now, self.changes, task)
+            task.add_done_callback(lambda done, current=look: self.forget_failed(socket, current, done))
+        return await asyncio.shield(look[2])
+
+    def forget_failed(self, socket, look, task):
+        failed = task.cancelled() or task.exception() is not None  # reading it also marks it as retrieved
+        if failed and self.looks.get(socket) is look:
+            del self.looks[socket]
 
     async def sessions(self, socket: str, *, read_activity: bool = False) -> list[Session]:
         status, out, err = await self.run(socket, "list-sessions", "-F", FORMAT)
@@ -362,15 +406,18 @@ class Tmux:
                 if stat.S_ISSOCK(mode):
                     return []
             raise web.HTTPServiceUnavailable(text=f"tmux could not list sessions for {socket}")
-        result = []
+        rows = []
         for line in out.decode("utf-8", errors="replace").rstrip("\n").split("\n") if out else []:
             fields = line.split("\t")
             if len(fields) != 16:
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
+            if not SESSION_ID.fullmatch(fields[0]) or not all(s.isascii() and s.isdecimal() for s in fields[1:6]):
+                raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
+            rows.append(fields)
+
+        async def describe(fields):
             (identity, pid, started, created, windows, clients, backend_name, label, project,
              report, foreground, terminal, pane_pid, pane, last_activity, directory) = fields
-            if not SESSION_ID.fullmatch(identity) or not all(s.isascii() and s.isdecimal() for s in fields[1:6]):
-                raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
             job = backend_name.removeprefix(JOB_PREFIX) if backend_name.startswith(JOB_PREFIX) else None
             ordinary_pane = not job and not backend_name.startswith(LOGIN_PREFIX)
             if (read_activity and ordinary_pane and pane_pid.isdecimal()
@@ -427,13 +474,15 @@ class Tmux:
                 activity["agent_state"] = "running"
             found = quick_branch(directory) if directory and ordinary_pane else None
             branch = {"branch": found[0], "worktree": found[1]} if found else {}
-            result.append(Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
+            return Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
                                   int(windows), int(clients), kind="login" if backend_name.startswith(LOGIN_PREFIX) else "tmux",
                                   project=project, backend_name=backend_name,
                                   job_id=job, last_used_at=int(last_activity) if last_activity.isdecimal() else None,
                                   codex_conversation=conversation, directory=directory, pane=pane,
-                                  pane_pid=int(pane_pid) if pane_pid.isdecimal() else None, **branch, **activity))
-        return result
+                                  pane_pid=int(pane_pid) if pane_pid.isdecimal() else None, **branch, **activity)
+
+        # Panes are read side by side; `Tmux.run` limits how many tmux and `ps` children run at once.
+        return list(await asyncio.gather(*(describe(fields) for fields in rows)))
 
     async def resolve(self, socket: str, identity: str, generation: str, *, read_activity: bool = False) -> Session:
         if socket not in self.sockets or not SESSION_ID.fullmatch(identity):
@@ -934,7 +983,7 @@ class Host:
         device = self.authenticate(request)
         observed_at = time.time_ns()
         previously_live = self.new_sessions.live_before_inventory() if self.new_sessions else {}
-        sources = {socket: self.tmux.sessions(socket, read_activity=True) for socket in self.tmux.sockets}
+        sources = {socket: self.tmux.inventory(socket) for socket in self.tmux.sockets}
         if self.native is not None:
             sources["iterm2"] = self.native_sessions()
         results = await asyncio.gather(*sources.values(), return_exceptions=True)

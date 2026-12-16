@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import psutil
+from process_tree import TABLE
 from yarl import URL as URL_
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
 
 # How long a detection result is reused. Inventory refreshes and a page's burst of asset requests share it.
-CACHE_SECONDS = 3.0
+CACHE_SECONDS = 10.0
 # How much of the pane's scrollback is searched for the URLs a server printed.
 SCROLLBACK_LINES = 2000
 MAX_PREVIEWS = 8
@@ -83,11 +84,23 @@ def listeners_from(connections, name="") -> list[Listener]:
     return found
 
 
-def listening(root_pid: int) -> list[Listener]:
-    """Listening loopback/wildcard TCP ports of a process and everything it started, one entry per port."""
+def listening(root_pid: int, table=None) -> list[Listener]:
+    """Listening loopback/wildcard TCP ports of a process and everything it started, one entry per port.
+
+    The inventory passes the shared `process_tree.TABLE` so a dozen sessions cost one look at the process table; without
+    it the tree is read fresh.
+    """
     try:
         root = psutil.Process(root_pid)
-        processes = [root, *root.children(recursive=True)]
+        if table is None:
+            processes = [root, *root.children(recursive=True)]
+        else:
+            processes = []
+            for pid in table.descendants(root_pid):
+                try:
+                    processes.append(root if pid == root_pid else psutil.Process(pid))
+                except psutil.Error:
+                    continue  # it ended since the table was read
     except psutil.Error:
         return []
     ports: dict[int, Listener] = {}
@@ -159,7 +172,7 @@ class Previews:
         cached = self.detected.get(key)
         if cached and not fresh and now - cached[0] < self.ttl:
             return cached[1], cached[2]
-        found = await asyncio.to_thread(listening, session.pane_pid)
+        found = await asyncio.to_thread(listening, session.pane_pid, TABLE)
         seen = []
         if found and re.fullmatch(r"%[0-9]+", session.pane or ""):
             try:

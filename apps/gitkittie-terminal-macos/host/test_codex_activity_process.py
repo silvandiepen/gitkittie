@@ -77,7 +77,7 @@ class CodexProcessTests(unittest.IsolatedAsyncioTestCase):
                 report["timestamp"] = int(time.time()) - 180
                 for pane in (original, other):
                     run("set-option", "-p", "-t", pane, "@gitkittie_agent_state", json.dumps(report))
-                service = Tmux("tmux", {"test": socket})
+                service = Tmux("tmux", {"test": socket}, share_seconds=0)
 
                 async def activity():
                     return {item.name: item.agent_state for item in await service.sessions("test")}

@@ -375,7 +375,7 @@ FAKE_CLAUDE = textwrap.dedent('''
 
 def real_pane(root, socket, name="fake"):
     from terminal_host import Tmux
-    return agent_mode.TmuxPane(Tmux("tmux", {"s": str(socket)}), "s", name)
+    return agent_mode.TmuxPane(Tmux("tmux", {"s": str(socket)}, share_seconds=0), "s", name)
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is needed")

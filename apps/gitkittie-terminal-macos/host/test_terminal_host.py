@@ -579,7 +579,7 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         job_root = self.root / "jobs"
         if relative_jobs:
             job_root = Path(os.path.relpath(job_root))
-        host = Host(Tmux("tmux", sockets), credentials, restart_db=self.root / "restarts.sqlite3",
+        host = Host(Tmux("tmux", sockets, share_seconds=0), credentials, restart_db=self.root / "restarts.sqlite3",
                     projects={} if home_shell else {"website": Project("Website", self.project_dir.resolve(), "project")},
                     job_profiles=profiles, job_root=job_root, pairing=pairing, boot_id=boot_id)
         self.host = host
@@ -1020,7 +1020,7 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         tls.load_cert_chain(certificate, key)
         pin = certificate_pin(certificate)
         store = PairingStore(self.root / "approval.sqlite3")
-        host = Host(Tmux("tmux", {"test": str(self.socket)}),
+        host = Host(Tmux("tmux", {"test": str(self.socket)}, share_seconds=0),
                     {"a" * 32: Device("This Mac", True), "b" * 32: Device("Another device", True)},
                     pairing=store)
         runner = web.AppRunner(create_app(host, pairing_requests=True, pairing_pin=pin))
