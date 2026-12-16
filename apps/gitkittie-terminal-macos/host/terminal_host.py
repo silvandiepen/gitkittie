@@ -13,6 +13,7 @@ import logging
 import os
 import pty
 import re
+import resource
 import secrets
 import shlex
 import signal
@@ -2586,6 +2587,20 @@ async def serve_local_and_network(app, local_port, address, port, tls, relay_por
             loop.remove_signal_handler(signum)
 
 
+def raise_descriptor_limit():
+    """launchd starts the helper with a soft limit of 256 open files. Each tmux child, `ps` and connection takes
+    several, so a burst of requests could use them all and fail anything that opens a file, even a database write.
+    Take what the hard limit allows, up to 4096."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+        except (ValueError, OSError) as error:
+            logging.getLogger("terminal_host").warning("could not raise the open-file limit from %s: %s", soft, error)
+    return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+
+
 def main(argv=None, *, boot_id=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credentials", type=Path)
@@ -2611,6 +2626,7 @@ def main(argv=None, *, boot_id=None):
     parser.add_argument("--advertise-url", help="HTTPS endpoint announced to nearby clients")
     parser.add_argument("--advertise-interface", help="IPv4 address of the local interface to announce on")
     args = parser.parse_args(argv)
+    raise_descriptor_limit()
     ssl_context = None
     if args.tls_certificate or args.tls_key:
         if not args.tls_certificate or not args.tls_key:

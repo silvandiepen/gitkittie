@@ -80,6 +80,10 @@ class PaneRestarts:
             os.close(fd)
             raise
         self.lock_fd = fd
+        # Write-ahead logging keeps its log open instead of creating a rollback journal for every write. With the
+        # default, a host short of file descriptors failed its inventory writes with "unable to open database file"
+        # (GITKITTIE-213); with it, a write needs no new descriptor.
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS restarts (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, target TEXT NOT NULL,
