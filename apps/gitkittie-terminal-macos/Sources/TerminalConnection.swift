@@ -18,6 +18,21 @@ struct TerminalAttachmentRecovery {
     }
 }
 
+/// How long to wait before attaching again after an attachment ended without the user asking: 1, 2, 4, 8 s, then every
+/// 15 s for as long as the pane is open. A host that restarted, a network that changed or a sleeping Mac all end an
+/// attachment; the pane must find its way back by itself instead of sitting on a dead screen until the next inventory.
+struct TerminalReconnectBackoff {
+    static let delays: [TimeInterval] = [1, 2, 4, 8, 15]
+    private(set) var failures = 0
+
+    mutating func nextDelay() -> TimeInterval {
+        defer { failures += 1 }
+        return Self.delays[min(failures, Self.delays.count - 1)]
+    }
+
+    mutating func reset() { failures = 0 }
+}
+
 @MainActor
 @Observable final class TerminalConnection {
     nonisolated static let takeInputOnTypingKey = "terminal.takeInputOnTyping"

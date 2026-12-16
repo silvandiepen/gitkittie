@@ -3764,6 +3764,9 @@ private struct SessionPane: View {
     @State private var connection = TerminalConnection()
     @State private var attempt = 0
     @State private var recovery = TerminalAttachmentRecovery()
+    @State private var reconnectBackoff = TerminalReconnectBackoff()
+    /// An attachment ended and the pane is waiting to attach again on its own.
+    @State private var reconnecting = false
     @State private var showingHistory = false
     @State private var resumeNotice: String?
     @State private var showingImages = false
@@ -4309,6 +4312,11 @@ private struct SessionPane: View {
                 Label(imageProblem, systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(.orange).padding(8)
             }
+            if reconnecting, !connection.connected {
+                Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.callout).foregroundStyle(.secondary).padding(8)
+                    .accessibilityIdentifier("terminal-reconnecting")
+            }
             if let problem = (connection.connected ? nil : availabilityIssue) ?? connection.problem {
                 Text(problem).font(.callout).foregroundStyle(.orange).padding(8)
             }
@@ -4547,6 +4555,19 @@ private struct SessionPane: View {
                 return
             }
             recovery.ended(wasConnected: current.wasConnected, at: .now)
+            // Attach again without waiting for the inventory to say the host is back.
+            if current.wasConnected { reconnectBackoff.reset() }
+            let delay = reconnectBackoff.nextDelay()
+            reconnecting = true
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, connection === current, !current.connected else { return }
+            reconnect()
+        }
+        .onChange(of: connection.connected) { _, connected in
+            if connected {
+                reconnecting = false
+                reconnectBackoff.reset()
+            }
         }
         .onChange(of: lastConfirmedAt) { _, confirmed in
             if recovery.confirmSession(at: confirmed, reachable: reachable) { reconnect() }
