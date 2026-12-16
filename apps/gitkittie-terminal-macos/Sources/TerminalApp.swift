@@ -4411,7 +4411,7 @@ private struct SessionPane: View {
                     .font(.callout).foregroundStyle(.secondary).padding(8)
                     .accessibilityIdentifier("terminal-reconnecting")
             }
-            if let problem = (connection.connected ? nil : availabilityIssue) ?? connection.problem {
+            if let problem = connection.connected ? nil : availabilityIssue {
                 Text(problem).font(.callout).foregroundStyle(.orange).padding(8)
             }
             if terminal.isLogin, connection.connected, let url = connection.signInURL, let domain = url.host() {
@@ -4463,18 +4463,12 @@ private struct SessionPane: View {
                         #endif
                         .allowsHitTesting(false)
                 }
-                if isConnecting && !showsChat {
-                    VStack(spacing: 10) {
-                        ProgressView().controlSize(.large)
-                        Text("Connecting to \(terminal.name)…").font(.callout).foregroundStyle(.secondary)
-                    }
-                    .padding(20)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("terminal-connecting")
-                }
+                TerminalConnectingOverlay(
+                    hostName: host.name, sessionName: terminal.name,
+                    backdropKey: TerminalScreenBackdrop.key(host: host, session: terminal), fontSize: fontSize,
+                    active: !connection.connected && !showsChat, reconnecting: reconnecting,
+                    problem: connection.connected ? nil : connection.problem,
+                    retry: { recovery = TerminalAttachmentRecovery(); reconnect() })
                 #if os(iOS)
                 if let historyDrag {
                     InlineTerminalHistory(host: host, session: terminal, fontSize: fontSize, distance: historyDrag.distance) {
@@ -4627,6 +4621,9 @@ private struct SessionPane: View {
             if canReceiveSharedScreenshot { await deliverSharedScreenshots() }
         }
         #endif
+        .task(id: attempt) {
+            if !terminal.isNativeITerm { await TerminalScreenBackdrop.refresh(host: host, session: terminal) }
+        }
         .task(id: Attachment(retry: attempt, hasViewport: connection.hasViewport)) {
             let current = connection
             // Links to the session's own machine open in the preview; others take the system's route.
