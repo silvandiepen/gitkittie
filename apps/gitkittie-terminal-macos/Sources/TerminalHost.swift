@@ -701,6 +701,16 @@ struct TerminalHTTP {
         return reply.sessions
     }
 
+    /// Takes an interrupted session out of the host's recoverable list without restoring it.
+    static func forgetSession(id: String, on host: TerminalHost) async throws {
+        struct Reply: Decodable { let id: String }
+        var request = try request(host.endpoint("sessions/forget"), hostID: host.id)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(["id": id])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let _: Reply = try await fetch(request, on: host)
+    }
+
     static func renameSession(_ session: TerminalSession, on host: TerminalHost, name: String) async throws -> TerminalSession {
         guard var parts = URLComponents(url: host.endpoint("session-name", session: session),
                                        resolvingAgainstBaseURL: false) else {

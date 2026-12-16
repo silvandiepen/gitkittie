@@ -321,6 +321,8 @@ private struct HostViewState: Codable, Equatable {
     var sidebarMayEdit: Bool?
     /// The host keeps the inbox's done and later state for every device (nil on older hosts).
     var inboxShared: Bool?
+    /// This device may change the shared inbox state (the host refuses a write from a device without control).
+    var inboxMayEdit: Bool?
 
     var canGroupByProject: Bool {
         sessions.count >= 6 && sessions.contains { $0.projectID != nil }
@@ -574,7 +576,7 @@ struct TerminalBrowser: View {
         hosts.compactMap { host in
             guard let state = states[host.id] else { return nil }
             return TerminalInboxSource(host: host, sessions: state.sessions, recoverable: state.recoverable ?? [],
-                                       shared: state.inboxShared == true, canAttach: { state.canAttach(to: $0) })
+                                       shared: state.inboxShared == true && state.inboxMayEdit != false, canAttach: { state.canAttach(to: $0) })
         }
     }
 
@@ -590,6 +592,19 @@ struct TerminalBrowser: View {
     private func restoreInboxItem(_ item: TerminalInboxItem) {
         guard let lost = item.recovery, let projects = states[item.host.id]?.projects else { return }
         starting = NewSessionDestinations(choices: [SessionDestination(host: item.host, projects: projects)], recovery: lost)
+    }
+
+    /// Forget on an interrupted session: the host stops listing it as recoverable.
+    private func forgetInboxItem(_ item: TerminalInboxItem) {
+        guard let lost = item.recovery else { return }
+        Task { @MainActor in
+            do {
+                try await TerminalHTTP.forgetSession(id: lost.id, on: item.host)
+                await refresh([item.host])
+            } catch {
+                inbox.error = "Couldn’t forget \(lost.name): \(error.localizedDescription)"
+            }
+        }
     }
 
     private func inboxSessionChanged(_ host: TerminalHost, _ updated: TerminalSession) {
@@ -909,7 +924,7 @@ struct TerminalBrowser: View {
     @ViewBuilder private var workspaceDetail: some View {
         if inboxOpen {
             TerminalInboxView(items: inboxItems, sources: inboxSources, model: inbox, open: openInboxItem,
-                              restore: restoreInboxItem, sessionChanged: inboxSessionChanged)
+                              restore: restoreInboxItem, forget: forgetInboxItem, sessionChanged: inboxSessionChanged)
         } else if let selection, let host = hosts.first(where: { $0.id == selection.hostID }),
            let state = states[host.id],
            let target = state.sessions.first(where: { SessionSelection(hostID: host.id, session: $0) == selection }) {
@@ -3003,7 +3018,8 @@ struct TerminalBrowser: View {
                                    accountSwitch: inventory.account_switch,
                                    sidebarShared: inventory.sidebar == nil ? nil : true,
                                    sidebarMayEdit: inventory.sidebar?.may_edit,
-                                   inboxShared: inventory.inbox == nil ? nil : true)
+                                   inboxShared: inventory.inbox == nil ? nil : true,
+                                   inboxMayEdit: inventory.inbox?.may_edit)
         var comparable = next
         comparable.lastSeen = previous?.lastSeen
         comparable.sourceLastSeen = previous?.sourceLastSeen

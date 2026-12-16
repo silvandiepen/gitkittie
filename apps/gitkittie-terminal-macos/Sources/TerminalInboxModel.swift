@@ -23,11 +23,16 @@ import UIKit
 
     /// The last mark, for the toast and Undo.
     struct UndoNotice: Identifiable, Equatable {
+        struct Restore: Equatable {
+            let hostID: UUID
+            let key: String
+            let previous: TerminalRemoteInbox.Entry?
+        }
+
         let id = UUID()
         let title: String
-        let hostID: UUID
-        let key: String
-        let previous: TerminalRemoteInbox.Entry?
+        /// What to put back; more than one after Clear All.
+        let restores: [Restore]
     }
 
     /// Something that waited on the person and has stopped without being marked done here.
@@ -155,7 +160,30 @@ import UIKit
         guard let notice = undoNotice else { return }
         undoNotice = nil
         noticeTimer?.cancel()
-        apply(Change(hostID: notice.hostID, key: notice.key, entry: notice.previous))
+        for restore in notice.restores { apply(Change(hostID: restore.hostID, key: restore.key, entry: restore.previous)) }
+    }
+
+    /// Marks every given item done as one step with one Undo. Items that cannot be marked are left alone.
+    func markAllDone(_ items: [TerminalInboxItem]) {
+        let markable = items.filter(\.canMark)
+        guard !markable.isEmpty else { return }
+        var restores: [UndoNotice.Restore] = []
+        for item in markable {
+            hosts[item.host.id] = item.host
+            restores.append(.init(hostID: item.host.id, key: item.key, previous: entry(for: item)))
+            apply(Change(hostID: item.host.id, key: item.key,
+                         entry: .init(state: "done", until: nil, at: Self.now, by: Self.deviceName)))
+        }
+        show(UndoNotice(title: markable.count == 1 ? "Marked done" : "Cleared \(markable.count) items", restores: restores))
+    }
+
+    private func show(_ notice: UndoNotice) {
+        undoNotice = notice
+        noticeTimer?.cancel()
+        noticeTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            if self?.undoNotice?.id == notice.id { self?.undoNotice = nil }
+        }
     }
 
     private static var now: Int { Int(Date.now.timeIntervalSince1970) }
@@ -166,13 +194,7 @@ import UIKit
         let previous = self.entry(for: item)
         apply(Change(hostID: item.host.id, key: item.key, entry: entry))
         guard entry != nil else { return }
-        let notice = UndoNotice(title: title, hostID: item.host.id, key: item.key, previous: previous)
-        undoNotice = notice
-        noticeTimer?.cancel()
-        noticeTimer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            if self?.undoNotice?.id == notice.id { self?.undoNotice = nil }
-        }
+        show(UndoNotice(title: title, restores: [.init(hostID: item.host.id, key: item.key, previous: previous)]))
     }
 
     private func apply(_ change: Change) {

@@ -119,7 +119,8 @@ enum TerminalInbox {
             let approval = session.pending_approval, questions = session.pending_questions
             if let approval { add(.approval, .needsYou, approval.headline) }
             if let questions { add(.question, .needsYou, questions.headline) }
-            if let hit = session.limit_hit {
+            // A limit whose reset time has passed is over, even while the host still shows the old message.
+            if let hit = session.limit_hit, !Self.limitHasReset(hit, now: now) {
                 let offer = session.limit_switch
                 let name = offer?.from_title ?? hit.title ?? "The account"
                 switch offer?.state {
@@ -162,6 +163,12 @@ enum TerminalInbox {
                 since: lost.last_used_at.map { Date(timeIntervalSince1970: $0) }, reachable: true, canMark: source.shared))
         }
         return result
+    }
+
+    /// Whether the limit's own reset time (when the host reports one) is behind us.
+    static func limitHasReset(_ hit: TerminalLimitHit, now: Date) -> Bool {
+        guard let resets = hit.resets_at else { return false }
+        return resets <= now.timeIntervalSince1970
     }
 
     /// Needs-you items oldest first (an item with no start time last), the others newest first.

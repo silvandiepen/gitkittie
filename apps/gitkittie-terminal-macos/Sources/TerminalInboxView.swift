@@ -12,6 +12,8 @@ struct TerminalInboxView: View {
     let model: TerminalInboxModel
     let open: (TerminalInboxItem) -> Void
     let restore: (TerminalInboxItem) -> Void
+    /// Removes an interrupted session from the host's recoverable list.
+    let forget: (TerminalInboxItem) -> Void
     /// A session as the host reports it after an answer; the browser shows it at once.
     let sessionChanged: (TerminalHost, TerminalSession) -> Void
 
@@ -139,6 +141,14 @@ struct TerminalInboxView: View {
                     .background(Color.orange.opacity(0.18), in: Capsule())
             }
             Spacer()
+            if needsYou.contains(where: \.canMark) {
+                Button("Clear All") { model.markAllDone(needsYou) }
+                    .buttonStyle(.borderless).font(.callout)
+                    .accessibilityIdentifier("terminal-inbox-clear-all")
+                    #if os(macOS)
+                    .help("Mark every item done")
+                    #endif
+            }
             Button("Draft Settings", systemImage: "gearshape") { showingDraftSettings = true }
                 .labelStyle(.iconOnly).buttonStyle(.borderless)
                 .accessibilityIdentifier("terminal-inbox-draft-settings")
@@ -234,7 +244,11 @@ struct TerminalInboxView: View {
                 .strokeBorder(selected == item.id ? Color.accentColor : Color.clear, lineWidth: 2)
         }
         .contentShape(Rectangle())
-        .onTapGesture { selected = item.id }
+        // Alongside the card's own buttons, never instead of them: a tap on Done or Later must still reach the button.
+        .simultaneousGesture(TapGesture().onEnded { selected = item.id })
+        #if os(iOS)
+        .swipeToMark(enabled: item.canMark, later: { model.snooze(item) }, done: { model.markDone(item) })
+        #endif
         .id(item.id)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("terminal-inbox-item")
@@ -465,6 +479,11 @@ struct TerminalInboxView: View {
             if item.kind == .error {
                 Button("Restore…", systemImage: "arrow.counterclockwise") { restore(item) }
                     .buttonStyle(.borderedProminent)
+                Button("Forget", systemImage: "trash") { forget(item) }
+                    .accessibilityIdentifier("terminal-inbox-forget")
+                    #if os(macOS)
+                    .help("Remove from the recoverable sessions without restoring")
+                    #endif
             } else {
                 Button("Open", systemImage: "arrow.up.right.square") { open(item) }
                     .accessibilityIdentifier("terminal-inbox-open")
@@ -621,3 +640,47 @@ struct TerminalDraftSettingsSheet: View {
         #endif
     }
 }
+
+#if os(iOS)
+/// Swipe a Needs you card sideways to put it away: left for Done, right for Later. The cards sit in a scroll view, not
+/// a list, so `swipeActions` is not available; this reveals the same two actions behind the card.
+private struct SwipeToMark: ViewModifier {
+    let enabled: Bool
+    let later: () -> Void
+    let done: () -> Void
+    @State private var offset: CGFloat = 0
+    private let threshold: CGFloat = 90
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: offset)
+            .background(alignment: offset > 0 ? .leading : .trailing) {
+                if offset != 0 {
+                    Label(offset > 0 ? "Later" : "Done", systemImage: offset > 0 ? "clock" : "checkmark")
+                        .font(.callout.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .frame(maxHeight: .infinity)
+                        .frame(width: max(abs(offset), 0), alignment: offset > 0 ? .leading : .trailing)
+                        .background(offset > 0 ? Color.blue : Color.green, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .clipped()
+                }
+            }
+            .simultaneousGesture(enabled ? DragGesture(minimumDistance: 24)
+                .onChanged { value in
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    offset = value.translation.width
+                }
+                .onEnded { value in
+                    let travelled = abs(value.translation.width) > abs(value.translation.height) ? value.translation.width : 0
+                    withAnimation(.snappy) { offset = 0 }
+                    if travelled <= -threshold { done() } else if travelled >= threshold { later() }
+                } : nil)
+    }
+}
+
+extension View {
+    func swipeToMark(enabled: Bool, later: @escaping () -> Void, done: @escaping () -> Void) -> some View {
+        modifier(SwipeToMark(enabled: enabled, later: later, done: done))
+    }
+}
+#endif
