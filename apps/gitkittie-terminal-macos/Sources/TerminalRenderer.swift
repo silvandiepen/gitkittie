@@ -36,7 +36,8 @@ struct ITermScreenCapture: View {
 @MainActor
 final class TerminalRendererDelegate: NSObject, @preconcurrency TerminalViewDelegate {
     let connection: TerminalConnection
-    var hadControl = false
+    var acceptedInput = false
+    var takeInputOnTyping = false
     var hiddenByChat = false
     var commandFolds: TerminalCommandFolds?
     var collapseCommands = false
@@ -62,6 +63,7 @@ final class TerminalRendererDelegate: NSObject, @preconcurrency TerminalViewDele
         terminalView = terminal
         terminal.getTerminal().setCursorStyle(.steadyBlock)
         terminal.terminalDelegate = self
+        terminal.sendResponse = { [weak self] data in self?.connection.type(Data(data)) }
         connection.acceptsBracketedPaste = { [weak terminal] in terminal?.getTerminal().bracketedPasteMode == true }
         connection.render { [weak terminal, weak self] data in
             guard let terminal else { return }
@@ -111,7 +113,9 @@ final class TerminalRendererDelegate: NSObject, @preconcurrency TerminalViewDele
         }
     }
 
-    func send(source: TerminalView, data: ArraySlice<UInt8>) { connection.type(Data(data)) }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        connection.type(Data(data), takeInputOnTyping: takeInputOnTyping)
+    }
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         scheduleCommandFolds()
         Task { connection.resize(columns: newCols, rows: newRows) }
@@ -130,6 +134,8 @@ final class TerminalRendererDelegate: NSObject, @preconcurrency TerminalViewDele
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) { scheduleCommandFolds() }
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
         guard let url = RemoteTerminalView.webURL(link) else { return }
+        // A link to a server on the session's own machine is opened in the preview, through the host.
+        if connection.openLocalLink?(url) == true { return }
         #if os(macOS)
         NSWorkspace.shared.open(url)
         #else
@@ -145,6 +151,13 @@ final class TerminalRendererDelegate: NSObject, @preconcurrency TerminalViewDele
 final class RemoteTerminalView: TerminalView {
     var nativePaste: ((String) -> Void)?
     var pasteAllowed = false
+
+    var sendResponse: ((ArraySlice<UInt8>) -> Void)?
+
+    override func send(source: Terminal, data: ArraySlice<UInt8>) {
+        // Replies, focus reports and pointer events must never take input from another device.
+        sendResponse?(data)
+    }
 
     static func webURL(_ text: String) -> URL? {
         guard let parts = URLComponents(string: text),
@@ -221,11 +234,14 @@ final class RemoteTerminalView: TerminalView {
     }
 
     override func paste(_ sender: Any) {
+        guard pasteAllowed else { return }
         guard let nativePaste else { return super.paste(sender) }
-        if pasteAllowed, let text = NSPasteboard.general.string(forType: .string) { nativePaste(text) }
+        if let text = NSPasteboard.general.string(forType: .string) { nativePaste(text) }
     }
     #else
-    override var canBecomeFirstResponder: Bool { pasteAllowed && super.canBecomeFirstResponder }
+    var acceptsKeyboard = false
+
+    override var canBecomeFirstResponder: Bool { acceptsKeyboard && super.canBecomeFirstResponder }
 
     /// The terminal program follows the mouse and this device may type, so a wheel step reaches the program.
     var reportsWheel: Bool { allowMouseReporting && getTerminal().mouseMode != .off }
@@ -277,8 +293,9 @@ final class RemoteTerminalView: TerminalView {
     }
 
     override func paste(_ sender: Any?) {
+        guard pasteAllowed else { return }
         guard let nativePaste else { return super.paste(sender) }
-        if pasteAllowed, let text = UIPasteboard.general.string { nativePaste(text) }
+        if let text = UIPasteboard.general.string { nativePaste(text) }
     }
     #endif
 }
@@ -393,6 +410,21 @@ private let terminalANSIPalette = terminalANSIValues.map { value in
     return SwiftTerm.Color(red8: red, green8: green, blue8: blue)
 }
 
+/// Claude Code paints the line that holds the user's own message with 256-colour background 237, a grey that
+/// looks dull on this terminal. xterm's own OSC 4 sequence redefines one palette entry; SwiftTerm supports it, so
+/// the entry becomes a dark blue of the app's accent family (the foreground stays light on it). This is not
+/// possible for Codex: it paints its message line with a fixed truecolor value (`48;2;68;68;68`), which SwiftTerm
+/// draws as sent and gives no hook to remap.
+private let userMessageBackground = (index: 237, red: 0x1F, green: 0x3C, blue: 0x6E)
+
+extension RemoteTerminalView {
+    func tintUserMessages() {
+        let color = userMessageBackground
+        let hex = [color.red, color.green, color.blue].map { String(format: "%02x", $0) }.joined(separator: "/")
+        feed(text: "\u{1b}]4;\(color.index);rgb:\(hex)\u{1b}\\")
+    }
+}
+
 enum TerminalTextSize {
     static let preferenceKey = "terminal.fontSize"
     static let standard = 14
@@ -411,6 +443,7 @@ struct TerminalRenderer: NSViewRepresentable {
     var fontSize = TerminalTextSize.standard
     let commandFolds: TerminalCommandFolds
     let collapseCommands: Bool
+    let takeInputOnTyping: Bool
     /// The chat covers the terminal, so keyboard focus belongs to the chat composer.
     var chatShown = false
     func makeCoordinator() -> TerminalRendererDelegate { TerminalRendererDelegate(connection: connection) }
@@ -420,9 +453,12 @@ struct TerminalRenderer: NSViewRepresentable {
         terminal.nativeBackgroundColor = NSColor(TerminalChrome.background)
         terminal.nativeForegroundColor = .white
         terminal.installColors(terminalANSIPalette)
+        terminal.tintUserMessages()
         terminal.nativePaste = nativePaste
         terminal.allowMouseReporting = nativePaste == nil && connection.youControl
         context.coordinator.bind(to: terminal, signIn: signIn)
+        // The emulator draws its own scroller, not an NSScrollView: make it the same thin overlay as the rest.
+        for case let scroller as NSScroller in terminal.subviews { ThinScrollerStyle.apply(to: scroller) }
         return terminal
     }
     func updateNSView(_ view: RemoteTerminalView, context: Context) {
@@ -431,6 +467,8 @@ struct TerminalRenderer: NSViewRepresentable {
             view.font = .monospacedSystemFont(ofSize: size, weight: .regular)
         }
         let hasControl = connection.youControl
+        let acceptsInput = !chatShown && (hasControl || takeInputOnTyping)
+        context.coordinator.takeInputOnTyping = takeInputOnTyping && !chatShown
         view.nativePaste = nativePaste
         view.pasteAllowed = hasControl
         view.allowMouseReporting = nativePaste == nil && hasControl
@@ -439,10 +477,10 @@ struct TerminalRenderer: NSViewRepresentable {
         context.coordinator.hiddenByChat = chatShown
         if chatShown {
             if view.window?.firstResponder === view { view.window?.makeFirstResponder(nil) }
-        } else if hasControl && (!context.coordinator.hadControl || wasHiddenByChat) {
+        } else if acceptsInput && (!context.coordinator.acceptedInput || wasHiddenByChat) {
             view.window?.makeFirstResponder(view)
         }
-        context.coordinator.hadControl = hasControl
+        context.coordinator.acceptedInput = acceptsInput
         context.coordinator.commandFolds = commandFolds
         context.coordinator.collapseCommands = collapseCommands
         context.coordinator.scheduleCommandFolds()
@@ -456,6 +494,7 @@ struct TerminalRenderer: UIViewRepresentable {
     var fontSize = TerminalTextSize.standard
     let commandFolds: TerminalCommandFolds
     let collapseCommands: Bool
+    let takeInputOnTyping: Bool
     let mobileInput: MobileTerminalInput
     let isShowingHistory: Bool
     let onPinch: ((CGFloat) -> Void)?
@@ -467,6 +506,7 @@ struct TerminalRenderer: UIViewRepresentable {
         terminal.nativeBackgroundColor = UIColor(MobileTerminalTheme.background)
         terminal.nativeForegroundColor = UIColor(red: 0.91, green: 0.94, blue: 0.98, alpha: 1)
         terminal.installColors(terminalANSIPalette)
+        terminal.tintUserMessages()
         terminal.nativePaste = nativePaste
         terminal.allowMouseReporting = nativePaste == nil && connection.youControl
         mobileInput.bind(terminal)
@@ -503,18 +543,20 @@ struct TerminalRenderer: UIViewRepresentable {
         if view.font.pointSize != size {
             view.font = .monospacedSystemFont(ofSize: size, weight: .regular)
         }
-        let acceptsInput = connection.youControl && !isShowingHistory
+        let acceptsInput = (connection.youControl || takeInputOnTyping) && !isShowingHistory
+        context.coordinator.takeInputOnTyping = takeInputOnTyping && !isShowingHistory
         view.nativePaste = nativePaste
-        view.pasteAllowed = acceptsInput
-        view.allowMouseReporting = nativePaste == nil && acceptsInput
-        if acceptsInput != context.coordinator.hadControl {
+        view.acceptsKeyboard = acceptsInput
+        view.pasteAllowed = connection.youControl && !isShowingHistory
+        view.allowMouseReporting = nativePaste == nil && view.pasteAllowed
+        if acceptsInput != context.coordinator.acceptedInput {
             Task { @MainActor [weak view] in
-                guard let view, view.pasteAllowed == acceptsInput else { return }
+                guard let view, view.acceptsKeyboard == acceptsInput else { return }
                 if acceptsInput { _ = view.becomeFirstResponder() }
                 else if view.isFirstResponder { _ = view.resignFirstResponder() }
             }
         }
-        context.coordinator.hadControl = acceptsInput
+        context.coordinator.acceptedInput = acceptsInput
         context.coordinator.commandFolds = commandFolds
         context.coordinator.collapseCommands = collapseCommands
         context.coordinator.scheduleCommandFolds()
