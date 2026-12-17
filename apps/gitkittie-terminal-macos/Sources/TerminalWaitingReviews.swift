@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 #if os(macOS)
 import AppKit
 #else
@@ -28,6 +29,35 @@ import UIKit
     /// Something on this device opens `gitkittie-tasks://reviews`.
     private(set) var tasksInstalled = false
 
+    private static let log = Logger(subsystem: "app.hakobs.gitkittie.terminal", category: "reviews")
+    #if os(macOS)
+    /// Tasks announces its count as a distributed notification (the count as the object string) whenever it changes,
+    /// and answers `askName`. The group file is the fallback for when Tasks is closed.
+    static let countName = Notification.Name("app.hakobs.gitkittie.reviews.count")
+    static let askName = Notification.Name("app.hakobs.gitkittie.reviews.ask")
+    /// The last count Tasks announced while this app ran; wins over the file, which may be older or unreadable.
+    private var announced: Int?
+    @ObservationIgnored private var listening = false
+
+    /// Listens for Tasks' announcements and asks it for the current count. Once.
+    func listen() {
+        guard !listening else { return }
+        listening = true
+        DistributedNotificationCenter.default().addObserver(forName: Self.countName, object: nil, queue: .main) { [weak self] note in
+            let value = (note.object as? String).flatMap(Int.init)
+            MainActor.assumeIsolated {
+                guard let self, let value, value >= 0 else { return }
+                self.announced = value
+                if self.count != value { self.count = value }
+            }
+        }
+        DistributedNotificationCenter.default().postNotificationName(Self.askName, object: nil, userInfo: nil, deliverImmediately: true)
+    }
+    #endif
+
+    /// One log line per launch for a group or file that cannot be read, not one per refresh.
+    @ObservationIgnored private var loggedFailure = false
+
     struct Published: Decodable {
         let count: Int
         let updated_at: Int?
@@ -44,9 +74,24 @@ import UIKit
     func reload() {
         let installed = Self.tasksIsInstalled
         if installed != tasksInstalled { tasksInstalled = installed }
-        let published = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.groupID)
-            .flatMap { try? Data(contentsOf: $0.appendingPathComponent(Self.fileName)) }
-            .flatMap(Self.count(in:))
+        #if os(macOS)
+        listen()
+        if let announced {
+            if announced != count { count = announced }
+            return
+        }
+        #endif
+        guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.groupID) else {
+            if !loggedFailure { loggedFailure = true; Self.log.error("No container for App Group \(Self.groupID, privacy: .public)") }
+            return
+        }
+        let published: Int?
+        do {
+            published = Self.count(in: try Data(contentsOf: directory.appendingPathComponent(Self.fileName)))
+        } catch {
+            if !loggedFailure { loggedFailure = true; Self.log.error("Could not read the reviews count: \(error.localizedDescription, privacy: .public)") }
+            published = nil
+        }
         if published != count { count = published }
     }
 
