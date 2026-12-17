@@ -77,7 +77,7 @@ Left out: Claude Code's plan approval and question dialogs, MCP server approval,
 
 ### Git worktrees, changes and pull requests
 
-**New Session → Own worktree.** When the starting folder is inside a git repository, New Session offers **Own worktree**: a branch name (default `<agent>/<session name or date>`), the commit it starts from (the repository's current branch, shown), and the folder it will get. The agent starts in a new worktree on that new branch; your own checkout is not touched, even when it has uncommitted changes. Names that git rejects, branches that already exist and repositories without commits are explained before you start. The host decides where worktrees go: **Agent Setup → Worktrees** (default `~/Repositories/_worktrees`, a folder per repository, one per branch). Only a device that manages the host can change that.
+**New Session → Own worktree.** When the starting folder is inside a git repository, New Session offers **Own worktree**: a branch name (default `feat/<session name or date>`, editable), what it starts from (the remote's latest default branch such as `origin/main`, fetched first, shown; the checked-out commit when the repository has no remote), and the folder it will get. Errors from the host (invalid or taken branch, a fetch that failed) show in the sheet. The agent starts in a new worktree on that new branch; your own checkout is not touched, even when it has uncommitted changes. Names that git rejects, branches that already exist and repositories without commits are explained before you start. The host decides where worktrees go: **Agent Setup → Worktrees** (default `~/Repositories/_worktrees`, a folder per repository, one per branch). Only a device that manages the host can change that.
 
 **Sidebar.** A session whose folder is in a git repository shows its branch under its name; a worktree session has its own icon.
 
@@ -85,7 +85,7 @@ Left out: Claude Code's plan approval and question dialogs, MCP server approval,
 
 **Push and pull requests go through GitPont.** Add a git account once under the Changes menu → **Git Accounts** (a personal access token for GitHub, GitLab.com or Codeberg, kept in this device's Keychain by GitPont). Push uses that account for one git command on the host and stores nothing there; Open PR pushes first when needed, then asks GitPont to open (or find) the pull request, with a title and description drafted from the commit subjects.
 
-**Remove Worktree.** Ends the session and removes its folder. It refuses while the worktree has uncommitted changes until you confirm, keeps the branch by default, and asks again before deleting a branch whose commits are on no remote.
+**Remove Worktree.** Ends the session and removes its folder. For a session that has already ended, **Remove Worktree…** in the Closed Managed Sessions, Reopen a Recent Session and Restore Previous Sessions menus removes the folder without touching any session; the host refuses while a session still runs there. It refuses while the worktree has uncommitted changes until you confirm, keeps the branch by default, and asks again before deleting a branch whose commits are on no remote.
 
 ### Moving a session to another host
 
