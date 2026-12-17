@@ -223,6 +223,18 @@ class NewSessions:
         row = self.db.execute("SELECT worktree FROM new_sessions WHERE id = ?", (match[1],)).fetchone() if match else None
         return json.loads(row[0]) if row and row[0] else None
 
+    def worktree_records(self, path):
+        """Every worktree record the host saved for this folder, as (session id, record)."""
+        rows = self.db.execute("SELECT id, worktree FROM new_sessions WHERE worktree IS NOT NULL").fetchall()
+        return [(identity, record) for identity, raw in rows if (record := json.loads(raw)).get("path") == path]
+
+    def forget_worktree(self, path):
+        """A removed worktree can no longer be restored into: take its sessions out of the recoverable list."""
+        with self.db:
+            for identity, _ in self.worktree_records(path):
+                self.db.execute("UPDATE new_sessions SET forgotten_at = ? WHERE id = ? AND forgotten_at IS NULL",
+                                (int(time.time()), identity))
+
     async def worktree_plan(self, device, project_id, path, branch, base=None):
         if not device.control:
             raise web.HTTPForbidden(text="This device cannot start sessions with a worktree.")
@@ -352,7 +364,7 @@ class NewSessions:
         if not allowed:
             return []
         rows = self.db.execute("""
-            SELECT original.id, original.project, original.socket, COALESCE(original.display_label, original.label), original.launch_directory, original.last_live_boot, original.last_used_at, original.codex_thread, original.claude_session
+            SELECT original.id, original.project, original.socket, COALESCE(original.display_label, original.label), original.launch_directory, original.last_live_boot, original.last_used_at, original.codex_thread, original.claude_session, original.worktree
             FROM new_sessions original
             WHERE original.login IS NULL AND original.forgotten_at IS NULL
             AND json_extract(original.result, '$.state') = 'created' AND NOT EXISTS (
@@ -361,7 +373,7 @@ class NewSessions:
             ) ORDER BY (COALESCE(original.last_live_boot, '') NOT IN ('', ?)) DESC, original.last_used_at DESC, original.rowid DESC
         """, (self.boot_id,))
         result = []
-        for identity, project_id, socket, title, folder, last_live_boot, used_at, codex_thread, claude_session in rows:
+        for identity, project_id, socket, title, folder, last_live_boot, used_at, codex_thread, claude_session, worktree in rows:
             project = self.projects.get(project_id)
             if (project_id in allowed and project and project.socket == socket and socket in active
                     and self.tmux_name(identity) not in active[socket]):
@@ -376,6 +388,8 @@ class NewSessions:
                     item["last_used_at"] = used_at
                 if folder is not None:
                     item["directory"] = folder
+                if worktree and (found := json.loads(worktree)).get("path") and Path(found["path"]).is_dir():
+                    item["worktree"] = {"branch": found.get("branch"), "path": found["path"]}
                 result.append(item)
                 if len(result) == 20:
                     break

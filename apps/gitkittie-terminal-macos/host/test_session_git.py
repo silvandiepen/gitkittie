@@ -534,6 +534,43 @@ class HostGitTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.get("/v1/sessions", headers=self.headers("a")) as response:
             self.assertEqual((await response.json())["sessions"], [])
 
+    async def test_removing_a_worktree_by_path_waits_for_the_session_and_clean_files(self):
+        status, started = await self.start(self.repo, {"branch": "feat/by-path"})
+        self.assertEqual(status, 200, started)
+        worktree = self.home / "Repositories" / "_worktrees" / "app" / "feat-by-path"
+        self.assertTrue(worktree.is_dir())
+        remove = "/v1/worktrees/remove"
+        body = {"path": str(worktree)}
+        async with self.client.post(remove, headers=self.headers("c"), json=body) as response:
+            self.assertEqual(response.status, 403)
+        async with self.client.post(remove, headers=self.headers("a"), json={"path": str(self.repo)}) as response:
+            self.assertEqual(response.status, 404)
+        # Never while a session runs in it.
+        async with self.client.post(remove, headers=self.headers("a"), json=body) as response:
+            self.assertEqual(response.status, 409)
+            self.assertIn("still running", await response.text())
+        self.assertTrue(worktree.is_dir())
+        session = await self.key()
+        async with self.client.post("/v1/session-close", headers=self.headers("a"), params=self.query(session)) as response:
+            self.assertIn(response.status, (200, 204), await response.text())
+        # Ended, but with uncommitted work: refused until forced.
+        async with self.client.get("/v1/sessions", headers=self.headers("a")) as response:
+            offered = (await response.json())["recoverable"]
+        self.assertEqual([item["worktree"] for item in offered], [{"branch": "feat/by-path", "path": str(worktree)}])
+        (worktree / "late.txt").write_text("late\n")
+        async with self.client.post(remove, headers=self.headers("a"), json=body) as response:
+            refused = await response.json()
+            self.assertEqual((response.status, refused["refused"], refused["dirty"]), (409, "uncommitted", 1))
+        self.assertTrue(worktree.is_dir())
+        (worktree / "late.txt").unlink()
+        async with self.client.post(remove, headers=self.headers("a"), json=body) as response:
+            done = await response.json()
+            self.assertEqual((response.status, done["removed"], done["branch_kept"]), (200, True, True))
+        self.assertFalse(worktree.exists())
+        async with self.client.get("/v1/sessions", headers=self.headers("a")) as response:
+            self.assertEqual((await response.json())["recoverable"], [])
+        self.assertIn("feat/by-path", sh(self.repo, "branch", "--list", "feat/by-path"))
+
     async def test_a_phone_may_start_a_worktree_but_a_viewer_may_not(self):
         status, started = await self.start(self.repo, {"branch": "from-phone"}, token="b")
         self.assertEqual(status, 200, started)

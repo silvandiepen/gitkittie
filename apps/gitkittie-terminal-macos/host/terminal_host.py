@@ -1728,6 +1728,48 @@ class Host:
                 force=bool(body.get("force")), delete_branch=bool(body.get("delete_branch")), path=path)
         return web.json_response({"removed": True, **state, **result}, headers={"Cache-Control": "no-store"})
 
+    async def worktree_remove(self, request):
+        """Remove a worktree this host created once no session runs in it. Never closes a session: it refuses instead."""
+        device = self.authenticate(request)
+        if not device.control or self.new_sessions is None:
+            raise web.HTTPForbidden(text="This device cannot remove worktrees.")
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or not isinstance(body.get("path"), str) or not all(
+                isinstance(body.get(name, False), bool) for name in ("force", "delete_branch", "confirm_unpushed")):
+            raise web.HTTPBadRequest(text="Invalid worktree removal.")
+        records = self.new_sessions.worktree_records(body["path"])
+        if not records:
+            raise web.HTTPNotFound(text="Terminal did not create a worktree at that path.")
+        recorded = records[-1][1]
+        folder = Path(recorded["path"])
+        running = []
+        for socket in self.tmux.sockets:
+            for session in await self.tmux.sessions(socket):
+                inside = session.directory and (Path(session.directory) == folder or folder in Path(session.directory).parents)
+                if inside or session.backend_name in {f"gitkittie-{identity}" for identity, _ in records}:
+                    running.append(session)
+        if running:
+            raise web.HTTPConflict(text="A session is still running in this worktree. End it first.")
+        path = tool_search_path()
+        async with self.git_lock(folder):
+            if not folder.is_dir():
+                raise web.HTTPConflict(text="That worktree folder no longer exists on the host.")
+            state = await asyncio.to_thread(session_git.removal_check, folder, recorded.get("base"), path)
+            if state["dirty"] and not body.get("force"):
+                return web.json_response({**state, "refused": "uncommitted",
+                                          "message": f"{state['dirty']} file(s) have uncommitted changes."}, status=409)
+            if body.get("delete_branch") and state["unpushed"] and not body.get("confirm_unpushed"):
+                return web.json_response({**state, "refused": "unpushed",
+                                          "message": f"{state['unpushed']} commit(s) are not pushed anywhere."}, status=409)
+            result = await asyncio.to_thread(
+                session_git.remove_worktree, recorded["repo_root"], recorded["path"], recorded["branch"],
+                force=bool(body.get("force")), delete_branch=bool(body.get("delete_branch")), path=path)
+            self.new_sessions.forget_worktree(recorded["path"])
+        return web.json_response({"removed": True, **state, **result}, headers={"Cache-Control": "no-store"})
+
     async def kill_session(self, session, observed_at):
         # Check the generation again inside tmux before killing the session.
         matches = f"#{{==:#{{pid}}.#{{start_time}}.#{{session_created}},{session.generation}}}"
@@ -2231,6 +2273,7 @@ def create_app(host: Host, *, pairing_requests=False, pairing_pin=None) -> web.A
     app.router.add_post("/v1/session-git-commit", host.session_git_commit)
     app.router.add_post("/v1/session-git-push", host.session_git_push)
     app.router.add_post("/v1/session-worktree-remove", host.session_worktree_remove)
+    app.router.add_post("/v1/worktrees/remove", host.worktree_remove)
     app.router.add_route("*", r"/v1/preview/{key}/{port:\d{1,5}}{tail:(?:/.*)?}", host.preview)
     app.router.add_get("/v1/session-codex-resume", host.codex_resume, allow_head=False)
     if host.pairing is not None:
