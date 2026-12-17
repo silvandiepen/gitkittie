@@ -425,6 +425,7 @@ struct TerminalBrowser: View {
     @State private var expandedSubagents: Set<SessionSelection> = []
     @State private var adding = false
     @State private var starting: NewSessionDestinations?
+    @State private var removingWorktree: EndedWorktreeRemoval?
     @State private var restartTarget: SessionTarget?
     @State private var renameTarget: SessionTarget?
     @State private var accountTarget: SessionTarget?
@@ -915,6 +916,11 @@ struct TerminalBrowser: View {
                             Label("\(source.name) · Last used \(relative)", systemImage: "arrow.clockwise")
                         } else {
                             Label(source.name, systemImage: "arrow.clockwise")
+                        }
+                    }
+                    if let worktree = source.worktree {
+                        Button("Remove Worktree of \(source.name)…", systemImage: "trash") {
+                            removingWorktree = EndedWorktreeRemoval(host: host, session: source, worktree: worktree)
                         }
                     }
                 }
@@ -1466,6 +1472,11 @@ struct TerminalBrowser: View {
                     }
                 }
             })
+        }
+        .sheet(item: $removingWorktree) { target in
+            RemoveEndedWorktreeSheet(target: target) {
+                states[target.host.id]?.recoverable?.removeAll { $0.id == target.session.id }
+            }
         }
         .sheet(item: $starting) { menu in
             NewTerminalSession(destinations: menu.choices, preferredHost: menu.preferredHost,

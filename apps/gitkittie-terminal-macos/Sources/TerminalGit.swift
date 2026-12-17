@@ -198,13 +198,32 @@ extension TerminalHTTP {
 
     static func removeWorktree(of session: TerminalSession, on host: TerminalHost, force: Bool, deleteBranch: Bool,
                                confirmUnpushed: Bool) async throws -> WorktreeRemovalOutcome {
+        let body = try JSONEncoder().encode(WorktreeRemovalBody(force: force, delete_branch: deleteBranch,
+                                                                confirm_unpushed: confirmUnpushed))
+        return try await removal(try gitRequest("session-worktree-remove", on: host, session: session, post: body), on: host)
+    }
+
+    /// Removes the worktree of a session that has ended. The host refuses while a session still runs in it.
+    static func removeWorktree(at path: String, on host: TerminalHost, force: Bool, deleteBranch: Bool,
+                               confirmUnpushed: Bool) async throws -> WorktreeRemovalOutcome {
         struct Body: Encodable {
+            let path: String
             let force: Bool
             let delete_branch: Bool
             let confirm_unpushed: Bool
         }
-        let body = try JSONEncoder().encode(Body(force: force, delete_branch: deleteBranch, confirm_unpushed: confirmUnpushed))
-        let request = try gitRequest("session-worktree-remove", on: host, session: session, post: body)
+        let body = try JSONEncoder().encode(Body(path: path, force: force, delete_branch: deleteBranch,
+                                                 confirm_unpushed: confirmUnpushed))
+        return try await removal(try gitRequest("worktrees/remove", on: host, post: body), on: host)
+    }
+
+    private struct WorktreeRemovalBody: Encodable {
+        let force: Bool
+        let delete_branch: Bool
+        let confirm_unpushed: Bool
+    }
+
+    private static func removal(_ request: URLRequest, on host: TerminalHost) async throws -> WorktreeRemovalOutcome {
         let (data, status) = try await send(request, on: host)
         if status == 200 { return .removed(try JSONDecoder().decode(WorktreeRemoval.self, from: data)) }
         if status == 409, let refusal = try? JSONDecoder().decode(WorktreeRemovalRefusal.self, from: data) {

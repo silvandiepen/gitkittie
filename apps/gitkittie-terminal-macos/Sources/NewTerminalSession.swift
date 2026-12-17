@@ -104,6 +104,13 @@ struct RecoverableTerminalSession: Codable, Identifiable, Hashable {
     let last_used_at: TimeInterval?
     let resumes_codex: Bool?
     let resumes_claude: Bool?
+    /// The git worktree this session ran in, while its folder still exists on the host. Older hosts send none.
+    let worktree: RecoverableWorktree?
+}
+
+struct RecoverableWorktree: Codable, Hashable {
+    let branch: String?
+    let path: String
 }
 
 struct NewSessionDestinations: Identifiable {
