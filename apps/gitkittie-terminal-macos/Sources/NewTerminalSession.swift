@@ -299,7 +299,7 @@ struct NewTerminalSession: View {
         return String(parts.joined(separator: "-").prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     }
 
-    private var defaultBranch: String { "\(choice.tool ?? "session")/\(branchSlug)" }
+    private var defaultBranch: String { "feat/\(branchSlug)" }
 
     private var effectiveBranch: String {
         let typed = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -339,7 +339,7 @@ struct NewTerminalSession: View {
                     if planned == planKey, let error = plan.error {
                         Text(error).foregroundStyle(.orange)
                     } else {
-                        Text("The agent starts in a new git worktree on a new branch from the current commit of \(plan.repo_name ?? "the repository"). Your checkout is not touched.")
+                        Text("The agent starts in a new git worktree on a new branch from \(plan.base_label ?? "the current commit") of \(plan.repo_name ?? "the repository"), fetched first when it has a remote. Your checkout is not touched.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
