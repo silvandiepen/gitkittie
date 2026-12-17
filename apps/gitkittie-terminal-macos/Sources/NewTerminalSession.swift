@@ -20,6 +20,9 @@ struct SessionDestination: Identifiable {
     var recentFolders: [RecentSessionFolder] = []
     var agents: [TerminalAgentOption] = []
     var agentSetup: AgentSetupContext?
+    /// The host lets this device start sessions in their own git worktree.
+    var worktrees = false
+    var worktreeRoot: String?
 
     var id: UUID { host.id }
 }
@@ -31,6 +34,8 @@ struct TerminalAgentAccount: Codable, Hashable, Identifiable {
     /// instructions. nil: not checked, or an older host.
     var hooks: Bool?
     var instructions: Bool?
+    /// Whether Claude Code's status line records this account's usage limits for Terminal.
+    var usage: Bool?
 }
 
 struct TerminalAgentOption: Codable, Hashable, Identifiable {
@@ -38,8 +43,22 @@ struct TerminalAgentOption: Codable, Hashable, Identifiable {
     let models: [String]
     let permissions: [String]
     let accounts: [TerminalAgentAccount]
+    /// The name and feature flags the host reported for this agent; nil from an older host.
+    var info: TerminalAgentInfo?
 
-    var name: String { TerminalLoginTool(rawValue: id)?.name ?? id }
+    var name: String { info?.label ?? TerminalAgentName(rawValue: id)?.label ?? id }
+    var agentName: TerminalAgentName? { TerminalAgentName(rawValue: id) }
+
+    /// The features to offer for this agent: the host's flags, else what this app has always offered for the agent.
+    var capabilities: TerminalAgentCapabilities {
+        info?.capabilities ?? agentName?.builtinCapabilities ?? .none
+    }
+
+    func merging(_ all: [String: TerminalAgentInfo]?) -> TerminalAgentOption {
+        var copy = self
+        copy.info = all?[id] ?? info
+        return copy
+    }
 }
 
 struct AgentLaunch: Codable, Equatable {
@@ -47,6 +66,20 @@ struct AgentLaunch: Codable, Equatable {
     var model: String?
     var permissions: String?
     var account: String?
+    /// Starts the agent as a member of a crew on a board (the crew skill); left out otherwise.
+    var crew: CrewRole?
+}
+
+/// A crew member's place: master or slave, on one board (GITKITTIE-203).
+struct CrewRole: Codable, Hashable {
+    var role: String
+    var board: String
+    /// The rest of the crew, when Terminal names them to the agent (the Crews panel). Left out at New Session.
+    var members: [CrewMemberRef]? = nil
+
+    static let roles = ["master", "slave"]
+    /// The agents the host can start with the crew skill.
+    static let tools: Set<String> = ["claude", "codex"]
 }
 
 private func agentPermissionName(_ id: String) -> String {
@@ -70,6 +103,7 @@ struct RecoverableTerminalSession: Codable, Identifiable, Hashable {
     let interrupted_by_reboot: Bool?
     let last_used_at: TimeInterval?
     let resumes_codex: Bool?
+    let resumes_claude: Bool?
 }
 
 struct NewSessionDestinations: Identifiable {
@@ -77,6 +111,8 @@ struct NewSessionDestinations: Identifiable {
     var preferredHost: UUID?
     var recovery: RecoverableTerminalSession?
     var signIn = false
+    /// An agent choice to start from instead of the last one used on the host ("New Claude Work session" in the palette).
+    var preset: AgentLaunch?
     let id = UUID()
 }
 
@@ -101,6 +137,18 @@ struct NewSessionRequest: Encodable, Equatable {
     var login: String?
     var directory: String?
     var agent: AgentLaunch?
+    var worktree: WorktreeRequest?
+}
+
+struct WorktreeRequest: Encodable, Equatable {
+    let branch: String
+}
+
+private struct WorktreePlanKey: Equatable {
+    let host: TerminalHost
+    let project: String
+    let directory: String
+    let branch: String
 }
 
 struct NewSessionResult: Decodable {
@@ -111,6 +159,11 @@ struct NewSessionResult: Decodable {
 private struct FolderSessionMatch: Decodable {
     let session: TerminalSession
     let created_at: TimeInterval
+}
+
+private struct PlanTaskID: Equatable {
+    let key: WorktreePlanKey?
+    let worktree: Bool
 }
 
 private struct FolderSessionSearch: Equatable {
@@ -143,10 +196,18 @@ struct NewTerminalSession: View {
     @State private var lastRequest: NewSessionRequest?
     @State private var lastHost: UUID?
     @State private var showingAgentSetup = false
+    @State private var useWorktree = false
+    @State private var branchName = ""
+    @State private var branchEdited = false
+    @State private var plan: WorktreePlan?
+    @State private var planned: WorktreePlanKey?
     /// Agents refreshed by Agent Setup while this sheet is open; the destinations were captured earlier.
     @State private var refreshedAgents: [UUID: [TerminalAgentOption]] = [:]
+    /// What each host reported about its accounts' limits, read when the sheet opens or the host changes.
+    @State private var limitReadings: [UUID: [TerminalUsageAccount]] = [:]
 
     init(destinations: [SessionDestination], preferredHost: UUID? = nil, recovery: RecoverableTerminalSession? = nil, signIn: Bool = false,
+         preset: AgentLaunch? = nil,
          openExisting: @escaping (TerminalHost, TerminalSession) -> Void,
          didCreate: @escaping (TerminalHost, TerminalSession) -> Void) {
         self.destinations = destinations
@@ -170,7 +231,10 @@ struct NewTerminalSession: View {
         _directory = State(initialValue: recovery?.directory ?? remembered?.directory ?? initialDestination.projects.first {
             $0.id == initialProject
         }?.directory ?? "")
-        if plain { _choice = State(initialValue: AgentChoice(restoring: initialDestination)) }
+        if plain {
+            _choice = State(initialValue: preset.map { AgentChoice(applying: $0, on: initialDestination) }
+                ?? AgentChoice(restoring: initialDestination))
+        }
     }
 
     private static func isUsable(_ folder: RecentSessionFolder, on host: TerminalHost) -> Bool {
@@ -208,6 +272,86 @@ struct NewTerminalSession: View {
     private var selectedAgent: TerminalAgentOption? {
         guard plainSession, let tool = choice.tool else { return nil }
         return destination?.agents.first { $0.id == tool }
+    }
+
+    private var inRepository: Bool { plainSession && destination?.worktrees == true && plan?.repo == true }
+
+    private static let stamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyMMdd-HHmm"
+        return formatter
+    }()
+
+    private var branchSlug: String {
+        let source = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if source.isEmpty { return Self.stamp.string(from: Date()) }
+        let folded = source.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        let slug = folded.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? String($0) : "-" }.joined()
+        let parts = slug.split(separator: "-", omittingEmptySubsequences: true)
+        return String(parts.joined(separator: "-").prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    }
+
+    private var defaultBranch: String { "\(choice.tool ?? "session")/\(branchSlug)" }
+
+    private var effectiveBranch: String {
+        let typed = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return branchEdited && !typed.isEmpty ? typed : defaultBranch
+    }
+
+    private var branchBinding: Binding<String> {
+        Binding(get: { branchEdited ? branchName : defaultBranch }, set: { branchName = $0; branchEdited = !$0.isEmpty })
+    }
+
+    private var planKey: WorktreePlanKey? {
+        guard plainSession, let destination, destination.worktrees, let project, directory.hasPrefix("/") else { return nil }
+        return WorktreePlanKey(host: destination.host, project: project.id, directory: directory, branch: useWorktree ? effectiveBranch : "")
+    }
+
+    private var worktreeBlocked: Bool {
+        useWorktree && inRepository && (plan?.error != nil || planned != planKey)
+    }
+
+    @ViewBuilder private var worktreeSection: some View {
+        if inRepository, let plan {
+            Section("Worktree") {
+                Toggle("Own worktree", isOn: $useWorktree)
+                    .accessibilityIdentifier("new-session-worktree")
+                if useWorktree {
+                    TextField("Branch", text: branchBinding)
+                        .font(.body.monospaced())
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+                        .accessibilityIdentifier("new-session-branch")
+                    LabeledContent("Based on", value: plan.base_label ?? "HEAD")
+                    if planned == planKey, let path = plan.path {
+                        LabeledContent("Folder") { Text(path).font(.caption.monospaced()).textSelection(.enabled) }
+                    }
+                    if planned == planKey, let error = plan.error {
+                        Text(error).foregroundStyle(.orange)
+                    } else {
+                        Text("The agent starts in a new git worktree on a new branch from the current commit of \(plan.repo_name ?? "the repository"). Your checkout is not touched.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadPlan(_ key: WorktreePlanKey?) async {
+        guard let key else { plan = nil; planned = nil; return }
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let found = try await TerminalHTTP.worktreePlan(on: key.host, project: key.project, path: key.directory,
+                                                            branch: key.branch)
+            if !Task.isCancelled { plan = found; planned = key }
+        } catch is CancellationError {
+        } catch {
+            // The option is simply not offered for a host that cannot say, including an older host.
+            if !Task.isCancelled { plan = nil; planned = nil }
+        }
     }
 
     private func select(project id: String, directory path: String) {
@@ -273,6 +417,7 @@ struct NewTerminalSession: View {
     private var title: String {
         if signIn { return "Sign In" }
         if recovery?.resumes_codex == true { return "Resume Codex Session" }
+        if recovery?.resumes_claude == true { return "Resume Claude Code Session" }
         if recovery?.interrupted_by_reboot == true { return "Restore Session" }
         return recovery == nil ? "New Session" : "Start a Fresh Shell"
     }
@@ -286,13 +431,15 @@ struct NewTerminalSession: View {
     private var startLabel: LocalizedStringKey {
         if signIn { return "Sign In" }
         if recovery?.resumes_codex == true { return "Resume Codex" }
+        if recovery?.resumes_claude == true { return "Resume Claude Code" }
         if recovery?.interrupted_by_reboot == true { return "Restore" }
         return recovery == nil ? "Start New" : "Start"
     }
 
     private var startButton: some View {
         Button(startLabel, action: start)
-            .disabled(working || project == nil || (signIn ? loginTool == nil : directory.isEmpty))
+            .disabled(working || project == nil || (signIn ? loginTool == nil : directory.isEmpty) || worktreeBlocked
+                      || (!signIn && choice.crewIncomplete))
     }
 
     @ViewBuilder private var folderSelector: some View {
@@ -323,13 +470,44 @@ struct NewTerminalSession: View {
         }
     }
 
+    /// The chosen account has used up a limit: say so, and offer the fallback in one tap.
+    @ViewBuilder private func limitWarning(_ agent: TerminalAgentOption) -> some View {
+        if !choice.account.isEmpty,
+           let warning = TerminalLimitSuggestion.warning(for: choice.account, agent: agent.id,
+                                                         in: limitReadings[selectedHost] ?? []) {
+            Label(warning.message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            if let id = warning.useAccount {
+                Button("Use \(warning.useTitle ?? id)") { choice.account = id }
+                    .accessibilityIdentifier("use-fallback-account")
+            }
+        }
+    }
+
+    /// Without readings (an older host, or one that cannot be reached) there is simply no warning.
+    private func readLimits() async {
+        guard plainSession, let host = destination?.host else { return }
+        if let found = try? await TerminalHTTP.agentUsage(on: host) { limitReadings[host.id] = found }
+    }
+
     private func agentSection(_ agents: [TerminalAgentOption]) -> some View {
         Section("Agent") {
             Picker("Agent", selection: agentBinding) {
                 Text("None").tag("")
-                ForEach(agents) { agent in Text(agent.name).tag(agent.id) }
+                ForEach(agents) { agent in
+                    if let mark = agent.agentName {
+                        Label(agent.name, systemImage: TerminalAgentMark.symbol(mark)).tag(agent.id)
+                    } else {
+                        Text(agent.name).tag(agent.id)
+                    }
+                }
             }
             if let agent = selectedAgent {
+                HStack(spacing: 8) {
+                    if let mark = agent.agentName { TerminalAgentMark(name: mark, size: 14) }
+                    Text(agent.capabilities.mode || agent.capabilities.chat
+                         ? agent.name : "\(agent.name) runs in the terminal. Terminal shows its screen; mode, Chat and limits are not available for it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Picker("Model", selection: $choice.model) {
                     Text("Default").tag("")
                     ForEach(agent.models, id: \.self) { Text($0).tag($0) }
@@ -357,6 +535,25 @@ struct NewTerminalSession: View {
                     if choice.account.isEmpty {
                         Text("Uses the account your shell picks for this folder.").foregroundStyle(.secondary)
                     }
+                    limitWarning(agent)
+                }
+                if CrewRole.tools.contains(agent.id) {
+                    Picker("Crew Role", selection: $choice.crewRole) {
+                        Text("None").tag("")
+                        Text("Master").tag("master")
+                        Text("Slave").tag("slave")
+                    }
+                    if !choice.crewRole.isEmpty {
+                        TextField("Board", text: $choice.crewBoard, prompt: Text("Bronto Bay"))
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                        Text(choice.crewRole == "master"
+                             ? "Starts as the crew’s master: it hands cards on this board to its slaves and merges their pull requests once CI is green."
+                             : "Starts as a slave: it works only the cards on this board assigned to it and hands each back as a pull request.")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 if agent.missingActivityReports(account: choice.account) {
                     Text("Terminal can’t show this agent’s activity or subagents on this host yet.")
@@ -376,6 +573,8 @@ struct NewTerminalSession: View {
                 Group {
                     if recovery.resumes_codex == true {
                         Text("Resume the saved Codex conversation in its original starting folder.")
+                    } else if recovery.resumes_claude == true {
+                        Text("Resume the saved Claude Code conversation in its original starting folder.")
                     } else if recovery.interrupted_by_reboot == true {
                         Text("The Mac restarted. Restore this session’s name and starting folder in a fresh shell.")
                     } else {
@@ -428,6 +627,7 @@ struct NewTerminalSession: View {
             if plainSession, let agents = destination?.agents, !agents.isEmpty {
                 agentSection(agents)
             }
+            worktreeSection
             if let destination, matchedFolder == folderSearch, !matches.isEmpty {
                 Section("Open an Existing Session") {
                     ForEach(matches, id: \.session.stableIdentity) { match in
@@ -499,6 +699,7 @@ struct NewTerminalSession: View {
                 directory = project?.directory ?? ""
             }
         }
+        .onChange(of: plan?.repo) { _, repo in if repo != true { useWorktree = false } }
         .sheet(isPresented: $browseFolders) {
             if let destination, let project {
                 TerminalFolderPicker(host: destination.host, project: project, startPath: directory) {
@@ -514,6 +715,8 @@ struct NewTerminalSession: View {
             }
         }
         .task(id: folderSearch) { await findSessions(in: folderSearch) }
+        .task(id: selectedHost) { await readLimits() }
+        .task(id: PlanTaskID(key: planKey, worktree: useWorktree)) { await loadPlan(planKey) }
         .interactiveDismissDisabled(working)
         #if os(macOS)
         .frame(minWidth: 480, minHeight: signIn ? 300 : 385)
@@ -547,11 +750,13 @@ struct NewTerminalSession: View {
             ?? recovery?.name ?? (trimmed.isEmpty ? project.defaultSessionName : trimmed)
         let startingFolder = !signIn && recovery == nil && directory != project.directory ? directory : nil
         let agent = plainSession ? choice.launch(for: selectedAgent) : nil
+        let worktree = useWorktree && inRepository ? WorktreeRequest(branch: effectiveBranch) : nil
         var payload = NewSessionRequest(project: project.id, title: title, replaces: recovery?.id,
-                                        login: loginTool?.rawValue, directory: startingFolder, agent: agent)
+                                        login: loginTool?.rawValue, directory: startingFolder, agent: agent,
+                                        worktree: worktree)
         if lastHost == host.id, let lastRequest, lastRequest.title == title, lastRequest.project == project.id,
            lastRequest.login == payload.login, lastRequest.directory == payload.directory,
-           lastRequest.agent == payload.agent {
+           lastRequest.agent == payload.agent, lastRequest.worktree == payload.worktree {
             payload = lastRequest
         }
         lastHost = host.id
@@ -593,13 +798,29 @@ private struct AgentChoice: Equatable {
     var customModel = ""
     var permission = ""
     var account = ""
+    var crewRole = ""
+    var crewBoard = ""
 
     init() {}
 
+    /// A crew role was chosen but its board is still empty: nothing can start yet.
+    var crewIncomplete: Bool {
+        !crewRole.isEmpty && crewBoard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// The last choice made on this host, when the host still offers that agent.
     init(restoring destination: SessionDestination) {
-        guard let launch = NewSessionMemory.agent(host: destination.id),
-              let option = destination.agents.first(where: { $0.id == launch.tool }) else { return }
+        if let launch = NewSessionMemory.agent(host: destination.id) {
+            self.init(applying: launch, on: destination)
+        } else {
+            self.init()
+        }
+    }
+
+    /// A given choice, when the host still offers that agent.
+    init(applying launch: AgentLaunch, on destination: SessionDestination) {
+        self.init()
+        guard let option = destination.agents.first(where: { $0.id == launch.tool }) else { return }
         tool = option.id
         if let remembered = launch.model {
             if option.models.contains(remembered) {
@@ -611,6 +832,8 @@ private struct AgentChoice: Equatable {
         }
         permission = launch.permissions ?? ""
         account = launch.account ?? ""
+        crewRole = launch.crew?.role ?? ""
+        crewBoard = launch.crew?.board ?? ""
         normalise(for: option)
     }
 
@@ -624,6 +847,7 @@ private struct AgentChoice: Equatable {
         if !model.isEmpty, model != Self.customModelTag, !option.models.contains(model) { model = "" }
         if !permission.isEmpty, !option.permissions.contains(permission) { permission = "" }
         if !account.isEmpty, !option.accounts.contains(where: { $0.id == account }) { account = "" }
+        if !CrewRole.tools.contains(option.id) || !CrewRole.roles.contains(crewRole) { crewRole = "" }
     }
 
     func launch(for option: TerminalAgentOption?) -> AgentLaunch? {
@@ -633,7 +857,14 @@ private struct AgentChoice: Equatable {
         return AgentLaunch(tool: option.id,
                            model: chosenModel.isEmpty ? nil : chosenModel,
                            permissions: permission.isEmpty ? nil : permission,
-                           account: option.accounts.count > 1 && !account.isEmpty ? account : nil)
+                           account: option.accounts.count > 1 && !account.isEmpty ? account : nil,
+                           crew: crewLaunch(for: option))
+    }
+
+    private func crewLaunch(for option: TerminalAgentOption) -> CrewRole? {
+        let board = crewBoard.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CrewRole.tools.contains(option.id), CrewRole.roles.contains(crewRole), !board.isEmpty else { return nil }
+        return CrewRole(role: crewRole, board: board)
     }
 }
 
