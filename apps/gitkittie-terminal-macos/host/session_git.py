@@ -167,17 +167,43 @@ def check_root(value, home):
     return str(folder)
 
 
-def plan_worktree(folder, branch, root, path=None):
-    """Work out where a worktree for `folder`'s repository would go. Returns a dict; "error" explains a refusal."""
+def remote_default(root, path=None):
+    """(branch, ref) of the default branch of `origin` as last fetched, or None without a remote or such a branch."""
+    code, out, _ = run(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", path=path, check=False)
+    candidates = [text(out).removeprefix("origin/")] if code == 0 and text(out) else []
+    for name in (*candidates, "main", "master"):
+        if run(root, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{name}", path=path, check=False)[0] == 0:
+            return name, f"origin/{name}"
+    return None
+
+
+def plan_worktree(folder, branch, root, path=None, base=None):
+    """Work out where a worktree for `folder`'s repository would go. Returns a dict; "error" explains a refusal.
+
+    It starts from `base` (a branch, tag or commit) when one is given, else from the remote's default branch
+    (`origin/main`) when the repository has one, else from the commit that is checked out."""
     repo = repo_of(folder, path)
     if repo is None:
         return {"repo": False, "error": "This folder is not inside a git repository."}
     plan = {"repo": True, "repo_name": repo.name, "repo_root": str(repo.root), "base_branch": repo.branch,
-            "base": repo.head, "base_label": repo.branch or (repo.head[:7] if repo.head else None),
+            "base": repo.head, "base_label": repo.branch or (repo.head[:7] if repo.head else None), "base_ref": None,
             "root": str(root), "branch": branch, "path": None, "error": None}
     if repo.head is None:
         plan["error"] = "This repository has no commits yet, so there is nothing to branch from."
         return plan
+    if base is not None:
+        if not isinstance(base, str) or not base.strip() or base.startswith("-") or len(base) > 200 or not base.isprintable():
+            plan["error"] = "Choose a branch, tag or commit to start from."
+            return plan
+        base = base.strip()
+        code, out, _ = run(repo.root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}", path=path, check=False)
+        if code:
+            plan["error"] = f"{base} is not a branch, tag or commit in this repository."
+            return plan
+        plan.update(base=text(out), base_label=base, base_branch=base.removeprefix("origin/"), base_ref=base)
+    elif (default := remote_default(repo.root, path)):
+        code, out, _ = run(repo.root, "rev-parse", f"refs/remotes/{default[1]}", path=path, check=False)
+        plan.update(base=text(out), base_label=default[1], base_branch=default[0], base_ref=default[1])
     if branch:
         problem = check_branch(branch)
         if problem:
@@ -194,9 +220,18 @@ def plan_worktree(folder, branch, root, path=None):
 
 
 def add_worktree(plan, path=None):
+    """Create the worktree. A base on `origin` is fetched first, so the branch starts from the latest commit."""
     if plan["error"]:
         raise web.HTTPConflict(text=plan["error"])
     target = Path(plan["path"])
+    if (plan.get("base_ref") or "").startswith("origin/"):
+        run(plan["repo_root"], "fetch", "--quiet", "origin", path=path, timeout=120,
+            error="Git could not fetch origin, so the worktree would not start from the latest commit.")
+        code, out, _ = run(plan["repo_root"], "rev-parse", "--verify", "--quiet", f"{plan['base_ref']}^{{commit}}", path=path,
+                           check=False)
+        if code:
+            raise web.HTTPConflict(text=f"{plan['base_ref']} no longer exists on origin.")
+        plan["base"] = text(out)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
     except OSError:

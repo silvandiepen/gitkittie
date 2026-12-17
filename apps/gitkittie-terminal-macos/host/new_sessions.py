@@ -223,11 +223,11 @@ class NewSessions:
         row = self.db.execute("SELECT worktree FROM new_sessions WHERE id = ?", (match[1],)).fetchone() if match else None
         return json.loads(row[0]) if row and row[0] else None
 
-    async def worktree_plan(self, device, project_id, path, branch):
+    async def worktree_plan(self, device, project_id, path, branch, base=None):
         if not device.control:
             raise web.HTTPForbidden(text="This device cannot start sessions with a worktree.")
         folder = self.folder(device, project_id, path)
-        return await asyncio.to_thread(session_git.plan_worktree, folder, branch, self.worktree_root(), tool_search_path())
+        return await asyncio.to_thread(session_git.plan_worktree, folder, branch, self.worktree_root(), tool_search_path(), base)
 
     def destination(self, device, project_id):
         if not isinstance(project_id, str) or project_id not in device.session_destinations or project_id not in self.projects:
@@ -487,7 +487,7 @@ class NewSessions:
             if not device.control:
                 raise web.HTTPForbidden(text="This device cannot start sessions with a worktree.")
             plan = await asyncio.to_thread(session_git.plan_worktree, folder, worktree["branch"].strip(),
-                                           self.worktree_root(), tool_search_path())
+                                           self.worktree_root(), tool_search_path(), worktree.get("base"))
             if not plan["repo"] or not plan["path"]:
                 raise web.HTTPConflict(text=plan["error"] or "This folder is not inside a git repository.")
             # The session starts in the worktree, which lives outside the project, so its path is host-built.

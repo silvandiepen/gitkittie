@@ -333,6 +333,57 @@ class PushTests(GitFixture):
         self.assertEqual(seen["options"]["extra"]["GITPONT_TOKEN"], "SECRET")
 
 
+class RemoteBaseTests(GitFixture):
+    """A worktree starts from the remote's latest default branch: a bare origin and a clone, real git throughout."""
+
+    def setUp(self):
+        super().setUp()
+        self.origin = self.root / "origin.git"
+        sh(self.root, "init", "-q", "--bare", str(self.origin))
+        sh(self.repo, "remote", "add", "origin", str(self.origin))
+        sh(self.repo, "push", "-q", "-u", "origin", "main")
+        sh(self.origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        sh(self.repo, "remote", "set-head", "origin", "main")
+        # A second clone moves origin/main ahead of this checkout.
+        self.other = self.root / "other"
+        sh(self.root, "clone", "-q", str(self.origin), str(self.other))
+        (self.other / "new.txt").write_text("new\n")
+        sh(self.other, "add", "-A")
+        sh(self.other, "commit", "-q", "-m", "Newer on origin")
+        sh(self.other, "push", "-q", "origin", "main")
+
+    def test_default_base_is_origins_default_branch_fetched_when_the_worktree_is_added(self):
+        sh(self.repo, "switch", "-q", "-c", "feature")
+        plan = session_git.plan_worktree(self.repo, "feat/fresh", self.worktrees)
+        self.assertEqual((plan["base_label"], plan["base_branch"], plan["error"]), ("origin/main", "main", None))
+        stale = plan["base"]
+        path = session_git.add_worktree(plan)
+        latest = sh(self.other, "rev-parse", "HEAD")
+        self.assertNotEqual(stale, latest)
+        self.assertEqual((plan["base"], sh(path, "rev-parse", "HEAD")), (latest, latest))
+        self.assertEqual(sh(path, "branch", "--show-current"), "feat/fresh")
+        self.assertTrue((path / "new.txt").exists())
+        self.assertEqual(sh(self.repo, "branch", "--show-current"), "feature")
+
+    def test_an_explicit_base_wins_and_a_bad_one_is_refused(self):
+        plan = session_git.plan_worktree(self.repo, "feat/pinned", self.worktrees, base="main")
+        self.assertEqual((plan["base_label"], plan["base"]), ("main", sh(self.repo, "rev-parse", "main")))
+        path = session_git.add_worktree(plan)
+        self.assertFalse((path / "new.txt").exists())
+        for bad in ("nope", "--upload-pack=x", ""):
+            with self.subTest(bad):
+                self.assertIsNotNone(session_git.plan_worktree(self.repo, "feat/x", self.worktrees, base=bad)["error"])
+
+    def test_an_unreachable_origin_is_a_clear_error_and_creates_nothing(self):
+        plan = session_git.plan_worktree(self.repo, "feat/offline", self.worktrees)
+        shutil.rmtree(self.origin)
+        with self.assertRaises(web.HTTPConflict) as caught:
+            session_git.add_worktree(plan)
+        self.assertIn("could not fetch origin", caught.exception.text)
+        self.assertFalse(Path(plan["path"]).exists())
+        self.assertEqual(sh(self.repo, "branch", "--list", "feat/offline"), "")
+
+
 session_git_run = session_git.run
 
 

@@ -1656,7 +1656,8 @@ class Host:
         if self.new_sessions is None:
             raise web.HTTPForbidden(text="This device cannot start sessions.")
         branch = request.query.get("branch") or None
-        plan = await self.new_sessions.worktree_plan(device, request.query.get("project"), request.query.get("path"), branch)
+        plan = await self.new_sessions.worktree_plan(device, request.query.get("project"), request.query.get("path"), branch,
+                                                     request.query.get("base") or None)
         return web.json_response(plan, headers={"Cache-Control": "no-store"})
 
     async def session_git_summary(self, request):
