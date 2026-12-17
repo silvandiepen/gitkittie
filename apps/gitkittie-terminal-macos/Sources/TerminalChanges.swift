@@ -291,7 +291,8 @@ struct TerminalChangesView: View {
 
     private func pullRequestRow(_ request: GitPullRequest) -> some View {
         HStack {
-            Label(request.number.map { "Pull request #\($0)" } ?? "Pull request", systemImage: "arrow.triangle.pull")
+            let status = TerminalPullRequestStatus(request)
+            Label("\(request.number.map { "Pull request #\($0)" } ?? "Pull request") · \(status.stateLabel)", systemImage: status.symbol)
             Spacer()
             Link("Open", destination: request.webURL)
         }

@@ -3939,6 +3939,7 @@ private struct SessionPane: View {
     let canWake: Bool
     @State private var diagnosis: TerminalProblem?
     @State private var showingChanges = false
+    @StateObject private var pullRequest = TerminalPullRequestModel()
     @AppStorage(TerminalConnection.takeInputOnTypingKey) private var takeInputOnTyping = false
     @AppStorage(TerminalConnection.takeInputOnFocusKey) private var takeInputOnFocus = true
     @AppStorage(TerminalTextSize.preferenceKey) private var fontSize = TerminalTextSize.standard
@@ -4033,6 +4034,15 @@ private struct SessionPane: View {
             TerminalChangesView(host: host, session: terminal, git: git, removalRequest: $removalRequest) {
                 showingChanges = false
             }
+        }
+    }
+
+    /// The branch's pull request, read when the pane opens and when the agent's activity changes.
+    @ViewBuilder private var pullRequestChip: some View {
+        if git != nil, let status = pullRequest.status {
+            TerminalPullRequestChip(status: status)
+        } else if git != nil, let problem = pullRequest.problem {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Pull request status: \(problem)")
         }
     }
 
@@ -4360,6 +4370,14 @@ private struct SessionPane: View {
             }
             .onChange(of: showingChanges) { _, shown in
                 if !shown { removalRequest = false }
+            }
+            .task(id: git != nil ? terminal.id : nil) {
+                guard git != nil else { return }
+                await pullRequest.refresh(host: host, session: terminal)
+            }
+            .onChange(of: terminal.agentActivity?.state?.label) { _, _ in
+                guard git != nil else { return }
+                Task { await pullRequest.refresh(host: host, session: terminal) }
             }
             .onDisappear { palette.clearSessionCommands(owner: paletteOwner) }
     }
@@ -4747,6 +4765,7 @@ private struct SessionPane: View {
         #else
         ToolbarItemGroup(placement: .primaryAction) {
             chatSwitch
+            pullRequestChip
             changesSwitch
             inputAction
             if terminal.job_id != nil && connection.connected {
@@ -4800,6 +4819,11 @@ private struct SessionPane: View {
             if git != nil {
                 Toggle(isOn: $showingChanges) {
                     Label("Changes", systemImage: "plus.forwardslash.minus")
+                }
+                if let status = pullRequest.status {
+                    Link(destination: status.url) {
+                        Label("\(status.title) · \(status.stateLabel)", systemImage: status.symbol)
+                    }
                 }
             }
             ForEach(previews) { preview in
