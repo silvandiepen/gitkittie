@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// How many reviews wait on the person, published for GitKittie Terminal, which shows them under "Needs you".
 ///
@@ -48,17 +49,57 @@ public struct WaitingReviewsShare: Codable, Equatable, Sendable {
 }
 
 extension AppModel {
+    private static let shareLog = Logger(subsystem: "app.hakobs.gitkanban", category: "ReviewsForTerminal")
+
     /// Puts the waiting count where Terminal reads it, when it changed since the last write. Not before the inbox has
     /// been looked at: an empty list at launch is "not known yet", not "nothing waits".
+    ///
+    /// On the Mac it is also announced as a distributed notification (the count as the notification's object; a
+    /// sandboxed app may not send userInfo), so a running Terminal updates at once and does not depend on the group
+    /// file alone. Terminal asks with `askName` when it starts; Tasks answers with the count it knows.
     func publishWaitingReviews() {
         guard hasLoadedReviewInbox || isLoadingReviewInbox else { return }
         let count = pendingReviewTotal
-        guard count != publishedReviewCount, let directory = WaitingReviewsShare.groupDirectory else { return }
+        guard count != publishedReviewCount else { return }
+        publishedReviewCount = count
+        #if os(macOS)
+        WaitingReviewsShare.announce(count)
+        #endif
+        guard let directory = WaitingReviewsShare.groupDirectory else {
+            Self.shareLog.error("No container for App Group \(WaitingReviewsShare.groupID, privacy: .public); the count is not written")
+            return
+        }
         do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try WaitingReviewsShare.write(count: count, to: directory)
-            publishedReviewCount = count
+            Self.shareLog.info("Wrote \(count) waiting reviews for Terminal")
         } catch {
-            publishedReviewCount = nil
+            Self.shareLog.error("Could not write the count for Terminal: \(error.localizedDescription, privacy: .public)")
         }
     }
+
+    #if os(macOS)
+    /// Answers Terminal's "how many?" with the count Tasks knows (nothing before the first look).
+    func listenForTerminalAsking() {
+        DistributedNotificationCenter.default().addObserver(forName: WaitingReviewsShare.askName, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.hasLoadedReviewInbox else { return }
+                WaitingReviewsShare.announce(self.pendingReviewTotal)
+            }
+        }
+    }
+    #endif
 }
+
+#if os(macOS)
+extension WaitingReviewsShare {
+    /// Tasks → Terminal: the count, as the object string.
+    public static let countName = Notification.Name("app.hakobs.gitkittie.reviews.count")
+    /// Terminal → Tasks: please announce the count.
+    public static let askName = Notification.Name("app.hakobs.gitkittie.reviews.ask")
+
+    static func announce(_ count: Int) {
+        DistributedNotificationCenter.default().postNotificationName(countName, object: String(max(0, count)), userInfo: nil, deliverImmediately: true)
+    }
+}
+#endif

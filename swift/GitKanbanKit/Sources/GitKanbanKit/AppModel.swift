@@ -434,6 +434,7 @@ public final class AppModel {
     @ObservationIgnored var shownBadgeCount: Int?
     /// The waiting-reviews count last written for Terminal (see WaitingReviewsShare.swift).
     @ObservationIgnored var publishedReviewCount: Int?
+    @ObservationIgnored var isListeningForTerminal = false
     public internal(set) var reviewInboxCompletion = 0
     public internal(set) var isLoadingReviewInbox = false
     /// Boards whose old project-assets review folder was not there at the last look, until when it is
@@ -516,6 +517,9 @@ public final class AppModel {
 
     public func restore() async {
         defer { isRestoring = false }
+        #if os(macOS)
+        if !isListeningForTerminal { isListeningForTerminal = true; listenForTerminalAsking() }
+        #endif
         migrateLegacyStorageIfNeeded()
         loadAddedRepos()
         loadAIConfig()
