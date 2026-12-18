@@ -446,6 +446,7 @@ struct MobileTerminalComposer: View {
     @State private var sending = false
     @State private var issue: String?
     @State private var enhancing = false
+    @StateObject private var dictation = TerminalDictation()
 
     let sessionName: String
     let signIn: Bool
@@ -485,6 +486,11 @@ struct MobileTerminalComposer: View {
                         }
                         .tint(.secondary)
                         .disabled(sending)
+                        if canType {
+                            DictationButton(dictation: dictation, text: $draft, round: false)
+                                .buttonStyle(.bordered)
+                                .disabled(sending)
+                        }
                         if !signIn {
                             Button("Enhance", systemImage: "sparkles") {
                                 focused = false
@@ -496,6 +502,11 @@ struct MobileTerminalComposer: View {
                     }
                     if let issue {
                         Label(issue, systemImage: "exclamationmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    if let problem = dictation.issue {
+                        Label(problem, systemImage: "mic.slash")
                             .font(.footnote)
                             .foregroundStyle(.orange)
                     }
@@ -520,6 +531,7 @@ struct MobileTerminalComposer: View {
                 TerminalPromptEnhancementSheet(original: draft) { draft = $0 }
             }
             .onChange(of: draft) { _, _ in issue = nil }
+            .onDisappear { dictation.cancel() }
         }
     }
 
@@ -574,6 +586,7 @@ struct MobileTerminalComposer: View {
 
     private func deliver(submit: Bool) {
         guard canSend else { return }
+        dictation.cancel()
         sending = true
         issue = nil
         let text = draft

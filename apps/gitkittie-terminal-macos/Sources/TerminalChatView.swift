@@ -300,6 +300,7 @@ private struct ChatComposer: View {
     @State private var text = ""
     @State private var sending = false
     @State private var issue: String?
+    @StateObject private var dictation = TerminalDictation()
     @FocusState private var focused: Bool
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -309,7 +310,15 @@ private struct ChatComposer: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .bottom, spacing: 8) {
                 field
+                if access != .viewOnly { DictationButton(dictation: dictation, text: $text) }
                 sendButton
+            }
+            if let problem = dictation.issue {
+                Text(problem)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .accessibilityLabel("Dictation problem. \(problem)")
             }
             if let issue {
                 Text(issue)
@@ -325,6 +334,7 @@ private struct ChatComposer: View {
         .onAppear {
             if access != .viewOnly { focused = true }
         }
+        .onDisappear { dictation.cancel() }
     }
 
     @ViewBuilder private var field: some View {
@@ -373,6 +383,7 @@ private struct ChatComposer: View {
     private func submit() {
         let message = trimmed
         guard canSend else { return }
+        dictation.cancel()
         sending = true
         issue = nil
         Task {
