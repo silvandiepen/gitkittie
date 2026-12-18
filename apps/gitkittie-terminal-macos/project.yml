@@ -49,6 +49,8 @@ targets:
         # Whether GitKittie Tasks is installed, for the Reviews entry under Needs you.
         LSApplicationQueriesSchemes: [gitkittie-tasks]
         NSLocalNetworkUsageDescription: Find GitKittie Terminal hosts on your local network.
+        NSMicrophoneUsageDescription: Terminal listens while you dictate a message to an agent.
+        NSSpeechRecognitionUsageDescription: Terminal turns what you say into text while you dictate a message to an agent.
         NSBonjourServices:
           - _gkt-terminal._tcp
         UTExportedTypeDeclarations:
@@ -62,6 +64,8 @@ targets:
       path: TerminalMac.entitlements
       properties:
         com.apple.security.application-groups: [38MGF83L2L.app.hakobs.gitkittie.shared]
+        # Dictation reads the microphone; a hardened-runtime (notarized) build needs this even without the sandbox.
+        com.apple.security.device.audio-input: true
     dependencies:
       - package: SwiftTerm
       - package: GitPont

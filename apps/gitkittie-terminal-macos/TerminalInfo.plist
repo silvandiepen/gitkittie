@@ -41,6 +41,10 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find GitKittie Terminal hosts on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Terminal listens while you dictate a message to an agent.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Terminal turns what you say into text while you dictate a message to an agent.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>
