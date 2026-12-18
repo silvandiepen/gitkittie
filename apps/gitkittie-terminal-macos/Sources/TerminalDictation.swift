@@ -195,6 +195,9 @@ final class TerminalDictation: ObservableObject {
     private func receive(text: String?, isFinal: Bool, failure: String?, generation: Int) {
         guard generation == self.generation, target != nil else { return }
         if let text {
+            // After a pause the recognizer starts its transcription over with only the new sentence, without
+            // ending the task. Keep what was said before instead of letting the new sentence replace it.
+            if Self.isRestart(from: partial, to: text) { commitPartial() }
             partial = text
             compose()
         }
@@ -206,6 +209,17 @@ final class TerminalDictation: ObservableObject {
         } else {
             restartSegment()
         }
+    }
+
+    /// Whether `next` begins a new transcription rather than revising `previous`. A revision keeps roughly the
+    /// same length and opening; a restart is much shorter, or shorter with a different first word.
+    nonisolated static func isRestart(from previous: String, to next: String) -> Bool {
+        let old = previous.trimmingCharacters(in: .whitespaces).lowercased()
+        let new = next.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !old.isEmpty, !new.isEmpty, new.count < old.count else { return false }
+        if new.count * 2 < old.count { return true }
+        let firstWord = { (text: String) in text.split(separator: " ").first.map(String.init) ?? "" }
+        return firstWord(old) != firstWord(new)
     }
 
     private func commitPartial() {
