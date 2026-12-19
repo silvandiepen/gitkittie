@@ -10,6 +10,9 @@ packages:
   GitPont:
     url: https://github.com/silvandiepen/git-pont.git
     branch: master
+  # The one AI key store every GitKittie app shares (iCloud Keychain). Only its own product is linked.
+  GitKittieKit:
+    path: ../../swift/GitKittieKit
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -58,6 +61,9 @@ targets:
             UTTypeConformsTo: [public.data]
           - UTTypeIdentifier: app.hakobs.gitkittie.terminal.sidebar-device
             UTTypeConformsTo: [public.data]
+    # No keychain-access-groups here yet: a Developer ID build without a provisioning profile is killed at launch
+    # when it carries that entitlement, so the Mac keeps its AI keys on this device only (docs/Decisions.md,
+    # "One AI key store for GitKittie").
     # Not sandboxed. The group is only for the waiting-reviews count GitKittie Tasks publishes (Decisions.md, "Reviews
     # under Needs you"): with it macOS treats this app as a member and does not ask to reach another app's data.
     entitlements:
@@ -82,6 +88,8 @@ targets:
         product: GitPontKeychain
       - package: GitPont
         product: GitPontGitCLI
+      - package: GitKittieKit
+        product: GitKittieNetworkKeys
     settings:
       groups: [TerminalIcons]
       base:
@@ -100,6 +108,8 @@ targets:
         # the device build already fails on the profile's groups, with or without it (docs/Decisions.md, "Reviews under
         # Needs you"). Add it here once the profiles carry the groups; Terminal reads it already.
         com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal]
+        # The AI key every GitKittie app shares (iCloud Keychain). The team's profiles allow 38MGF83L2L.*.
+        keychain-access-groups: ["$(AppIdentifierPrefix)app.hakobs.gitkittie.shared"]
     dependencies:
       - package: SwiftTerm
       - package: GitPont
@@ -116,6 +126,8 @@ targets:
         product: GitPontKeychain
       - package: GitPont
         product: GitPontGitCLI
+      - package: GitKittieKit
+        product: GitKittieNetworkKeys
       - target: TerminalShare
     settings:
       groups: [TerminalIcons]
