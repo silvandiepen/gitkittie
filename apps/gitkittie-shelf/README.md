@@ -16,7 +16,7 @@ export SHELF_URL=https://shelf.hakobs.com   # or ~/.config/gitkittie-shelf/confi
 # the push token comes from the Keychain (app.gitkittie.shelf / push-token) or SHELF_TOKEN
 
 bin/shelf push App.ipa --app gitkittie-terminal --channel dev --branch ship/terminal-75 --commit 6863253
-bin/shelf login-link --name "iPhone 18" [--ttl 24h]   # open the URL on the device, tap "Sign in"
+bin/shelf login-link --name "iPhone 18" [--ttl 24h] [--manage]   # open the URL on the device, tap "Sign in"
 bin/shelf apps | builds <app> | delete <build-id> | tokens | revoke <id> | new-token --name CI
 ```
 
@@ -53,22 +53,27 @@ when a migration was added).
 
 ## API (`/api/v1`)
 
-Auth is `Authorization: Bearer <push or device token>` or the device cookie. Push tokens may do
-everything; devices may read.
+Auth is `Authorization: Bearer <push or device token>` or the device cookie. Push tokens may do everything. A device
+may read (apps, builds); a device whose login link carried `manage` may also do everything under "manage" below. A link
+only ever makes a device, never a push token.
 
 | | |
 |---|---|
-| `GET /apps` | apps with their latest build per channel/platform |
+| `GET /apps` | apps with their latest build per channel/platform (every platform) |
 | `GET /apps/:app/builds?channel&platform&limit` | builds, each with signed `download_url` (and `install_url` on iOS) |
 | `GET /apps/:app/channels/:channel/latest?platform=ios` | latest build: version, build, branch, commit, notes, sha256, `install_url`, `download_url` |
 | `GET /builds/:id`, `DELETE /builds/:id` | one build; delete (push) |
 | `POST /uploads`, `PUT /uploads/:id/parts/:n`, `POST /uploads/:id/complete`, `DELETE /uploads/:id` | the push flow (push) |
 | `PUT /apps/:app/icon` | PNG icon (push) |
-| `POST /login-links` | `{name, ttl_seconds}` (default 900, max 7 days) (push) |
-| `GET /tokens`, `POST /tokens`, `DELETE /tokens/:id`, `GET /devices` | tokens and devices |
-| `GET /me` | who this credential is |
+| `GET /me` | who this credential is: kind, name, id, `manage`, `platform` |
+| `DELETE /me` | a device signs itself out (the only way a device revokes itself) |
+| `POST /login/:secret/token` | app sign-in: `{name?, platform?}` spends the link, returns `{token, id, name, manage, platform}` once (no auth) |
+| `GET /devices` | devices with platform, last used, `manage`, `current` (manage) |
+| `POST /login-links` | `{name, ttl_seconds, manage?}` (default 900 s, max 7 days) returns `{url, expires_at}` (manage) |
+| `GET /tokens`, `POST /tokens`, `DELETE /tokens/:id` | tokens; create returns the push secret once; revoke a push token or device; revoking your own token is a 400 (manage) |
+| `GET /settings`, `PUT /settings/retention` | retention per app + channel `{app, channel, keep \| null}`, stored in D1, falls back to `RETENTION_KEEP` (manage) |
 
-Outside the API: `/` and `/apps/:app` (pages), `/devices`, `/login/:secret`, and
+Outside the API: `/` and `/apps/:app` (pages, every platform, marked for the device viewing them), `/devices` (manage: list, revoke, invite with link and QR), `/login/:secret`, and
 `/dl/:build/manifest.plist` and `/dl/:build/<file>`, which are authorised by an HMAC signature in
 the query string (default lifetime one hour, `SIGNED_URL_TTL`).
 
