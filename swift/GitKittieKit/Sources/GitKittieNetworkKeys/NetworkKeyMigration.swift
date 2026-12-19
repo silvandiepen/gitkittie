@@ -3,8 +3,8 @@ import Security
 
 /// Where an app kept an AI key before the shared store: a per-app keychain item, or (Tasks) a UserDefaults entry.
 public struct LegacyKeySource: Sendable {
-    let read: @Sendable () -> String?
-    let remove: @Sendable () -> Void
+    public let read: @Sendable () -> String?
+    public let remove: @Sendable () -> Void
 
     public init(read: @escaping @Sendable () -> String?, remove: @escaping @Sendable () -> Void) {
         self.read = read
