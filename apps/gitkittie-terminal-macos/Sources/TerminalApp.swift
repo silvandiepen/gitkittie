@@ -4614,7 +4614,15 @@ private struct SessionPane: View {
                 }
             }
             .overlay { changesOverlay }
-            #if os(iOS)
+            #if os(macOS)
+            // The approval and questions cards float over the foot of the terminal instead of taking rows from it.
+            // Taking rows resized the tmux window when Codex asked something and again when it was answered, and
+            // Codex's inline mode answers every resize by clearing the screen and the scrollback (CSI 2J, CSI 3J)
+            // and repainting only what fits: the question panel was squeezed and the conversation left history.
+            .overlay(alignment: .bottom) {
+                if !showsChat { requestDocks }
+            }
+            #else
             .overlay(alignment: .bottom) {
                 if !showsChat, historyDrag == nil, !showingComposer, connection.youControl,
                    let prompt = mobileInput.choicePrompt {
@@ -4643,10 +4651,10 @@ private struct SessionPane: View {
                       Date.now.timeIntervalSince1970 - change.at < 30 * 60 {
                 TerminalAccountSwitchNotice(change: change) { dismissedSwitch = change.at }
             }
-            if !showsChat { requestDocks }
             #if os(macOS)
             terminalStatus
             #else
+            if !showsChat { requestDocks }
             if showsChat || showsChanges {
                 EmptyView()
             } else if historyDrag == nil {
