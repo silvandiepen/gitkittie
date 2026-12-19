@@ -15,7 +15,10 @@ let package = Package(
         // "Update available": the App Store lookup, the version rules and the once-a-day
         // throttle. Its own product with no dependencies, so an app that does not use the
         // git engine (Mail) can link it alone.
-        .library(name: "AppStoreUpdates", targets: ["AppStoreUpdates"])
+        .library(name: "AppStoreUpdates", targets: ["AppStoreUpdates"]),
+        // The one AI key store every GitKittie app shares (iCloud Keychain, GITKITTIE-226). Its own product
+        // with no dependencies, so Terminal links it without the git engine.
+        .library(name: "GitKittieNetworkKeys", targets: ["GitKittieNetworkKeys"])
     ],
     dependencies: [
         .package(url: "https://github.com/jpsim/Yams.git", from: "5.1.0"),
@@ -33,6 +36,8 @@ let package = Package(
         .target(name: "AppStoreUpdates",
                 swiftSettings: [.enableExperimentalFeature("StrictConcurrency")]),
         .testTarget(name: "AppStoreUpdatesTests", dependencies: ["AppStoreUpdates"],
-                    resources: [.copy("Fixtures")])
+                    resources: [.copy("Fixtures")]),
+        .target(name: "GitKittieNetworkKeys"),
+        .testTarget(name: "GitKittieNetworkKeysTests", dependencies: ["GitKittieNetworkKeys"])
     ]
 )
