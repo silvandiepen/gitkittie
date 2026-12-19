@@ -32,7 +32,10 @@ shelf keeps working until the hook is switched.
 
 **Sign-in link names the device, not the user.** There is one owner; devices are the unit of revoke.
 
-**Open:** custom domain (a phone with a cookie on `workers.dev` must re-login when the domain
-changes); cleaning abandoned multipart uploads (R2 aborts incomplete uploads on its own after seven
+**One address: shelf.hakobs.com.** A Worker custom domain (`routes` in `wrangler.jsonc`). Adding the route turns
+`workers.dev` off, and that is kept: device cookies belong to one host, so a second address would only mean signing in
+twice. Devices signed in on `workers.dev` before 2026-12-19 sign in again.
+
+**Open:** cleaning abandoned multipart uploads (R2 aborts incomplete uploads on its own after seven
 days, `uploads` rows are not yet pruned); the new `@cloudflare/vitest-plugin` replaces
 `vitest-pool-workers` and is what the tests use.

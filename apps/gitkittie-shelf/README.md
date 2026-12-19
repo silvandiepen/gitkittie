@@ -5,14 +5,14 @@ One Cloudflare Worker is the manager, the API and the web server: D1 holds the m
 R2 bucket holds the files. It replaces the Dev Shelf (`_appstore/tooling/dev-shelf.rb`) once the
 `dev-ship` hook points here; the old one stays untouched until then.
 
-- Live: https://gitkittie-shelf.vandipyan.workers.dev (workers.dev for now, custom domain later)
+- Live: https://shelf.hakobs.com (Worker custom domain; workers.dev is off)
 - Cloudflare account: the main one (`me@sil.mt`), same as `gitkanban-relay`.
 - Resources: Worker `gitkittie-shelf`, D1 `gitkittie-shelf`, R2 bucket `gitkittie-shelf` (private).
 
 ## Use it
 
 ```sh
-export SHELF_URL=https://gitkittie-shelf.vandipyan.workers.dev   # or ~/.config/gitkittie-shelf/config.json {"url": "…"}
+export SHELF_URL=https://shelf.hakobs.com   # or ~/.config/gitkittie-shelf/config.json {"url": "…"}
 # the push token comes from the Keychain (app.gitkittie.shelf / push-token) or SHELF_TOKEN
 
 bin/shelf push App.ipa --app gitkittie-terminal --channel dev --branch ship/terminal-75 --commit 6863253

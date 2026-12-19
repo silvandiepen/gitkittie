@@ -6,6 +6,8 @@
   "account_id": "8cef251b5fdcf6c6f63db98b7aa49f9a",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
+  // The one address. Adding a route turns workers.dev off, which is what we want: one host for the device cookies.
+  "routes": [{ "pattern": "shelf.hakobs.com", "custom_domain": true }],
   "d1_databases": [
     {
       "binding": "DB",
