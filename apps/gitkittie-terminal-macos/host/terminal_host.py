@@ -53,6 +53,7 @@ from unattended_restart import UnattendedRestart
 from pane_restart import PaneRestarts
 from project_jobs import JOB_PREFIX, MAX_PATCH, MAX_TASK, ProjectJobs, load_job_profiles
 import conversations
+import focus
 import preview
 import session_git
 import session_move_host
@@ -93,6 +94,7 @@ FORMAT = "\t".join((
     "#{s/[\x01-\x1f\x7f]/ /g:pane_current_command}",
     "#{pane_tty}", "#{pane_pid}", "#{pane_id}", "#{session_activity}",
     "#{s/[\x01-\x1f\x7f]/ /g:pane_current_path}",
+    "#{s/[\x01-\x1f\x7f]/ /g:@gitkittie_focus}",
 ))
 
 
@@ -271,6 +273,10 @@ class Session:
     # The agent's own limit-reached message at the bottom of its screen, before it is matched with the usage readings.
     limit_hit: dict | None = None
     last_used_at: int | None = None
+    # What the agent is working on, one short line; where it came from (agent, plan or prompt); when (epoch seconds).
+    working_on: str | None = None
+    working_on_source: str | None = None
+    working_on_at: int | None = None
     codex_conversation: tuple[str, Path] | None = None
     # Where the session's active pane is, and the git branch there (read from HEAD, no subprocess).
     directory: str = ""
@@ -331,6 +337,7 @@ class Tmux:
         # Bumped by every command that can change the inventory; a shared look from before it is not reused.
         self.changes = 0
         self.looks: dict[str, tuple[float, int, asyncio.Task]] = {}
+        self.focus = focus.TranscriptFocus()
 
     def command(self, socket: str, *args: str, allow_start=False) -> list[str]:
         path = self.sockets[socket]
@@ -410,7 +417,7 @@ class Tmux:
         rows = []
         for line in out.decode("utf-8", errors="replace").rstrip("\n").split("\n") if out else []:
             fields = line.split("\t")
-            if len(fields) != 16:
+            if len(fields) != 17:
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
             if not SESSION_ID.fullmatch(fields[0]) or not all(s.isascii() and s.isdecimal() for s in fields[1:6]):
                 raise web.HTTPServiceUnavailable(text=f"tmux returned an invalid listing for {socket}")
@@ -418,7 +425,7 @@ class Tmux:
 
         async def describe(fields):
             (identity, pid, started, created, windows, clients, backend_name, label, project,
-             report, foreground, terminal, pane_pid, pane, last_activity, directory) = fields
+             report, foreground, terminal, pane_pid, pane, last_activity, directory, focus_report) = fields
             job = backend_name.removeprefix(JOB_PREFIX) if backend_name.startswith(JOB_PREFIX) else None
             ordinary_pane = not job and not backend_name.startswith(LOGIN_PREFIX)
             if (read_activity and ordinary_pane and pane_pid.isdecimal()
@@ -473,6 +480,13 @@ class Tmux:
                                 activity["agent_state"] = state
             if activity.get("subagents_working") and activity.get("agent_state") not in {"waiting-for-input", "needs-attention"}:
                 activity["agent_state"] = "running"
+            working = {}
+            if read_activity and ordinary_pane and activity.get("agent_name") in conversations.AGENTS:
+                thread = conversation[0] if conversation else None
+                if thread is None and activity.get("agent_name") == "codex":
+                    thread = focus.report_session(report)
+                working = await asyncio.to_thread(self.focus.working_on, activity["agent_name"], report, thread,
+                                                  focus_report, Path.home())
             found = quick_branch(directory) if directory and ordinary_pane else None
             branch = {"branch": found[0], "worktree": found[1]} if found else {}
             return Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
@@ -480,7 +494,7 @@ class Tmux:
                                   project=project, backend_name=backend_name,
                                   job_id=job, last_used_at=int(last_activity) if last_activity.isdecimal() else None,
                                   codex_conversation=conversation, directory=directory, pane=pane,
-                                  pane_pid=int(pane_pid) if pane_pid.isdecimal() else None, **branch, **activity)
+                                  pane_pid=int(pane_pid) if pane_pid.isdecimal() else None, **branch, **working, **activity)
 
         # Panes are read side by side; `Tmux.run` limits how many tmux and `ps` children run at once.
         return list(await asyncio.gather(*(describe(fields) for fields in rows)))

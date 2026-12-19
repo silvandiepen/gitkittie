@@ -1,0 +1,4 @@
+{"timestamp": "2026-12-01T09:00:00.000Z", "type": "session_meta", "payload": {"id": "01a22666-7adb-71a1-9089-e76ce725bc58", "cwd": "/Users/x/Repositories/demo", "source": "cli"}}
+{"timestamp": "2026-12-01T09:00:01.000Z", "type": "response_item", "payload": {"type": "message", "id": "msg_:01.000", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /Users/x/Repositories/demo\n\n<INSTRUCTIONS>\nRules\n</INSTRUCTIONS>"}]}}
+{"timestamp": "2026-12-01T09:00:02.000Z", "type": "response_item", "payload": {"type": "message", "id": "msg_:02.000", "role": "user", "content": [{"type": "input_text", "text": "Why does the login test flake on CI?"}]}}
+{"timestamp": "2026-12-01T09:00:03.000Z", "type": "response_item", "payload": {"type": "message", "id": "msg_:03.000", "role": "assistant", "content": [{"type": "output_text", "text": "Looking."}]}}

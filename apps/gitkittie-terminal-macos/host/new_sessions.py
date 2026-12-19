@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 from aiohttp import web
 import agent_launch
 import conversations
+import focus
 import session_git
 import tmux_arguments
 from agent_setup import AgentSetup, usage_installed
@@ -108,9 +109,20 @@ def usage_history_for(db):
         return None
 
 
+def focus_command_for(db, tmux):
+    """Install `gitkittie-focus` next to the host's state database and return its path, or None for a database that is
+    not a file or a folder that cannot be written."""
+    try:
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        return focus.install_shim(Path(path).parent / "agent-commands", tmux.executable) if path else None
+    except (sqlite3.Error, OSError):
+        return None
+
+
 class NewSessions:
     def __init__(self, tmux, projects, db, boot_id=None, agent_instructions=None):
         self.tmux = tmux
+        self.focus_command = focus_command_for(db, tmux)
         self.projects = dict(projects)
         if tmux.sockets:
             self.projects[HOME_DESTINATION] = Project("Home Folder", Path.home().resolve(), next(iter(tmux.sockets)))
@@ -635,7 +647,8 @@ class NewSessions:
             name = self.tmux_name(identity, login)
             directory = tmux_arguments.directory(str(project.directory))
             code, _, _ = await self.tmux.run(
-                project.socket, "new-session", "-d", "-s", name, "-c", directory, *command, allow_start=True)
+                project.socket, "new-session", "-d", "-s", name, "-c", directory, *self.focus_environment(login), *command,
+                allow_start=True)
             if code:
                 return self.record(identity, "failed", message="The host could not start the shell.")
             return await self.recover(identity, project.socket, project_id, title, login, note)
@@ -645,6 +658,14 @@ class NewSessions:
             raise web.HTTPServiceUnavailable(text="Could not verify the launch. Retry to check the same request.")
         finally:
             self.pending.pop(identity, None)
+
+    def focus_environment(self, login):
+        """tmux `-e` words that give an agent session its way to say what it works on: GITKITTIE_FOCUS names the
+        command, and its folder leads PATH so the plain `gitkittie-focus` works too. Login sessions get neither."""
+        if self.focus_command is None or login:
+            return []
+        path = os.pathsep.join(part for part in (str(self.focus_command.parent), os.environ.get("PATH", "")) if part)
+        return ["-e", f"{focus.ENV_NAME}={self.focus_command}", "-e", f"PATH={path}"]
 
     def remember_name(self, backend_name, label):
         if re.fullmatch(r"gitkittie-[0-9a-f]{32}", backend_name):
