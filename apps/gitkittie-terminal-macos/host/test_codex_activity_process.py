@@ -77,7 +77,7 @@ class CodexProcessTests(unittest.IsolatedAsyncioTestCase):
                 report["timestamp"] = int(time.time()) - 180
                 for pane in (original, other):
                     run("set-option", "-p", "-t", pane, "@gitkittie_agent_state", json.dumps(report))
-                service = Tmux("tmux", {"test": socket})
+                service = Tmux("tmux", {"test": socket}, share_seconds=0)
 
                 async def activity():
                     return {item.name: item.agent_state for item in await service.sessions("test")}
@@ -128,7 +128,7 @@ class CodexProcessTests(unittest.IsolatedAsyncioTestCase):
         config = json.loads(subprocess.check_output([sys.executable, str(hook), "--agent", "claude", "--print-hooks"]))
         self.assertEqual(set(config["hooks"]), {
             "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "StopFailure", "SessionEnd",
-            "PreToolUse", "PostToolUse"})
+            "PreToolUse", "PostToolUse", "PermissionRequest"})
         for handlers in config["hooks"].values():
             self.assertEqual(shlex.split(handlers[0]["hooks"][0]["command"])[-2:], ["--agent", "claude"])
 

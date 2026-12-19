@@ -1,4 +1,5 @@
 import Foundation
+import GitKittieNetworkKeys
 import GitKittieKit
 import GitPontCore
 import GitPontKeychain
@@ -184,9 +185,19 @@ public final class AppModel {
     public var showQuickCreate = false
 
     // MARK: AI Configuration
-    public var aiProvider: AIPontProvider = .anthropic
+    public var aiProvider: AIPontProvider = .anthropic {
+        didSet {
+            // The key field shows the key of the provider that is picked.
+            if aiProvider != oldValue { aiAPIKey = networkKeys.key(for: aiProvider) ?? "" }
+        }
+    }
     public var aiModel: String = AIPontProvider.anthropic.defaultModel
     public var aiAPIKey: String = ""
+    /// Where the AI key is kept: the GitKittie key store, shared with Terminal and every other GitKittie app.
+    @ObservationIgnored public var networkKeys = TasksNetworkKeys()
+    /// What the AI settings say under the key field, and why a save failed.
+    public private(set) var aiKeyNote = NetworkKeyReach.thisDeviceOnly.label
+    public private(set) var aiKeyIssue: String?
     public var isGeneratingTickets = false
     /// True while Quick Create is writing tickets to the board (GITKITTIE-141): "Create All"
     /// shows a loader and is disabled until this is false again.
@@ -1797,15 +1808,38 @@ public final class AppModel {
         if let model = defaults.string(forKey: aiModelKey), !model.isEmpty {
             aiModel = model
         }
-        if let apiKey = defaults.string(forKey: aiAPIKeyKey) {
-            aiAPIKey = apiKey
+        // The key used to sit in UserDefaults. It moves into the shared key store once, then is deleted there.
+        let legacyDefaults = defaults
+        let legacyKey = aiAPIKeyKey
+        if let provider = networkKeys.provider(for: aiProvider) {
+            networkKeys.store.migrate(from: LegacyKeySource(
+                read: { legacyDefaults.string(forKey: legacyKey) ?? UserDefaults.standard.string(forKey: legacyKey) },
+                remove: {
+                    legacyDefaults.removeObject(forKey: legacyKey)
+                    UserDefaults.standard.removeObject(forKey: legacyKey)
+                }), for: provider)
+            aiAPIKey = networkKeys.store.key(for: provider) ?? ""
         }
+        aiKeyNote = networkKeys.reachNote(for: aiProvider)
     }
 
+    /// Save the provider, the model and the key. The key goes into the shared key store, never into UserDefaults.
     public func saveAIConfig() {
         defaults.set(aiProvider.rawValue, forKey: aiProviderKey)
         defaults.set(aiModel, forKey: aiModelKey)
-        defaults.set(aiAPIKey, forKey: aiAPIKeyKey)
+        aiKeyIssue = nil
+        guard let provider = networkKeys.provider(for: aiProvider) else { return }
+        let key = aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if key.isEmpty {
+                try networkKeys.store.remove(for: provider)
+            } else {
+                try networkKeys.store.save(key, for: provider)
+            }
+        } catch {
+            aiKeyIssue = error.localizedDescription
+        }
+        aiKeyNote = networkKeys.reachNote(for: aiProvider)
     }
 
     /// Whether AI quick create can run: an API key, or the on-device model being usable.

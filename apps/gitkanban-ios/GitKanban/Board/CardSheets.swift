@@ -1319,9 +1319,14 @@ struct AISettingsSheet: View {
                     if model.aiProvider.needsAPIKey {
                         Section("API Key") {
                             SecureField("API Key", text: $model.aiAPIKey)
-                            Text("Your API key is stored locally and never shared.")
+                            Text(model.aiKeyNote)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if let issue = model.aiKeyIssue {
+                                Text(issue)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
                         }
                     } else {
                         Section("On device") {
@@ -1345,7 +1350,7 @@ struct AISettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         model.saveAIConfig()
-                        dismiss()
+                        if model.aiKeyIssue == nil { dismiss() }
                     }
                 }
             }
