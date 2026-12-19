@@ -1,6 +1,6 @@
 #if os(iOS)
 import Foundation
-import Security
+import GitKittieNetworkKeys
 import SwiftUI
 
 enum TerminalPromptStyle: String, CaseIterable, Identifiable {
@@ -40,40 +40,29 @@ private enum TerminalPromptError: LocalizedError {
     }
 }
 
+/// The OpenAI key lives in the GitKittie key store, shared with Tasks and the other GitKittie apps through iCloud
+/// Keychain. The item this app kept on its own before is moved over the first time the key is read.
 private enum TerminalPromptKey {
-    private static let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "app.hakobs.gitkittie.terminal.prompt",
-        kSecAttrAccount as String: "openai"
-    ]
+    private static let store = NetworkKeyStore()
+    private static let legacy = LegacyKeySource.keychainItem(service: "app.hakobs.gitkittie.terminal.prompt",
+                                                             account: "openai")
 
     static func load() throws -> String? {
-        var result: CFTypeRef?
-        let request = query.merging([kSecReturnData as String: true]) { _, new in new }
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data,
-              let key = String(data: data, encoding: .utf8) else { throw TerminalPromptError.credentials }
-        return key
+        store.migrate(from: legacy, for: .openai)
+        return store.key(for: .openai)
     }
 
     static func save(_ raw: String) throws {
-        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, key.utf8.count <= 512, key.unicodeScalars.allSatisfy({
-            (0x21...0x7e).contains($0.value)
-        }) else { throw TerminalPromptError.credentials }
-        let values = [kSecValueData as String: Data(key.utf8)]
-        let status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
-        if status == errSecSuccess { return }
-        guard status == errSecItemNotFound else { throw TerminalPromptError.credentials }
-        let item = query.merging(values) { _, new in new }
-        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw TerminalPromptError.credentials }
+        try store.save(raw, for: .openai)
     }
 
     static func remove() throws {
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw TerminalPromptError.credentials }
+        try store.remove(for: .openai)
+        legacy.remove()
     }
+
+    /// Where a key saved now would live: shown under the key field.
+    static var reachNote: String { (store.savedReach(for: .openai) ?? store.reachForNewKey()).label }
 }
 
 private enum TerminalPromptEnhancer {
@@ -135,6 +124,7 @@ struct TerminalPromptEnhancementSheet: View {
     @State private var suggestion: String?
     @State private var issue: String?
     @State private var requestID: UUID?
+    @State private var reachNote = TerminalPromptKey.reachNote
 
     var body: some View {
         TerminalSheet(title: "Enhance Prompt") {
@@ -160,7 +150,7 @@ struct TerminalPromptEnhancementSheet: View {
                     }
                 }
                 if let issue { Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
-                Section("OpenAI") {
+                Section {
                     if editingKey {
                         SecureField("API key", text: $key)
                             .textContentType(.password)
@@ -172,6 +162,10 @@ struct TerminalPromptEnhancementSheet: View {
                         Button("Change API Key") { editingKey = true }
                         Button("Remove API Key", role: .destructive) { remove() }
                     }
+                } header: {
+                    Text("OpenAI")
+                } footer: {
+                    Text(reachNote)
                 }
                 .disabled(requestID != nil)
             }
@@ -188,6 +182,7 @@ struct TerminalPromptEnhancementSheet: View {
         .onAppear {
             do {
                 savedKey = try TerminalPromptKey.load() != nil
+                reachNote = TerminalPromptKey.reachNote
                 editingKey = !savedKey
             } catch {
                 issue = error.localizedDescription
@@ -212,6 +207,7 @@ struct TerminalPromptEnhancementSheet: View {
         do {
             try TerminalPromptKey.save(key)
             key = ""
+            reachNote = TerminalPromptKey.reachNote
             savedKey = true
             editingKey = false
             issue = nil
@@ -222,6 +218,7 @@ struct TerminalPromptEnhancementSheet: View {
         do {
             try TerminalPromptKey.remove()
             savedKey = false
+            reachNote = TerminalPromptKey.reachNote
             editingKey = true
             issue = nil
         } catch { issue = error.localizedDescription }
