@@ -7,6 +7,8 @@ struct FolderSyncOutcome: Equatable, Sendable {
     var changed: Bool
     var pushed: Bool
     var message: String
+    /// A fresh bookmark for the SSH key when the saved one went stale; the app saves it.
+    var renewedSSHKeyBookmark: Data? = nil
 }
 
 struct LargeFileIssue: Equatable, Sendable {
@@ -167,16 +169,21 @@ struct GitSyncEngine: Sendable {
             throw GitSyncError.missingRepositoryURL
         }
 
-        let sshKeyAccess = try startSSHKeyAccess(options)
+        // Only a folder that pushes over SSH needs the key: a token folder must not stop syncing
+        // because a key it never uses can't be opened.
+        let sshKeyAccess = folder.authModeValue == .ssh ? try startSSHKeyAccess(options) : ScopedURLAccess(url: nil, didStart: false)
         defer { sshKeyAccess.stop() }
         let authContext = try await gitAuthContext(for: folder, options: options, sshKeyURL: sshKeyAccess.url)
 
-        return try folderAccessService.withSecurityScopedAccess(for: folder) { folderURL in
+        return try folderAccessService.withSecurityScopedAccess(for: folder) { folderURL, renewedBookmark in
             guard FileManager.default.fileExists(atPath: folderURL.path) else {
                 throw GitSyncError.folderMissing(folderURL.path)
             }
 
             var updatedFolder = folder
+            if let renewedBookmark {
+                updatedFolder.bookmarkData = renewedBookmark
+            }
             updatedFolder.localPath = folderURL.path
             updatedFolder.lastCheckedAt = now()
             updatedFolder.lastSyncAt = now()
@@ -280,7 +287,13 @@ struct GitSyncEngine: Sendable {
             } else {
                 message = "Up to date"
             }
-            return FolderSyncOutcome(folder: updatedFolder, changed: changed, pushed: hadLocalChanges, message: message)
+            return FolderSyncOutcome(
+                folder: updatedFolder,
+                changed: changed,
+                pushed: hadLocalChanges,
+                message: message,
+                renewedSSHKeyBookmark: sshKeyAccess.renewedBookmark
+            )
         }
     }
 
@@ -297,8 +310,8 @@ struct GitSyncEngine: Sendable {
             _ = try requireSuccess(git(["config", "user.email", authorEmail], in: folderURL, environment: environment), failure: .gitConfigFailed("Could not save Git author email for this folder."))
         }
 
-        _ = try requireSuccess(git(["config", "user.name"], in: folderURL, environment: environment), failure: .gitConfigFailed("Missing Git user.name. Add a Git author name in GitKittie Folder Settings or configure Git globally."))
-        _ = try requireSuccess(git(["config", "user.email"], in: folderURL, environment: environment), failure: .gitConfigFailed("Missing Git user.email. Add a Git author email in GitKittie Folder Settings or configure Git globally."))
+        _ = try requireSuccess(git(["config", "user.name"], in: folderURL, environment: environment), failure: .gitConfigFailed("Missing Git user.name. Add a Git author name in Folder Settings or configure Git globally."))
+        _ = try requireSuccess(git(["config", "user.email"], in: folderURL, environment: environment), failure: .gitConfigFailed("Missing Git user.email. Add a Git author email in Folder Settings or configure Git globally."))
     }
 
     private func ensureRemote(in folderURL: URL, repoUrl: String, environment: [String: String]) throws {
@@ -414,18 +427,11 @@ struct GitSyncEngine: Sendable {
             return ScopedURLAccess(url: nil, didStart: false)
         }
 
-        var stale = false
-        let url = try URL(
-            resolvingBookmarkData: bookmarkData,
-            options: [.withSecurityScope],
-            relativeTo: nil,
-            bookmarkDataIsStale: &stale
-        )
-        if stale {
-            throw FolderAccessError.staleBookmark
-        }
-        let didStart = url.startAccessingSecurityScopedResource()
-        return ScopedURLAccess(url: url, didStart: didStart)
+        // A stale bookmark still opens the key; renew it while access is granted.
+        let resolved = try folderAccessService.resolveBookmark(bookmarkData)
+        let didStart = resolved.url.startAccessingSecurityScopedResource()
+        let renewed = resolved.stale && didStart ? folderAccessService.renewedBookmark(for: resolved.url) : nil
+        return ScopedURLAccess(url: resolved.url, didStart: didStart, renewedBookmark: renewed)
     }
 
     private func gitEnvironment(sshKeyURL: URL?) -> [String: String] {
@@ -587,7 +593,7 @@ enum GitSyncError: LocalizedError, Equatable, Sendable {
         UserFacingError(
             code: code,
             title: "Sync failed",
-            message: errorDescription ?? "GitKittie Folder could not sync this folder.",
+            message: errorDescription ?? "Folder could not sync this folder.",
             recoverySuggestion: recoverySuggestion,
             technicalDetailsLogId: nil,
             affectedPaths: affectedPaths
@@ -695,6 +701,7 @@ struct SnapshotCommitMessage {
 private struct ScopedURLAccess: Sendable {
     var url: URL?
     var didStart: Bool
+    var renewedBookmark: Data? = nil
 
     func stop() {
         if didStart {

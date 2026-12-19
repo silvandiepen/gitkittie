@@ -113,3 +113,7 @@ While the Mac app is running with a window open, each inventory refresh of a pai
 Terminal uses the GitKittie family’s white glyph and offset shadow on a deeper purple tile. The macOS and iOS Debug configurations use a DEV ribbon styled after Tasks. Both Release configurations use the plain icon.
 
 Terminal starts and resumes managed Codex sessions in inline mode so tmux can keep normal scrollback. Codex chat pages use a larger scan budget for tool-heavy journals. Opening a Codex conversation can load up to two earlier pages when the newest page contains little conversational text. The host signals when a forward scan stopped early so the client can continue across ranges with no displayable records.
+
+## One AI key store for GitKittie
+
+The Enhance Prompt OpenAI key lives in the GitKittie key store (`GitKittieNetworkKeys`), shared with Tasks and the other GitKittie apps through iCloud Keychain, not in an item private to Terminal. The key sheet says "Shared with all GitKittie apps on your devices (iCloud Keychain)" or "This device only". The old item is copied over on first read and removed once the copy is verified. Terminal iOS carries the shared keychain access group. Terminal Mac does not: a Developer ID build without a provisioning profile is killed at launch with that entitlement, so on the Mac keys stay on this device until a Developer ID profile for the app exists. The full record and the signing findings are in the Tasks decision TASKS-50.

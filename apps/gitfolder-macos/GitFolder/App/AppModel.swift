@@ -7,7 +7,22 @@ import Observation
 @Observable
 final class AppModel {
     var config: GitFolderConfig = .empty
-    var isSyncing = false
+    var isSyncing = false {
+        didSet {
+            guard isSyncing != oldValue else { return }
+            // While git works the app is never napped, quit to save memory, or ended at logout
+            // in the middle of a commit, merge or push (GITKIT-164).
+            if isSyncing {
+                syncActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled, .automaticTerminationDisabled],
+                    reason: "Syncing folders with Git")
+            } else if let syncActivity {
+                ProcessInfo.processInfo.endActivity(syncActivity)
+                self.syncActivity = nil
+            }
+        }
+    }
+    @ObservationIgnored private var syncActivity: NSObjectProtocol?
     var lastMessage = "Ready"
     var isShowingAddFolderSheet = false
     var focusedFolderID: UUID?
@@ -528,7 +543,7 @@ final class AppModel {
             try loginItemService.setEnabled(enabled)
             config.app.launchAtLogin = loginItemService.isEnabled
             userDefaults.set(true, forKey: launchAtLoginPromptKey)
-            save(message: config.app.launchAtLogin ? "GitKittie Folder will open at login" : "GitKittie Folder will not open at login")
+            save(message: config.app.launchAtLogin ? "Folder will open at login" : "Folder will not open at login")
         } catch {
             config.app.launchAtLogin = loginItemService.isEnabled
             lastMessage = "Could not update login item: \(error.localizedDescription)"
@@ -541,8 +556,8 @@ final class AppModel {
         }
 
         let alert = NSAlert()
-        alert.messageText = "Open GitKittie Folder when you log in?"
-        alert.informativeText = "GitKittie Folder can start automatically with macOS so folder syncing begins without opening it manually."
+        alert.messageText = "Open Folder when you log in?"
+        alert.informativeText = "Folder can start automatically with macOS so folder syncing begins without opening it manually."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Open at Login")
         alert.addButton(withTitle: "Not Now")
@@ -685,6 +700,9 @@ final class AppModel {
             do {
                 let outcome = try await syncEngine.sync(config.folders[index], options: syncOptions())
                 apply(outcome.folder)
+                if let renewedKey = outcome.renewedSSHKeyBookmark {
+                    config.app.sshPrivateKeyBookmarkData = renewedKey
+                }
                 successCount += 1
                 if outcome.changed { changedCount += 1 }
                 lastMessage = "\(outcome.folder.name): \(outcome.message)"

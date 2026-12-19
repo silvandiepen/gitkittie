@@ -28,6 +28,9 @@ struct GitFolderApp: App {
     }
 
     init() {
+        // A menu bar app has no window, which is when macOS may quit an app on its own to free
+        // memory. GitFolder syncs in the background and must keep running (GITKIT-164).
+        ProcessInfo.processInfo.disableAutomaticTermination("GitFolder keeps folders in sync in the background")
         let model = AppModel()
         _appModel = State(initialValue: model)
         let updates = AppUpdates()

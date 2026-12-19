@@ -7,6 +7,9 @@ packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm.git
     exactVersion: 1.20.0
+  # The one AI key store every GitKittie app shares (iCloud Keychain). Only its own product is linked.
+  GitKittieKit:
+    path: ../../swift/GitKittieKit
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -50,8 +53,13 @@ targets:
             UTTypeConformsTo: [public.data]
           - UTTypeIdentifier: app.hakobs.gitkittie.terminal.sidebar-device
             UTTypeConformsTo: [public.data]
+    # No keychain-access-groups here yet: a Developer ID build without a provisioning profile is killed at launch
+    # when it carries that entitlement, so the Mac keeps its AI keys on this device only (docs/Decisions.md,
+    # "One AI key store for GitKittie").
     dependencies:
       - package: SwiftTerm
+      - package: GitKittieKit
+        product: GitKittieNetworkKeys
     settings:
       groups: [TerminalIcons]
       base:
@@ -66,8 +74,12 @@ targets:
       path: TerminalMobile.entitlements
       properties:
         com.apple.security.application-groups: [group.app.hakobs.gitkittie.terminal]
+        # The AI key every GitKittie app shares (iCloud Keychain). The team's profiles allow 38MGF83L2L.*.
+        keychain-access-groups: ["$(AppIdentifierPrefix)app.hakobs.gitkittie.shared"]
     dependencies:
       - package: SwiftTerm
+      - package: GitKittieKit
+        product: GitKittieNetworkKeys
       - target: TerminalShare
     settings:
       groups: [TerminalIcons]

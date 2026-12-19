@@ -64,6 +64,9 @@ targets:
           - group.app.hakobs.gitkanban
           # The waiting-reviews count GitKittie Terminal shows under Needs you (GITKITTIE-214, WaitingReviewsShare).
           - group.app.hakobs.gitkittie.shared
+        # The AI key every GitKittie app shares (iCloud Keychain; swift/GitKittieKit GitKittieNetworkKeys).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.hakobs.gitkittie.shared
         # Instant review notifications through the relay (apps/gitkanban-relay/docs/Push.md).
         # Xcode signs App Store and TestFlight builds with "production" from the profile.
         aps-environment: development
@@ -150,6 +153,9 @@ targets:
       properties:
         com.apple.security.application-groups:
           - group.app.hakobs.gitkanban
+        # The AI key every GitKittie app shares (iCloud Keychain; swift/GitKittieKit GitKittieNetworkKeys).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.hakobs.gitkittie.shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkanban.share
@@ -216,6 +222,9 @@ targets:
       properties:
         com.apple.security.application-groups:
           - group.app.hakobs.gitkanban
+        # The AI key every GitKittie app shares (iCloud Keychain; swift/GitKittieKit GitKittieNetworkKeys).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.hakobs.gitkittie.shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkanban.action

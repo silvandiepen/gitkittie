@@ -83,6 +83,9 @@ targets:
         # Team-prefixed, so macOS accepts it without a provisioning profile.
         com.apple.security.application-groups: [38MGF83L2L.app.hakobs.gitkittie.shared]
         com.apple.security.network.client: true
+        # The AI key every GitKittie app shares (iCloud Keychain; swift/GitKittieKit GitKittieNetworkKeys).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.hakobs.gitkittie.shared
         # Review checks can open an exactly sized window in Safari or Chrome (TASKS-28).
         com.apple.security.automation.apple-events: true
         com.apple.security.temporary-exception.apple-events:

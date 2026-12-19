@@ -42,6 +42,7 @@ let package = Package(
             name: "GitKanbanKit",
             dependencies: [
                 "GitKittieKit",
+                .product(name: "GitKittieNetworkKeys", package: "GitKittieKit"),
                 "TasksAgentTools",
                 .target(name: "CSQLite", condition: .when(platforms: [.linux])),
                 .product(name: "GitPontCore", package: "git-pont"),
