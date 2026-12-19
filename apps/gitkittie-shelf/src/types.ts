@@ -12,6 +12,9 @@ export interface Env {
 export type Platform = "ios" | "macos";
 export type Channel = "dev" | "beta" | "release";
 export type TokenKind = "push" | "device";
+/** What a device signed in from. `other` is a browser we could not place (Windows, Linux, a script). */
+export type DevicePlatform = "ios" | "macos" | "other";
+export const DEVICE_PLATFORMS: readonly DevicePlatform[] = ["ios", "macos", "other"];
 
 export const PLATFORMS: readonly Platform[] = ["ios", "macos"];
 export const CHANNELS: readonly Channel[] = ["dev", "beta", "release"];
@@ -20,6 +23,10 @@ export interface Principal {
   tokenId: string;
   kind: TokenKind;
   name: string;
+  /** Push tokens always manage; a device manages only if its login link said so. */
+  manage: boolean;
+  /** Set for devices at sign-in; null for push tokens and for devices from before migration 0002. */
+  platform: DevicePlatform | null;
 }
 
 export interface Build {
