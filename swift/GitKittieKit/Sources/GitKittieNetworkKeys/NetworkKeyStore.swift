@@ -49,7 +49,7 @@ private extension NetworkKeyProvider {
     }
 }
 
-/// One AI key store for every GitKittie app: Terminal, Tasks and whatever comes next.
+/// One AI key store for every GitKittie app: Agents, Tasks and whatever comes next.
 ///
 /// A key is a generic-password item that is synchronizable (iCloud Keychain) and sits in the shared keychain
 /// access group, so the key a person types in one app is there in the others, on every device. State lives in the

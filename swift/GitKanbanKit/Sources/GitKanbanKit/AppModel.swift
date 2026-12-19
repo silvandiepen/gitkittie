@@ -193,7 +193,7 @@ public final class AppModel {
     }
     public var aiModel: String = AIPontProvider.anthropic.defaultModel
     public var aiAPIKey: String = ""
-    /// Where the AI key is kept: the GitKittie key store, shared with Terminal and every other GitKittie app.
+    /// Where the AI key is kept: the GitKittie key store, shared with Agents and every other GitKittie app.
     @ObservationIgnored public var networkKeys = TasksNetworkKeys()
     /// What the AI settings say under the key field, and why a save failed.
     public private(set) var aiKeyNote = NetworkKeyReach.thisDeviceOnly.label

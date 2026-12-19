@@ -17,7 +17,7 @@ let package = Package(
         // git engine (Mail) can link it alone.
         .library(name: "AppStoreUpdates", targets: ["AppStoreUpdates"]),
         // The one AI key store every GitKittie app shares (iCloud Keychain, GITKITTIE-226). Its own product
-        // with no dependencies, so Terminal links it without the git engine.
+        // with no dependencies, so Agents links it without the git engine.
         .library(name: "GitKittieNetworkKeys", targets: ["GitKittieNetworkKeys"])
     ],
     dependencies: [
