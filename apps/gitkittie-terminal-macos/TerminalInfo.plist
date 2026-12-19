@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Terminal</string>
+	<string>Agents</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Terminal</string>
+	<string>Agents</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -40,11 +40,11 @@
 		<string>_gkt-terminal._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Find GitKittie Terminal hosts on your local network.</string>
+	<string>Find Agents hosts on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Terminal listens while you dictate a message to an agent.</string>
+	<string>Agents listens while you dictate a message to an agent.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Terminal turns what you say into text while you dictate a message to an agent.</string>
+	<string>Agents turns what you say into text while you dictate a message to an agent.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

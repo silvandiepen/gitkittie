@@ -215,9 +215,9 @@ struct DeviceStatsView: View {
     @ViewBuilder private func versions(_ stats: TerminalDeviceStats) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if let reported = stats.terminal_host {
-                LabeledContent("Terminal host", value: reported.description)
+                LabeledContent("Agents host", value: reported.description)
             } else {
-                LabeledContent("Terminal host", value: "No version reported")
+                LabeledContent("Agents host", value: "No version reported")
                 Text(TerminalHostVersion.olderHostHint).font(.caption).foregroundStyle(.orange)
             }
             LabeledContent("This app", value: TerminalHostVersion.thisApp)

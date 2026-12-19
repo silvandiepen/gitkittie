@@ -785,7 +785,7 @@ class SwitchTests(unittest.IsolatedAsyncioTestCase):
         self.screen = self.IDLE
         subprocess.run(["tmux", "-S", self.socket, "new-session", "-d", "-s", "plain", "sleep", "600"], check=True)
         status, body = await self.answer("plain", "account", to=".claude-personal")
-        self.assertEqual((status, body), (409, "Only agent sessions started by GitKittie Terminal can switch account."))
+        self.assertEqual((status, body), (409, "Only agent sessions started by Agents can switch account."))
         self.assertEqual((self.launched, self.alive()), ([], ["plain"]))
 
     async def test_codex_switches_on_demand_and_the_inventory_names_its_account(self):

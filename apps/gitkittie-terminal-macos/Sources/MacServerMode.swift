@@ -400,7 +400,7 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
                 Task { @MainActor [weak self] in
                     guard let self, self.crashWatcher === stopped else { return }
                     self.crashWatcher = nil
-                    self.crashWatchProblem = "Terminal couldn’t monitor this app for crashes."
+                    self.crashWatchProblem = "Agents couldn’t monitor this app for crashes."
                 }
             }
             try watcher.run()
@@ -459,7 +459,7 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             try await Task.sleep(for: .milliseconds(100))
         }
         process = previous
-        throw TerminalHostError.detail("The previous Terminal service is still stopping.")
+        throw TerminalHostError.detail("The previous Agents service is still stopping.")
     }
 
     private func advertise(name: String, url: URL, port: Int, fingerprint: String?) {
@@ -475,7 +475,7 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
         service.publish()
         if !service.setTXTRecord(record) {
             stopAdvertising()
-            discoveryProblem = "Couldn’t publish the Terminal address to Nearby."
+            discoveryProblem = "Couldn’t publish the Agents address to Nearby."
         }
     }
 
@@ -513,17 +513,17 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             try await Task.sleep(for: .milliseconds(100))
         }
         try await stop()
-        throw TerminalHostError.detail("The local Terminal service didn’t respond.")
+        throw TerminalHostError.detail("The local Agents service didn’t respond.")
     }
 
     private func startFailure() -> String {
         let log = Self.storage.appending(path: "host.log")
         let lastLine = (try? String(contentsOf: log, encoding: .utf8))?.split(separator: "\n").last
-        return lastLine.map { "Terminal service stopped. \($0)" } ?? "The Terminal service stopped."
+        return lastLine.map { "Agents service stopped. \($0)" } ?? "The Agents service stopped."
     }
 
     private static func command(_ operation: String, network: Bool, arguments: [String] = []) throws -> Process {
-        guard let executable else { throw TerminalHostError.detail("This build is missing the Mac Terminal host helper.") }
+        guard let executable else { throw TerminalHostError.detail("This build is missing the Mac Agents host helper.") }
         let process = Process()
         process.executableURL = executable
         var options = ["--state", storage.path]
@@ -553,7 +553,7 @@ enum MacPairedSessionAccess: String, Decodable, CaseIterable {
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
                 let message = String(decoding: details, as: UTF8.self).split(separator: "\n").last.map(String.init)
-                throw TerminalHostError.detail(message ?? "Could not run the Terminal host helper.")
+                throw TerminalHostError.detail(message ?? "Could not run the Agents host helper.")
             }
             return data
         }.value
@@ -617,7 +617,7 @@ struct MacServerModeView: View {
                     if let invite {
                         VStack(spacing: 10) {
                             TerminalPairingQR(payload: invite)
-                            Text("Scan in GitKittie Terminal. The code expires in 10 minutes.")
+                            Text("Scan in Agents. The code expires in 10 minutes.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Button(copied ? "Copied" : "Copy Pairing Invite") {
@@ -637,7 +637,7 @@ struct MacServerModeView: View {
                 if server.busy { ProgressView() }
                 if let problem = server.problem { Text(problem).foregroundStyle(.orange) }
                 if let problem = server.discoveryProblem { Text(problem).foregroundStyle(.orange) }
-                if !server.available { Text("This build is missing the Mac Terminal host helper.").foregroundStyle(.secondary) }
+                if !server.available { Text("This build is missing the Mac Agents host helper.").foregroundStyle(.secondary) }
                 if server.available {
                     pairedDevices
                 }

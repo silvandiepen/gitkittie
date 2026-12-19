@@ -88,14 +88,14 @@ private struct TerminalStartupSettings: View {
 
     var body: some View {
         Form {
-            Toggle("Open Terminal at Login", isOn: Binding(
+            Toggle("Open Agents at Login", isOn: Binding(
                 get: { loginStatus == .enabled || loginStatus == .requiresApproval },
                 set: setLogin
             ))
             if loginStatus == .requiresApproval {
                 Button("Approve in Login Items") { SMAppService.openSystemSettingsLoginItems() }
             }
-            Toggle("Reopen Terminal After a Crash", isOn: $reopenAfterCrash)
+            Toggle("Reopen Agents After a Crash", isOn: $reopenAfterCrash)
             if let issue = serverMode.crashWatchProblem { Text(issue).foregroundStyle(.orange) }
             Toggle("Reopen Last Session", isOn: $reopen)
             Text("Reconnects to your last session. After this Mac restarts, it can reopen a managed session as a fresh shell.")
@@ -1094,7 +1094,7 @@ struct TerminalBrowser: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(MobileTerminalTheme.background)
-            .navigationTitle("Terminal")
+            .navigationTitle("Agents")
             .navigationBarTitleDisplayMode(.inline)
             .navigationSplitViewColumnWidth(min: 220, ideal: 268)
             .safeAreaInset(edge: .bottom, spacing: 0) { sidebarBar }
@@ -1544,7 +1544,7 @@ struct TerminalBrowser: View {
                 Text("This will end \(target.session.name) on \(target.host.name), including all running processes in its terminal windows.")
             }
         }
-        .alert("Terminal Hosts", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+        .alert("Hosts", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
             Button("OK") { problem = nil }
         } message: { Text(problem ?? "") }
         .onOpenURL { url in
@@ -1627,14 +1627,14 @@ struct TerminalBrowser: View {
         guard let request = notifications.pendingAnswer else { return }
         guard let host = hosts.first(where: { $0.id == request.hostID }) else {
             notifications.pendingAnswer = nil
-            notifications.postAnswerFailure("This host is no longer paired.", sessionName: "Terminal", hostName: "",
+            notifications.postAnswerFailure("This host is no longer paired.", sessionName: "Agents", hostName: "",
                                             hostID: request.hostID, identity: request.identity)
             return
         }
         guard let state = states[host.id], state.problem == nil else { return }
         notifications.pendingAnswer = nil
         guard let session = state.sessions.first(where: { $0.stableIdentity == request.identity }) else {
-            notifications.postAnswerFailure("The session is no longer available.", sessionName: "Terminal",
+            notifications.postAnswerFailure("The session is no longer available.", sessionName: "Agents",
                                             hostName: host.name, hostID: host.id, identity: request.identity)
             return
         }
@@ -1676,7 +1676,7 @@ struct TerminalBrowser: View {
         TerminalNotifications.shared.pendingOpen = nil
         guard let session = state.sessions.first(where: { $0.stableIdentity == request.identity }),
               state.canAttach(to: session) else {
-            problem = "This Terminal session is no longer available on \(host.name)."
+            problem = "This session is no longer available on \(host.name)."
             return
         }
         showingFavorites = false
@@ -1692,7 +1692,7 @@ struct TerminalBrowser: View {
             }
         }
         guard let reference = TerminalSessionReference(link: url) else {
-            problem = "This Terminal session link is invalid."
+            problem = "This session link is invalid."
             return
         }
         #if os(macOS)
@@ -1700,7 +1700,7 @@ struct TerminalBrowser: View {
         #endif
         guard !Task.isCancelled, sessionLinkRequest == url else { return }
         guard let host = host(for: reference) else {
-            problem = "Pair this device with the host address used by the Terminal session link."
+            problem = "Pair this device with the host address used by the session link."
             return
         }
         do {
@@ -1713,7 +1713,7 @@ struct TerminalBrowser: View {
             guard !Task.isCancelled, sessionLinkRequest == url, hosts.contains(where: { $0.id == host.id }) else { return }
             guard let session = inventory.sessions.first(where: { $0.stableIdentity == reference.identity }),
                   inventory.errors[session.socket] == nil else {
-                problem = "This Terminal session is no longer available on \(host.name)."
+                problem = "This session is no longer available on \(host.name)."
                 return
             }
             inventoryRevision[host.id, default: 0] += 1
@@ -2599,7 +2599,7 @@ struct TerminalBrowser: View {
                 return TerminalMoveTarget(host: host, reason: "Not connected")
             }
             if state.sessionMove == nil {
-                return TerminalMoveTarget(host: host, reason: "Update Terminal on this host to move sessions to it")
+                return TerminalMoveTarget(host: host, reason: "Update Agents on this host to move sessions to it")
             }
             if state.sessionMove == false {
                 return TerminalMoveTarget(host: host, reason: "This device cannot control sessions on this host")
@@ -2722,7 +2722,7 @@ struct TerminalBrowser: View {
         notifications.pendingLimit = nil
         guard let session = state.sessions.first(where: { $0.stableIdentity == request.identity }),
               state.canAttach(to: session), session.limit_switch?.state == "offer" else {
-            notifications.postAnswerFailure("The offer is no longer open.", sessionName: "Terminal", hostName: host.name,
+            notifications.postAnswerFailure("The offer is no longer open.", sessionName: "Agents", hostName: host.name,
                                             hostID: host.id, identity: request.identity)
             return
         }
@@ -2749,7 +2749,7 @@ struct TerminalBrowser: View {
     @ViewBuilder private func sessionActions(_ session: TerminalSession, host: TerminalHost, state: HostViewState) -> some View {
         if !session.isLogin {
             if state.sessionRename == nil || (session.job_id == nil && state.sessionClose == nil) {
-                Text("Update Terminal on this host to manage sessions")
+                Text("Update Agents on this host to manage sessions")
             } else if state.sessionRename == false || (session.job_id == nil && state.sessionClose == false) {
                 Text("Some actions require permission from the host")
             }
@@ -2952,7 +2952,7 @@ struct TerminalBrowser: View {
                 if MacServerMode.manages(host) {
                     guard let profile = serverMode.profile, serverMode.problem == nil else {
                         states[host.id, default: HostViewState()].problem =
-                            serverMode.problem ?? (serverMode.available ? "Starting local Terminal service…" : "The local Terminal service is missing.")
+                            serverMode.problem ?? (serverMode.available ? "Starting local Agents service…" : "The local Agents service is missing.")
                         states[host.id]?.needsKeychainAccess = false
                         continue
                     }
@@ -4904,7 +4904,7 @@ private struct SessionPane: View {
                 }
                 if let taskLink {
                     Button("Copy Link for Tasks", systemImage: "link") {
-                        let markdown = "[Open Terminal session](<\(taskLink.absoluteString)>)"
+                        let markdown = "[Open in Agents](<\(taskLink.absoluteString)>)"
                         #if os(macOS)
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(markdown, forType: .string)

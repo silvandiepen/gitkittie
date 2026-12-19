@@ -42,8 +42,8 @@ targets:
     info: &terminalInfo
       path: TerminalInfo.plist
       properties:
-        CFBundleName: Terminal
-        CFBundleDisplayName: Terminal
+        CFBundleName: Agents
+        CFBundleDisplayName: Agents
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CFBundleURLTypes:
@@ -51,9 +51,9 @@ targets:
             CFBundleURLSchemes: [gitkittie-terminal]
         # Whether GitKittie Tasks is installed, for the Reviews entry under Needs you.
         LSApplicationQueriesSchemes: [gitkittie-tasks]
-        NSLocalNetworkUsageDescription: Find GitKittie Terminal hosts on your local network.
-        NSMicrophoneUsageDescription: Terminal listens while you dictate a message to an agent.
-        NSSpeechRecognitionUsageDescription: Terminal turns what you say into text while you dictate a message to an agent.
+        NSLocalNetworkUsageDescription: Find Agents hosts on your local network.
+        NSMicrophoneUsageDescription: Agents listens while you dictate a message to an agent.
+        NSSpeechRecognitionUsageDescription: Agents turns what you say into text while you dictate a message to an agent.
         NSBonjourServices:
           - _gkt-terminal._tcp
         UTExportedTypeDeclarations:
@@ -136,7 +136,7 @@ targets:
         PRODUCT_NAME: GitKittieTerminal
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_NSCameraUsageDescription: Scan a one-time Terminal pairing code shown on your Mac.
+        INFOPLIST_KEY_NSCameraUsageDescription: Scan a one-time Agents pairing code shown on your Mac.
   TerminalShare:
     type: app-extension
     platform: iOS
@@ -147,7 +147,7 @@ targets:
     info:
       path: ShareExtension/Info.plist
       properties:
-        CFBundleDisplayName: Terminal
+        CFBundleDisplayName: Agents
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
@@ -164,7 +164,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.terminal.share
         PRODUCT_NAME: TerminalShare
-        INFOPLIST_KEY_CFBundleDisplayName: Terminal
+        INFOPLIST_KEY_CFBundleDisplayName: Agents
         TARGETED_DEVICE_FAMILY: "1,2"
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES

@@ -150,7 +150,7 @@ struct TerminalFolderNameSheet: View {
                     .focused($focused)
                     .onSubmit(commit)
                 Text(shared ? "Folders group sessions under this host in the sidebar, on every device paired with it."
-                     : "Folders group sessions under this host in the sidebar, on this device only. Update Terminal on the host to share them.")
+                     : "Folders group sessions under this host in the sidebar, on this device only. Update Agents on the host to share them.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(22)

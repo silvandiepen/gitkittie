@@ -817,7 +817,7 @@ class NewSessions:
         a file: the caller copied the conversation to the account first.
         """
         if not re.fullmatch(r"gitkittie-[0-9a-f]{32}", backend_name):
-            raise web.HTTPConflict(text="Only sessions started by GitKittie Terminal can switch account.")
+            raise web.HTTPConflict(text="Only sessions started by Agents can switch account.")
         if account not in {item.name for item in agent_launch.account_folders(agent_launch.AGENTS[tool], self.home)}:
             raise web.HTTPConflict(text="That account is unavailable on this host.")
         identity = backend_name.removeprefix("gitkittie-")

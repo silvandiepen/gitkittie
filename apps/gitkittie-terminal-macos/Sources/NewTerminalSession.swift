@@ -512,7 +512,7 @@ struct NewTerminalSession: View {
                 HStack(spacing: 8) {
                     if let mark = agent.agentName { TerminalAgentMark(name: mark, size: 14) }
                     Text(agent.capabilities.mode || agent.capabilities.chat
-                         ? agent.name : "\(agent.name) runs in the terminal. Terminal shows its screen; mode, Chat and limits are not available for it.")
+                         ? agent.name : "\(agent.name) runs in the terminal. Agents shows its screen; mode, Chat and limits are not available for it.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Picker("Model", selection: $choice.model) {
@@ -563,7 +563,7 @@ struct NewTerminalSession: View {
                     }
                 }
                 if agent.missingActivityReports(account: choice.account) {
-                    Text("Terminal can’t show this agent’s activity or subagents on this host yet.")
+                    Text("Agents can’t show this agent’s activity or subagents on this host yet.")
                         .foregroundStyle(.orange)
                     Button("Agent Setup…") { showingAgentSetup = true }
                 }

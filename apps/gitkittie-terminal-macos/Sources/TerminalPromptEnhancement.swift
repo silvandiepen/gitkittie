@@ -30,7 +30,7 @@ private enum TerminalPromptError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .credentials: "Terminal couldn’t access the OpenAI API key in Keychain."
+        case .credentials: "Agents couldn’t access the OpenAI API key in Keychain."
         case .length: "Enter a prompt of up to 8 KB."
         case .response: "OpenAI didn’t return a complete prompt. Try again."
         case .rejected(401), .rejected(403): "OpenAI rejected this API key. Check the key and its project access."

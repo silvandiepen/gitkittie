@@ -69,7 +69,7 @@ enum CrewPlanner {
     /// Why `target` can't take a role on `board`, or nil. Two agents of one tool on one device may share a crew:
     /// the host gives the second its own handle (`claude-pro-2`, GITKITTIE-208).
     static func conflict(for target: CrewAgent, board: String, among agents: [CrewAgent]) -> String? {
-        target.handle == nil ? "Update Terminal on \(target.host.name) to use crews." : nil
+        target.handle == nil ? "Update Agents on \(target.host.name) to use crews." : nil
     }
 
     /// What to tell whom when `target` becomes `role` on `board` (nil: leaves its crew).
@@ -296,7 +296,7 @@ struct TerminalCrewsPanel: View {
                         .compactMap { $0 }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 if agent.handle == nil {
-                    Text("Update Terminal on \(agent.host.name) to use crews").font(.caption).foregroundStyle(.orange)
+                    Text("Update Agents on \(agent.host.name) to use crews").font(.caption).foregroundStyle(.orange)
                 }
             }
             Spacer()

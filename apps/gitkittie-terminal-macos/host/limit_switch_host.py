@@ -90,7 +90,7 @@ class LimitSwitching:
             return result
         base = {"mode": setting["mode"], "from": account, "from_title": title_of(tool, account)}
         if not MANAGED.fullmatch(session.backend_name or ""):
-            result["switch"] = {**base, "state": "blocked", "reason": "Only sessions started by GitKittie Terminal can switch."}
+            result["switch"] = {**base, "state": "blocked", "reason": "Only sessions started by Agents can switch."}
             return result
         if not hit["corroborated"]:
             result["switch"] = {**base, "state": "blocked",
@@ -193,7 +193,7 @@ class LimitSwitching:
         host, sessions = self.host, self.host.new_sessions
         tool, home = session.agent_name, sessions.home
         if tool not in ("claude", "codex") or not MANAGED.fullmatch(session.backend_name or "") or session.kind != "tmux":
-            raise web.HTTPConflict(text="Only agent sessions started by GitKittie Terminal can switch account.")
+            raise web.HTTPConflict(text="Only agent sessions started by Agents can switch account.")
         lineages = sessions.lineages([session.backend_name])
         lineage = lineages.get(session.backend_name, session.backend_name)
         lock = self.locks.setdefault(lineage, asyncio.Lock())
@@ -277,7 +277,7 @@ class LimitSwitching:
         """Remember that the user wants `session` on `to_account` once the agent is done. Replaces an earlier choice."""
         tool, sessions = session.agent_name, self.host.new_sessions
         if tool not in ("claude", "codex") or not MANAGED.fullmatch(session.backend_name or "") or session.kind != "tmux":
-            raise web.HTTPConflict(text="Only agent sessions started by GitKittie Terminal can switch account.")
+            raise web.HTTPConflict(text="Only agent sessions started by Agents can switch account.")
         if limit_switch.account_key(tool, to_account) not in limit_switch.known_accounts(sessions.home):
             raise web.HTTPConflict(text="That account is not signed in on this host.")
         if to_account == self.account_of(session, sessions.claude_accounts()):

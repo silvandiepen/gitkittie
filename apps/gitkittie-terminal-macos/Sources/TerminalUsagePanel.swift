@@ -589,7 +589,7 @@ struct TerminalUsagePanel: View {
         }
     }
 
-    private static let cannotSetUp = "This device may not change Agent Setup on this host. Turn it on from Terminal on that Mac, or from a device allowed to manage it."
+    private static let cannotSetUp = "This device may not change Agent Setup on this host. Turn it on from Agents on that Mac, or from a device allowed to manage it."
 
     private func button(for account: TerminalUsageAccount, on host: TerminalHost) -> (title: String, run: () -> Void)? {
         switch account.action {

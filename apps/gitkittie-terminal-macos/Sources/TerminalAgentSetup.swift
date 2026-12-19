@@ -159,7 +159,7 @@ struct AgentSetupView: View {
                 }
                 if !context.maySetup {
                     Section {
-                        Label("This device may look at the setup but not change it. Turn things on from Terminal on that Mac, or from a device allowed to manage it.",
+                        Label("This device may look at the setup but not change it. Turn things on from Agents on that Mac, or from a device allowed to manage it.",
                               systemImage: "lock")
                             .font(.callout).foregroundStyle(.secondary)
                     }
@@ -311,7 +311,7 @@ struct AgentSetupView: View {
         if agent.accounts.count > 1 {
             Text(account.name).font(.subheadline.weight(.semibold))
         }
-        statusRow("Reports activity to Terminal", value: account.hooks, on: "On", off: "Off",
+        statusRow("Reports activity to Agents", value: account.hooks, on: "On", off: "Off",
                   unknown: "Not checked", action: "hooks", button: "Turn On", agent, account)
         if account.usage != nil {
             statusRow("Usage Limits", value: account.usage, on: "On", off: "Off",
@@ -330,7 +330,7 @@ struct AgentSetupView: View {
         } else if agent.id == "claude" {
             // An older host does not report this at all: say so, instead of leaving the row out.
             LabeledContent("Usage Limits") {
-                Text("Update Terminal on this host").foregroundStyle(.secondary)
+                Text("Update Agents on this host").foregroundStyle(.secondary)
             }
         }
         if account.instructions != nil {

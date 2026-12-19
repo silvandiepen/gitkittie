@@ -326,7 +326,7 @@ struct TerminalChangesView: View {
                 if let busy = model.busy { Text(busy).font(.caption).foregroundStyle(.secondary) }
             }
             if let remote = model.summary?.remote, remote.https_url == nil {
-                Text("The remote \(remote.name) cannot be reached over https, so Terminal cannot push or open a pull request here.")
+                Text("The remote \(remote.name) cannot be reached over https, so Agents cannot push or open a pull request here.")
                     .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             } else if model.summary != nil, model.summary?.remote == nil {
                 Text("This repository has no remote.").font(.caption).foregroundStyle(.secondary)

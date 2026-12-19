@@ -121,12 +121,12 @@ final class TerminalDictation: ObservableObject {
         switch speech {
         case .authorized: break
         case .denied, .restricted:
-            return "Speech recognition is off for Terminal. Allow it in Settings to dictate."
+            return "Speech recognition is off for Agents. Allow it in Settings to dictate."
         default:
             return "Speech recognition isn’t available."
         }
         guard await AVAudioApplication.requestRecordPermission() else {
-            return "The microphone is off for Terminal. Allow it in Settings to dictate."
+            return "The microphone is off for Agents. Allow it in Settings to dictate."
         }
         return nil
     }
