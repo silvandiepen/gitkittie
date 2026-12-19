@@ -9,8 +9,8 @@ interface BuildJson {
   id: string; version: string; build: string; sha256: string; install_url?: string; download_url: string; commit: string; branch: string; size: number;
 }
 
-async function deviceCookie(token: string, name = "iPhone"): Promise<string> {
-  const link = await call("/api/v1/login-links", { method: "POST", headers: bearer(token, { "Content-Type": "application/json" }), body: JSON.stringify({ name }) });
+async function deviceCookie(token: string, name = "iPhone", manage = false): Promise<string> {
+  const link = await call("/api/v1/login-links", { method: "POST", headers: bearer(token, { "Content-Type": "application/json" }), body: JSON.stringify({ name, manage }) });
   const { url } = (await link.json()) as { url: string };
   const login = await call(new URL(url).pathname, { method: "POST" });
   expect(login.status).toBe(303);
@@ -90,7 +90,7 @@ describe("login links and devices", () => {
 
   it("lists devices and a revoked device cookie stops working", async () => {
     const token = await pushToken();
-    const cookie = await deviceCookie(token, "Mac mini");
+    const cookie = await deviceCookie(token, "Mac mini", true);
     const page = await call("/devices", { headers: { Cookie: cookie } });
     expect(await page.text()).toContain("Mac mini");
     const { devices } = (await (await call("/api/v1/devices", { headers: bearer(token) })).json()) as { devices: { id: string; name: string }[] };
