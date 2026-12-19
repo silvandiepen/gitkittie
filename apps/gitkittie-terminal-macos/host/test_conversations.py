@@ -382,6 +382,32 @@ class LocatingTests(unittest.TestCase):
         path.symlink_to(self.outside)
         self.assertIsNone(conversations.locate_codex(self.home, THREAD))
 
+    def test_claude_conversation_by_process_file(self):
+        mine = self.claude_file(account=".claude-work", name="0192a1b2-c3d4-4e5f-8a6b-000000000001.jsonl")
+        self.claude_file(account=".claude-work", name="0192a1b2-c3d4-4e5f-8a6b-000000000002.jsonl")
+        sessions = self.home / ".claude-work" / "sessions"
+        sessions.mkdir()
+        started = 1_800_000_000.0
+
+        def record(**changes):
+            body = {"pid": 4242, "sessionId": mine.stem, "cwd": "/work/app", "startedAt": int(started * 1000) + 900}
+            (sessions / "4242.json").write_text(json.dumps({**body, **changes}))
+
+        record()
+        self.assertEqual(conversations.locate_claude_by_process(self.home, 4242, started), mine)
+        self.assertFalse(conversations.claude_busy(self.home, 4242, started))
+        record(status="busy")
+        self.assertTrue(conversations.claude_busy(self.home, 4242, started))
+        self.assertFalse(conversations.claude_busy(self.home, 4242, started + 3600))
+        record(status="idle")
+        self.assertFalse(conversations.claude_busy(self.home, 4242, started))
+        self.assertIsNone(conversations.locate_claude_by_process(self.home, 4243, started))
+        # The same process id from an earlier run of Claude Code.
+        self.assertIsNone(conversations.locate_claude_by_process(self.home, 4242, started + 3600))
+        for wrong in ({"pid": 1}, {"sessionId": "../../x"}, {"cwd": "/work/none"}, {"startedAt": "soon"}):
+            record(**wrong)
+            self.assertIsNone(conversations.locate_claude_by_process(self.home, 4242, started), wrong)
+
     def test_codex_rollout_by_start_time_and_folder(self):
         from datetime import datetime
         started = datetime(2026, 11, 30, 15, 42, 53).timestamp()
@@ -436,6 +462,168 @@ class ReporterTranscriptTests(unittest.TestCase):
         self.assertNotIn("conversation", payload())
         self.assertNotIn("conversation", payload(agent_name="claude", kind="iterm2"))
         self.assertNotIn("conversation", payload(agent_name="claude", kind="login"))
+
+
+def tool_use(identity, name, arguments, call, **extra):
+    """An assistant record the way Claude Code writes it: one content block per line, stop_reason `tool_use`."""
+    return json.dumps({"type": "assistant", "uuid": identity, "timestamp": "2026-01-01T00:00:05Z",
+                       "message": {"role": "assistant", "stop_reason": "tool_use",
+                                   "content": [{"type": "tool_use", "id": call, "name": name, "input": arguments}]}, **extra})
+
+
+def tool_answer(identity, call, text, **block):
+    return claude_line("user", [{"type": "tool_result", "tool_use_id": call, "content": text, **block}], identity)
+
+
+def ended(identity, text="done"):
+    return json.dumps({"type": "assistant", "uuid": identity, "timestamp": "2026-01-01T00:00:09Z",
+                       "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}})
+
+
+class LiveStateTests(unittest.TestCase):
+    def live(self, agent, *lines):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.jsonl"
+            write_lines(path, list(lines))
+            return conversations.read_live(path, agent)
+
+    def test_claude_tool_call_without_result_is_open(self):
+        live = self.live(
+            "claude",
+            claude_line("user", "please run the tests", "p1"),
+            tool_use("a1", "Read", {"file_path": "/x/a.swift"}, "toolu_1"),
+            tool_answer("r1", "toolu_1", "contents"),
+            tool_use("a2", "Bash", {"command": "npm test", "description": "Run tests"}, "toolu_2"),
+        )
+        self.assertTrue(live["turn_open"])
+        self.assertEqual([(call["call"], call["name"]) for call in live["calls"]], [("toolu_2", "Bash")])
+        self.assertEqual(json.loads(live["calls"][0]["input"])["command"], "npm test")
+        self.assertEqual(live["calls"][0]["time"], "2026-01-01T00:00:05Z")
+
+    def test_parallel_calls_report_only_the_unanswered_ones(self):
+        live = self.live(
+            "claude",
+            claude_line("user", "go", "p1"),
+            tool_use("a1", "Read", {"file_path": "/a"}, "t1"),
+            tool_use("a2", "Read", {"file_path": "/b"}, "t2"),
+            tool_use("a3", "Read", {"file_path": "/c"}, "t3"),
+            tool_answer("r1", "t2", "b"),
+        )
+        self.assertEqual([call["call"] for call in live["calls"]], ["t1", "t3"])
+
+    def test_partial_turn_with_only_text_is_open_without_calls(self):
+        live = self.live(
+            "claude",
+            claude_line("user", "explain", "p1"),
+            json.dumps({"type": "assistant", "uuid": "a1", "message": {"stop_reason": None, "content": [{"type": "text", "text": "First part"}]}}),
+        )
+        self.assertEqual(live["turn_open"], True)
+        self.assertEqual(live["calls"], [])
+
+    def test_finished_turn_is_closed_and_forgets_old_calls(self):
+        live = self.live(
+            "claude",
+            claude_line("user", "go", "p1"),
+            tool_use("a1", "Bash", {"command": "sleep 1"}, "t1"),
+            ended("a9"),
+        )
+        self.assertEqual(live["turn_open"], False)
+        self.assertEqual(live["calls"], [])
+        closed = self.live("claude", claude_line("user", "go", "p1"), tool_use("a1", "Bash", {"command": "x"}, "t1"),
+                           json.dumps({"type": "system", "subtype": "turn_duration", "uuid": "d1"}))
+        self.assertEqual(closed["turn_open"], False)
+
+    def test_interrupted_turn_is_closed(self):
+        live = self.live(
+            "claude",
+            claude_line("user", "go", "p1"),
+            tool_use("a1", "Bash", {"command": "sleep 99"}, "t1"),
+            claude_line("user", [{"type": "text", "text": "[Request interrupted by user for tool use]"}], "i1"),
+        )
+        self.assertEqual(live["turn_open"], False)
+        self.assertEqual(live["calls"], [])
+
+    def test_a_new_prompt_starts_a_new_turn_with_no_old_calls(self):
+        live = self.live(
+            "claude",
+            tool_use("a0", "Bash", {"command": "old"}, "t0"),
+            claude_line("user", "next question", "p2"),
+        )
+        self.assertEqual(live["turn_open"], True)
+        self.assertEqual(live["calls"], [])
+
+    def test_sidechain_records_are_ignored(self):
+        live = self.live(
+            "claude",
+            claude_line("user", "go", "p1"),
+            tool_use("s1", "Bash", {"command": "inner"}, "ts", isSidechain=True),
+        )
+        self.assertEqual(live["calls"], [])
+
+    def test_half_written_last_line_is_ignored(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.jsonl"
+            write_lines(path, [claude_line("user", "go", "p1"), tool_use("a1", "Bash", {"command": "ls"}, "t1")],
+                        trailing=b'{"type":"assistant","message":{"con')
+            live = conversations.read_live(path, "claude")
+        self.assertEqual([call["call"] for call in live["calls"]], ["t1"])
+
+    def test_codex_open_call_and_turn_events(self):
+        started = codex_line({"type": "task_started", "turn_id": "x"}, "event_msg")
+        call = codex_line({"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": '{"cmd":"swift build"}'})
+        output = codex_line({"type": "function_call_output", "call_id": "c1", "output": "ok"})
+        second = codex_line({"type": "custom_tool_call", "name": "exec", "call_id": "c2", "input": "text(1)"})
+        live = self.live("codex", started, call, output, second)
+        self.assertTrue(live["turn_open"])
+        self.assertEqual([(c["call"], c["name"]) for c in live["calls"]], [("c2", "exec")])
+        complete = codex_line({"type": "task_complete", "turn_id": "x"}, "event_msg")
+        done = self.live("codex", started, call, complete)
+        self.assertEqual((done["turn_open"], done["calls"]), (False, []))
+        aborted = self.live("codex", started, call, codex_line({"type": "turn_aborted"}, "event_msg"))
+        self.assertFalse(aborted["turn_open"])
+
+    def test_unknown_agent_has_no_live_state(self):
+        self.assertIsNone(self.live("gemini", "{}"))
+
+
+class ToolResultFlagTests(unittest.TestCase):
+    def results(self, *lines):
+        return [m for number, line in enumerate(lines) for m in conversations.normalise("claude", line.encode(), number * 100)]
+
+    def test_agent_flagged_and_exit_code_failures_are_marked(self):
+        found = self.results(
+            tool_answer("r1", "t1", "Exit code 2\nboom", is_error=True),
+            tool_answer("r2", "t2", "Exit code 0\nfine"),
+            tool_answer("r3", "t3", "Exit code 1\nfailed"),
+            tool_answer("r4", "t4", "plain output"),
+        )
+        self.assertEqual([bool(m.get("error")) for m in found], [True, False, True, False])
+
+    def test_partial_turn_shows_each_block_as_it_lands(self):
+        # Claude writes one line per content block; the first page already shows the text and the open call.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.jsonl"
+            write_lines(path, [claude_line("user", "go", "p1"),
+                               json.dumps({"type": "assistant", "uuid": "a1", "message": {"stop_reason": None, "content": [{"type": "text", "text": "Looking now"}]}}),
+                               tool_use("a2", "Grep", {"pattern": "TODO"}, "t1")])
+            page = conversations.read_page(path, "claude")
+        self.assertEqual([(m["kind"], m["text"][:11]) for m in page["messages"]],
+                         [("text", "go"), ("text", "Looking now"), ("tool_call", '{"pattern":')])
+
+
+class WaitTests(unittest.TestCase):
+    def test_lines_after_requires_a_complete_line(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.jsonl"
+            write_lines(path, ["{}"])
+            end = path.stat().st_size
+            self.assertFalse(conversations.has_lines_after(path, end))
+            with open(path, "ab") as stream:
+                stream.write(b'{"half')
+            self.assertFalse(conversations.has_lines_after(path, end))
+            with open(path, "ab") as stream:
+                stream.write(b'":1}\n')
+            self.assertTrue(conversations.has_lines_after(path, end))
 
 
 if __name__ == "__main__":

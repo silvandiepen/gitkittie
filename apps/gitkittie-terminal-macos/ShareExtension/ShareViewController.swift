@@ -38,7 +38,7 @@ private struct ScreenshotSharePicker: View {
                 if let issue { Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
                 if targets.isEmpty {
                     ContentUnavailableView("No Sessions Available", systemImage: "terminal",
-                                           description: Text("Open Terminal and connect to a host with input access."))
+                                           description: Text("Open Agents and connect to a host with input access."))
                 } else {
                     ForEach(targets) { target in
                         Button {
@@ -55,13 +55,13 @@ private struct ScreenshotSharePicker: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    Text("Terminal inserts the screenshot path when you open the selected session and have input.")
+                    Text("Agents inserts the screenshot path when you open the selected session and have input.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
                 if busy { ProgressView("Preparing screenshot…") }
             }
-            .navigationTitle("Share to Terminal")
+            .navigationTitle("Share to Agents")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: close).disabled(busy) }

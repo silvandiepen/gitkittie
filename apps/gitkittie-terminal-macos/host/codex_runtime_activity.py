@@ -15,7 +15,8 @@ from typing import NamedTuple
 
 import psutil
 
-from report_codex_activity import agent_on_terminal, process_details
+from process_tree import ANSWERS, tree_details
+from report_codex_activity import agent_on_terminal
 
 RESUME_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 STATE_DB = re.compile(r"state_(\d+)\.sqlite")
@@ -44,15 +45,19 @@ def codex_home(pid):
 
 
 def resumed_conversation(pane_pid, terminal):
+    """The Codex thread and home a pane's foreground `codex resume <id>` runs. Kept for a few seconds per pane."""
+    return ANSWERS.get(("codex", pane_pid, terminal), lambda: look_for_resumed(pane_pid, terminal))
+
+
+def look_for_resumed(pane_pid, terminal):
     try:
-        pane = psutil.Process(pane_pid)
-        for process in [pane, *pane.children(recursive=True)]:
-            if not agent_on_terminal(details := process_details(process.pid), "codex", terminal) or not details.foreground:
+        for pid, details in tree_details(pane_pid).items():
+            if not agent_on_terminal(details, "codex", terminal) or not details.foreground:
                 continue
-            argv = process.cmdline()
+            argv = psutil.Process(pid).cmdline()
             for command, thread in zip(argv[1:], argv[2:]):
                 if command == "resume" and RESUME_ID.fullmatch(thread):
-                    if (home := codex_home(process.pid)) is not None:
+                    if (home := codex_home(pid)) is not None:
                         return thread, home
     except psutil.Error:
         return None
