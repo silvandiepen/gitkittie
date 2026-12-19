@@ -1,0 +1,27 @@
+{
+  // GitKittie Shelf: the manager, API and web server for development and beta builds.
+  // One Worker, one D1 database (metadata), one private R2 bucket (files). Nothing else.
+  "name": "gitkittie-shelf",
+  // Sil's main Cloudflare account, the one gitkanban-relay deploys to.
+  "account_id": "8cef251b5fdcf6c6f63db98b7aa49f9a",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "gitkittie-shelf",
+      "database_id": "cd187aa8-91dd-4184-ab5e-2fb65cdd264e",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Private bucket: no r2.dev access, no custom domain. Files leave only through the Worker.
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "gitkittie-shelf" }],
+  // Not secret. The secret (README.md, scripts/bootstrap.sh): URL_SIGNING_KEY.
+  "vars": {
+    // Newest builds kept per app + channel + platform; older ones are deleted with their files.
+    "RETENTION_KEEP": "10",
+    // Lifetime of a signed install/download URL, in seconds.
+    "SIGNED_URL_TTL": "3600"
+  },
+  "observability": { "enabled": true }
+}
