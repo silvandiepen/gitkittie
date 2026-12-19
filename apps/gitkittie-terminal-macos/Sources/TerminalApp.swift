@@ -2424,6 +2424,7 @@ struct TerminalBrowser: View {
         let activity = state.canAttach(to: target) && !target.isLogin ? target.agentActivity : nil
         let needsApproval = activity != nil && target.approval(reachable: state.canAttach(to: target)) != nil
         let needsAnswer = !needsApproval && activity != nil && target.questions(reachable: state.canAttach(to: target)) != nil
+        let workingOn = activity != nil ? target.workingOn : nil
         #if os(macOS)
         let row = SessionSelection(hostID: host.id, session: target)
         let isSelected = selection == row
@@ -2437,6 +2438,7 @@ struct TerminalBrowser: View {
         if let activity { spokenParts += [activity.name?.label, activity.state?.label ?? "Status not reported"].compactMap { $0 } }
         if needsApproval { spokenParts.append("Needs approval") }
         if needsAnswer { spokenParts.append("Needs answer") }
+        if let workingOn { spokenParts.append("Working on \(workingOn)") }
         if let queued = target.pending_account_switch { spokenParts.append("Switching to \(queued.to_title ?? "another account") after this task") }
         if activity != nil, let mode = target.agentPermissionLabel, target.supportsAgentMode { spokenParts.append("Permission mode \(mode)") }
         if let branch = target.branch { spokenParts.append((target.worktree == true ? "Worktree branch " : "Branch ") + branch) }
@@ -2453,7 +2455,13 @@ struct TerminalBrowser: View {
                     Image(systemName: "terminal").foregroundStyle(Theme.accent)
                         .frame(width: TerminalSidebarMetrics.icon, height: TerminalSidebarMetrics.icon)
                 }
-                Text(target.name).font(.body).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(target.name).font(.body).lineLimit(1)
+                    // What the agent is working on: one line, only when the host reports it, so a row without it keeps its height.
+                    if let workingOn {
+                        Text(workingOn).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    }
+                }
                 Spacer(minLength: 4)
                 // The branch (and the worktree mark) shows only while the pointer is on the row.
                 if showBranch, let branch = target.branch {
@@ -2485,7 +2493,7 @@ struct TerminalBrowser: View {
             else if hoveredSession == row { hoveredSession = nil }
         }
         .modifier(TerminalPointerCursor())
-        .help(open ? (state.issue(for: target).map { "\($0) Click to try anyway." } ?? sessionHelp(target)) : (state.socketErrors[target.socket] ?? ""))
+        .help(open ? (state.issue(for: target).map { "\($0) Click to try anyway." } ?? sessionHelp(target, workingOn: workingOn)) : (state.socketErrors[target.socket] ?? ""))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(target.name)
         .accessibilityValue(spoken)
@@ -2523,6 +2531,7 @@ struct TerminalBrowser: View {
         if let activity { spoken += [activity.name?.label, activity.state?.label ?? "Status not reported"].compactMap { $0 } }
         if needsApproval { spoken.append("Needs approval") }
         if needsAnswer { spoken.append("Needs answer") }
+        if let workingOn { spoken.append("Working on \(workingOn)") }
         if let queued = target.pending_account_switch { spoken.append("Switching to \(queued.to_title ?? "another account") after this task") }
         if activity != nil, let mode = target.agentPermissionLabel, target.supportsAgentMode { spoken.append("Permission mode \(mode)") }
         if let branch = target.branch { spoken.append((target.worktree == true ? "Worktree branch " : "Branch ") + branch) }
@@ -2542,6 +2551,9 @@ struct TerminalBrowser: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(target.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    if let workingOn {
+                        Text(workingOn).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    }
                     if let activity {
                         HStack(spacing: 6) {
                             if needsApproval { TerminalApprovalBadge() }
@@ -2580,8 +2592,9 @@ struct TerminalBrowser: View {
     }
 
     /// The row's tooltip: where the session is, and its permission mode.
-    private func sessionHelp(_ session: TerminalSession) -> String {
+    private func sessionHelp(_ session: TerminalSession, workingOn: String? = nil) -> String {
         var parts: [String] = []
+        if let workingOn { parts.append([workingOn, session.workingOnSourceLabel].compactMap { $0 }.joined(separator: " — ")) }
         if let branch = session.branch { parts.append((session.worktree == true ? "Worktree branch " : "Branch ") + branch) }
         if session.supportsAgentMode, let mode = session.agentPermissionLabel { parts.append("Permission mode: \(mode)") }
         return parts.joined(separator: "\n")

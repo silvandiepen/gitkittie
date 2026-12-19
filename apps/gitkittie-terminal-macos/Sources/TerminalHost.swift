@@ -174,6 +174,11 @@ struct TerminalSession: Codable, Hashable {
     /// When each kind of wait began (epoch seconds, by `TerminalInboxKind.hostKind`): an agent state, an approval,
     /// questions, a limit message. Older hosts send none.
     var since: [String: TimeInterval]?
+    /// One short line on what the agent is working on, where it came from (`agent`: the agent said so, `plan`: its own
+    /// plan, `prompt`: the latest prompt) and when (epoch seconds). Older hosts send none.
+    var working_on: String?
+    var working_on_source: String?
+    var working_on_at: TimeInterval?
 
     var isNativeITerm: Bool { kind == "iterm2" }
     var isLogin: Bool { kind == "login" }
@@ -181,6 +186,23 @@ struct TerminalSession: Codable, Hashable {
     var projectID: String? { project.flatMap { $0.isEmpty ? nil : $0 } }
 
     var stableIdentity: [String] { [socket, id, generation] }
+
+    /// The line shown under the session's name, for an agent session only.
+    var workingOn: String? {
+        guard let line = working_on?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty, !isLogin, !isNativeITerm
+        else { return nil }
+        return line
+    }
+
+    /// Where the line came from, for help text and VoiceOver only.
+    var workingOnSourceLabel: String? {
+        switch working_on_source {
+        case "agent": return "Set by the agent"
+        case "plan": return "From the agent's plan"
+        case "prompt": return "From your latest prompt"
+        default: return nil
+        }
+    }
 
     var agentActivity: TerminalAgentActivity? {
         let name = agent_name.flatMap(TerminalAgentName.init(rawValue:))
