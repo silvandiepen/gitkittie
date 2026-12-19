@@ -14,6 +14,7 @@ Mac app starts its own helper on `127.0.0.1:47842` ("This Mac"). Overview: `docs
 | `limit_switch.py` | Pure parts: recognise a limit-reached message, validate fallback settings, pick the account, anti-flapping history |
 | `limit_switch_host.py` | Host side: scan sessions, Ask vs Automatic, the switch itself (`/v1/session-limit-switch`) |
 | `process_tree.py` | Shared process-table read (2 s), one `ps` per pane tree, per-pane answers kept 12 s (`TTLCache`); see Decisions, "Inventory cost and caching" |
+| `focus.py` | What an agent works on (`working_on`): the `gitkittie-focus` command and its shim, the transcript plan/prompt reader, the resolution order. Tests: `test_focus` |
 | `sidebar_layout.py`, `session_git.py`, `session_move*.py`, `new_sessions.py`, `project_jobs.py` | Layout store, git per session, moving sessions, new sessions, jobs |
 
 ## Invariants

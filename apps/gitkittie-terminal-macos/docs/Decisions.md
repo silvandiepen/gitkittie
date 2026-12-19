@@ -327,6 +327,18 @@ Measured on a throwaway tmux server (11 sessions, 5 agent panes), the inventory'
 **"unable to open database file" was descriptor exhaustion.** SQLite creates a rollback journal for each write; with no descriptor left the open fails with that error (reproduced in `test_descriptor_limits`). launchd's soft limit is 256 and slow requests stack up. The host database now uses WAL (its log stays open), the helper raises its soft limit toward 4096, and subprocess concurrency is bounded. `SO_KEEPALIVE` is no longer set on connections (EINVAL on a reset socket); attachments ping every 20 s.
 
 
+## What an agent is working on (GITKITTIE-234)
+
+The sidebar shows one line under each agent session. The host resolves it, so every client shows the same line.
+
+**Order: the agent's own line, then its plan, then the latest prompt.** The agent knows best what it is doing, so its own line comes first; its plan is next because it is the agent's own structured statement of the current step; the prompt is the fallback because it is always there but is often a request, not a task. The agent's own line wins only while it is newer than the latest prompt: a prompt starts new work, and a line left from the earlier work would be wrong. We chose "a new prompt clears it" over a time limit because it needs no clock and no tuning, and a person can predict it. A plan does not expire with a prompt, because a todo list normally carries on across prompts and the agent updates it; the cost is that a plan whose step is left in progress stays shown.
+
+**The agent sets its line through its own tmux pane, with no token.** The host already trusts what a pane's own processes write to the pane's options (activity hooks do the same). A per-session token would be one more secret to mint, pass and rotate for one low-risk action; writing the calling pane's option can only touch that pane, and the host cleans and bounds the text (one printable line, 80 characters) on both ends. A client cannot set it; there is no new route.
+
+**Cost.** No timer. The line is part of the session list, which is shared for 1.5 s between clients. Transcripts are read incrementally and cached per file, as the chat reads them; only the transcript path from Claude Code's hook report (or Codex's conversation id) is used, not the 50 to 120 ms process search chat uses, so a Claude Code session without activity reporting shows only its own line.
+
+**Not done.** The global instructions block gets the new line only where it is installed afterwards; existing files are never rewritten (an earlier decision: append only). Claude Code's `TaskCreate`/`TaskUpdate` tools are not read because no transcript with them was available to build against.
+
 ## Reviews under Needs you (GITKITTIE-214)
 
 **The sidebar lists Reviews under "Needs you"** with a badge when the count is known and above 0. Clicking opens `gitkittie-tasks://reviews`, which shows the Reviews list in GitKittie Tasks. When nothing on the device takes that link, the entry is hidden (macOS: `NSWorkspace.urlForApplication(toOpen:)`; iOS: `canOpenURL`, with `gitkittie-tasks` in `LSApplicationQueriesSchemes`).
