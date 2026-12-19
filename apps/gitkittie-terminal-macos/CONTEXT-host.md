@@ -1,4 +1,4 @@
-# Area brief: Terminal host API and agent sessions
+# Area brief: Agents host API and agent sessions
 
 A Python (aiohttp) host owns tmux sessions; the Mac/iOS clients talk to it over `/v1/*`. The
 Mac app starts its own helper on `127.0.0.1:47842` ("This Mac"). Overview: `docs/Architecture.md`.

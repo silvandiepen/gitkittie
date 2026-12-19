@@ -1,4 +1,4 @@
-# Area brief: Terminal sidebar and session rows
+# Area brief: Agents sidebar and session rows
 
 The sidebar lists hosts (section headers), folders (groups) and agent sessions (button rows),
 and is the reference look that Tasks copies (`swift/TasksUI/SidebarRow.swift` in the Tasks tree).
@@ -41,7 +41,7 @@ and is the reference look that Tasks copies (`swift/TasksUI/SidebarRow.swift` in
 ## How to check
 
 - Host layout: `cd host && ../.venv/bin/python -m unittest test_sidebar_layout -v`.
-- App: `xcodegen generate`, then build the Terminal scheme; look with
+- App: `xcodegen generate`, then build the TerminalMac scheme; look with
   `~/Repositories/_apps/gitkittie/tools/snap` (being built); ship with `tools/dev-ship terminal`.
 
 ## Known gaps
