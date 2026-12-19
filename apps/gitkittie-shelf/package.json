@@ -16,7 +16,8 @@
     "migrate:remote": "wrangler d1 migrations apply gitkittie-shelf --remote"
   },
   "dependencies": {
-    "hono": "^4.13.17"
+    "hono": "^4.13.17",
+    "qrcode-generator": "^2.0.4"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.0",
