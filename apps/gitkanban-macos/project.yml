@@ -80,6 +80,9 @@ targets:
       properties:
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
+        # The AI key every GitKittie app shares (iCloud Keychain; swift/GitKittieKit GitKittieNetworkKeys).
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.hakobs.gitkittie.shared
         # Review checks can open an exactly sized window in Safari or Chrome (TASKS-28).
         com.apple.security.automation.apple-events: true
         com.apple.security.temporary-exception.apple-events:

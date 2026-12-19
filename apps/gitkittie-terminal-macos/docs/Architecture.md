@@ -28,7 +28,7 @@ Once paired, a client can list and attach to sessions exposed by the host, take 
 
 An always-on Raspberry Pi on the Mac’s LAN can run `host/wake_relay.py` as a user service. It listens on loopback, and private Tailscale Serve forwards HTTPS to it. The configuration lists approved Tailscale logins and named hosts. Each host has a MAC address and a Pi IPv4 source address on its LAN. The subnet prefix defaults to 24 and can be set per host.
 
-A POST to `/v1/hosts/<id>/wake` accepts a registered ID and responds once the relay has sent a Wake-on-LAN packet. Repeat requests for a target are limited to one packet per 15 seconds. Terminal stores a wake link alongside the existing host pairing. After requesting wake, it checks that host’s normal authenticated inventory for up to 45 seconds. The relay has no Terminal pairing tokens and carries no session traffic.
+A POST to `/v1/hosts/<id>/wake` accepts a registered ID and responds once the relay has sent a Wake-on-LAN packet. Repeat requests for a target are limited to one packet per 15 seconds. Agents stores a wake link alongside the existing host pairing. After requesting wake, it checks that host’s normal authenticated inventory for up to 45 seconds. The relay has no Terminal pairing tokens and carries no session traffic.
 
 ## Control and recovery
 

@@ -108,7 +108,7 @@ struct TerminalHistoryView: View {
     }
 }
 
-private enum TerminalHistory {
+enum TerminalHistory {
     private struct Response: Decodable { let lines: [String] }
 
     static func load(host: TerminalHost, session: TerminalSession) async throws -> [String] {
