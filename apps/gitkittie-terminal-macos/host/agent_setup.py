@@ -230,6 +230,8 @@ def instructions_block(instructions, home):
     return (f"{BLOCK_START}\n## Global instructions\n"
             f"Read `{path}/{INSTRUCTIONS_ENTRY}` first and follow it; it lists the companion files to read for the work at hand. "
             f"When asked to change these instructions, edit the files in `{path}` and follow that folder's own rules about committing.\n"
+            f"In an Agents session (when `$GITKITTIE_FOCUS` is set), run `\"$GITKITTIE_FOCUS\" \"<what you start on, max 80 characters>\"` "
+            f"whenever you start a new piece of work, so the sidebar shows it.\n"
             f"{BLOCK_END}\n")
 
 
