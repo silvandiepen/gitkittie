@@ -4672,7 +4672,8 @@ private struct SessionPane: View {
                 EmptyView()
             } else if historyDrag == nil {
                 MobileTerminalControls(input: mobileInput, canType: connection.youControl || canTakeInputOnTyping,
-                                       hasDraft: !draft.wrappedValue.isEmpty) {
+                                       hasDraft: !draft.wrappedValue.isEmpty,
+                                       addImage: acceptsImage ? { showingImages = true } : nil) {
                     showingComposer = true
                 }
             } else {

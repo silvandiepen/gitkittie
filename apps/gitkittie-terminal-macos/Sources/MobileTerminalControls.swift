@@ -125,30 +125,36 @@ struct MobileTerminalControls: View {
     let input: MobileTerminalInput
     let canType: Bool
     let hasDraft: Bool
+    /// Opens the image picker; nil when this session cannot take an image now (no control, an upload running).
+    var addImage: (() -> Void)? = nil
     let compose: () -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 8) {
             Button(action: compose) {
-                Label(hasDraft ? "Draft" : "Compose", systemImage: "square.and.pencil")
+                Label(hasDraft ? "Draft" : "Compose", systemImage: hasDraft ? "doc.text" : "square.and.pencil")
                     .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: 44)
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .frame(height: MobileBarButtonStyle.height)
             }
-            .buttonStyle(.plain)
-            .tint(.cyan)
+            .buttonStyle(MobileBarButtonStyle(prominent: true))
             .accessibilityIdentifier("terminal-compose")
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
+            if let addImage {
+                key("Add Image", icon: "photo.badge.plus", action: addImage)
+                    .accessibilityIdentifier("terminal-add-image")
+            }
             if canType { directKeys }
         }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 44)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .background(MobileTerminalTheme.surface)
         .overlay(alignment: .top) { Rectangle().fill(MobileTerminalTheme.line).frame(height: 1) }
     }
 
     private var directKeys: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 6) {
             key("Escape", icon: "escape") { input.send("\u{1b}") }
             key(input.keyboardVisible ? "Hide Keyboard" : "Show Keyboard",
                 icon: input.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard", action: input.toggleKeyboard)
@@ -158,10 +164,54 @@ struct MobileTerminalControls: View {
 
     private func key(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon).frame(width: 44, height: 44)
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: MobileBarButtonStyle.width, height: MobileBarButtonStyle.height)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MobileBarButtonStyle())
         .accessibilityLabel(title)
+    }
+}
+
+/// The look of a button in the bar under the terminal: a raised rounded key in the accent colour that sinks and
+/// brightens while pressed and gives a light tap. `prominent` is the filled one (Compose). The touch area stays
+/// 44 points high, as the bar's buttons are used with a thumb.
+struct MobileBarButtonStyle: ButtonStyle {
+    static let width: CGFloat = 44
+    static let height: CGFloat = 38
+    var prominent = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        MobileBarKey(pressed: configuration.isPressed, prominent: prominent) { configuration.label }
+            .sensoryFeedback(.impact(weight: .light), trigger: configuration.isPressed) { _, pressed in pressed }
+    }
+}
+
+/// The key surface shared by the bar's buttons and the palette trigger, which is a gesture, not a Button.
+struct MobileBarKey<Content: View>: View {
+    var pressed = false
+    var prominent = false
+    var active = false
+    @ViewBuilder let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        content
+            .foregroundStyle(prominent ? MobileTerminalTheme.background : MobileTerminalTheme.accent)
+            .background {
+                shape.fill(fill)
+                    .overlay { shape.strokeBorder(Color.white.opacity(prominent ? 0 : 0.08), lineWidth: 0.5) }
+            }
+            .contentShape(shape.inset(by: -3))
+            .scaleEffect(pressed && !reduceMotion ? 0.94 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
+    }
+
+    private var fill: Color {
+        if prominent { return MobileTerminalTheme.accent.opacity(pressed ? 0.75 : 1) }
+        if active || pressed { return MobileTerminalTheme.accent.opacity(0.22) }
+        return Color.white.opacity(0.07)
     }
 }
 
@@ -249,9 +299,11 @@ struct MobileKeyPaletteButton: View {
     }
 
     private var trigger: some View {
-        Image(systemName: visible ? "keyboard.fill" : "ellipsis")
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
+        MobileBarKey(pressed: touch != nil, active: visible) {
+            Image(systemName: visible ? "keyboard.fill" : "control")
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: MobileBarButtonStyle.width, height: MobileBarButtonStyle.height)
+        }
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space))
                 .onChanged(changed).onEnded(ended))
             .accessibilityElement(children: .ignore)
