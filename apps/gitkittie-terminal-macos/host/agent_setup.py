@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -13,10 +12,11 @@ from pathlib import Path
 from aiohttp import web
 
 import agent_launch
+import claude_usage
 import report_codex_activity
 
 CACHE_SECONDS = 30
-ACTIONS = ("hooks", "instructions")
+ACTIONS = ("hooks", "instructions", "usage", "usage-remove")
 HOOK_MARKERS = ("agent-activity", "report_codex_activity")
 INSTRUCTIONS_ENTRY = "AGENTS.md"
 BLOCK_START = "<!-- gitkittie-terminal:global-instructions -->"
@@ -56,7 +56,16 @@ def hooks_installed(tool, folder, home):
     hooks = agent_launch.read_object(folder / "settings.json").get("hooks")
     if not isinstance(hooks, dict):
         return False
-    return all(has_our_command(hooks.get(event)) for event in report_codex_activity.AGENT_EVENTS["claude"])
+    optional = report_codex_activity.OPTIONAL_EVENTS["claude"]
+    return all(has_our_command(hooks.get(event)) for event in report_codex_activity.AGENT_EVENTS["claude"]
+               if event not in optional)
+
+
+def usage_installed(tool, folder):
+    """True when the account's status line records its limits for Terminal; None for agents without one."""
+    if tool != "claude":
+        return None
+    return claude_usage.is_ours(agent_launch.read_object(folder / "settings.json").get("statusLine"))
 
 
 def user_files(tool, folder, home):
@@ -115,7 +124,9 @@ def annotate(agents, home, instructions):
             folder = folders.get(account["id"])
             accounts.append({**account,
                              "hooks": hooks_installed(agent["id"], folder, home) if folder else None,
-                             "instructions": instructions_linked(agent["id"], folder, home, instructions) if folder else None})
+                             "instructions": instructions_linked(agent["id"], folder, home, instructions)
+                             if folder and agent_launch.AGENTS[agent["id"]].capabilities.instructions else None,
+                             "usage": usage_installed(agent["id"], folder) if folder else None})
         result.append({**agent, "accounts": accounts})
     return result
 
@@ -147,7 +158,8 @@ def merge_hooks(settings, tmux, entry_point=None):
     return {**settings, "hooks": merged} if changed else None
 
 
-def install_hooks(folder, tmux, entry_point=None):
+def read_settings(folder):
+    """The account's settings.json as an object and its file mode; ({}, 0o600) when it does not exist."""
     path = folder / "settings.json"
     refuse_link(path)
     settings, mode = {}, 0o600
@@ -161,19 +173,56 @@ def install_hooks(folder, tmux, entry_point=None):
             settings = None
         if not isinstance(settings, dict):
             raise web.HTTPConflict(text="settings.json is not a JSON object. Fix or remove it first.")
+    return settings, mode
+
+
+def write_settings(folder, settings, mode):
+    claude_usage.write_atomically(folder / "settings.json", json.dumps(settings, indent=2, ensure_ascii=False) + "\n", mode)
+
+
+def install_hooks(folder, tmux, entry_point=None):
+    settings, mode = read_settings(folder)
     merged = merge_hooks(settings, tmux, entry_point)
-    if merged is None:
+    if merged is not None:
+        write_settings(folder, merged, mode)
+
+
+def usage_entry_point():
+    """The command words that run this host's own status line recorder."""
+    if getattr(sys, "_MEIPASS", None):
+        return [sys.executable, "claude-statusline"]
+    return [sys.executable, str(Path(claude_usage.__file__).resolve())]
+
+
+def install_usage(folder, entry_point=None):
+    """Point the account's status line at the usage recorder, keeping any status line it already had."""
+    settings, mode = read_settings(folder)
+    current = settings.get("statusLine")
+    if claude_usage.is_ours(current):
         return
-    descriptor, name = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=folder)
-    try:
-        with os.fdopen(descriptor, "w") as temporary:
-            json.dump(merged, temporary, indent=2, ensure_ascii=False)
-            temporary.write("\n")
-        os.chmod(name, mode)
-        os.replace(name, path)
-    except BaseException:
-        Path(name).unlink(missing_ok=True)
-        raise
+    state = claude_usage.state_folder(folder)
+    if current is not None:
+        if not isinstance(current, dict) or current.get("type") != "command" or not isinstance(current.get("command"), str):
+            raise web.HTTPConflict(text="The status line in settings.json has an unexpected shape. Edit it by hand.")
+        # Keep the original first: if the settings write fails, nothing is lost.
+        claude_usage.write_atomically(state / claude_usage.ORIGINAL_NAME, json.dumps(current, indent=2) + "\n")
+    wanted = {"type": "command", "command": claude_usage.statusline_command(entry_point or usage_entry_point(), folder)}
+    if isinstance(current, dict):
+        wanted.update({key: value for key, value in current.items() if key not in ("type", "command")})
+    write_settings(folder, {**settings, "statusLine": wanted}, mode)
+
+
+def remove_usage(folder):
+    """Give the account its own status line back, or none when it had none."""
+    settings, mode = read_settings(folder)
+    if not claude_usage.is_ours(settings.get("statusLine")):
+        return
+    original = claude_usage.original_status_line(folder)
+    restored = {key: value for key, value in settings.items() if key != "statusLine"}
+    if original is not None:
+        restored["statusLine"] = original
+    write_settings(folder, restored, mode)
+    (claude_usage.state_folder(folder) / claude_usage.ORIGINAL_NAME).unlink(missing_ok=True)
 
 
 def instructions_block(instructions, home):
@@ -181,6 +230,8 @@ def instructions_block(instructions, home):
     return (f"{BLOCK_START}\n## Global instructions\n"
             f"Read `{path}/{INSTRUCTIONS_ENTRY}` first and follow it; it lists the companion files to read for the work at hand. "
             f"When asked to change these instructions, edit the files in `{path}` and follow that folder's own rules about committing.\n"
+            f"In an Agents session (when `$GITKITTIE_FOCUS` is set), run `\"$GITKITTIE_FOCUS\" \"<what you start on, max 80 characters>\"` "
+            f"whenever you start a new piece of work, so the sidebar shows it.\n"
             f"{BLOCK_END}\n")
 
 
@@ -234,8 +285,10 @@ class AgentSetup:
             raise web.HTTPBadRequest(text="That account is unavailable on this host.")
         if action not in ACTIONS:
             raise web.HTTPBadRequest(text="Choose hooks or instructions.")
-        if action == "hooks" and tool != "claude":
-            raise web.HTTPBadRequest(text="Hooks for this agent are not supported yet.")
+        if action == "instructions" and not agent_launch.AGENTS[tool].capabilities.instructions:
+            raise web.HTTPBadRequest(text="That setup for this agent is not supported yet.")
+        if action != "instructions" and tool != "claude":
+            raise web.HTTPBadRequest(text="That setup for this agent is not supported yet.")
         folder = home / account
         try:
             with self.lock:
@@ -243,6 +296,10 @@ class AgentSetup:
                     if not Path(tmux).is_absolute():
                         tmux = shutil.which(tmux, path=search_path) or tmux
                     install_hooks(folder, tmux)
+                elif action == "usage":
+                    install_usage(folder)
+                elif action == "usage-remove":
+                    remove_usage(folder)
                 else:
                     install_instructions(tool, folder, home, self.folder(home))
         except OSError as error:

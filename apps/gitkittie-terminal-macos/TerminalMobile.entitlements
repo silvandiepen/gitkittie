@@ -6,5 +6,9 @@
 	<array>
 		<string>group.app.hakobs.gitkittie.terminal</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)app.hakobs.gitkittie.shared</string>
+	</array>
 </dict>
 </plist>

@@ -1,4 +1,4 @@
-# GitKittie Terminal development
+# Agents development
 
 ## Server Mode on Mac
 
@@ -52,11 +52,11 @@ When you create a shell in the app, it opens with input ready if the host grants
 
 Tap a web link on iPhone or iPad, or hold Command and click it on Mac, to open it on your current device. Click or tap menu items in terminal programs that handle mouse clicks. The terminal sends those clicks only while you have input.
 
-Choose **Session Actions → Add Image** to paste an image or choose an image file. iPhone and iPad also offer the photo library. Drag an image onto the terminal on Mac or iPad. While you have input, Terminal transfers the image to private temporary storage on the connected host and inserts a quoted path at the cursor. The remote CLI can use that path as a file reference. The host removes these images when its listener stops.
+Choose **Session Actions → Add Image** to paste an image or choose an image file. iPhone and iPad also offer the photo library. Drag an image onto the terminal on Mac or iPad. While you have input, Agents transfers the image to private temporary storage on the connected host and inserts a quoted path at the cursor. The remote CLI can use that path as a file reference. The host removes these images when its listener stops.
 
 On iPhone and iPad, **Compose** opens a native editor for commands, prompts and sign-in replies. **Insert** puts the draft at the terminal cursor. **Send** also presses Return. Drafts stay in memory when you switch sessions or lose the connection. The keyboard button gives you live keystrokes and shortcuts for full-screen tools.
 
-Choose **Add → Sign In to a Tool**, then select a host and an installed tool. Terminal starts a private session for Claude Code, Codex or GitHub CLI. Open the displayed sign-in page on your current device. Copy the terminal's device code for Codex or GitHub CLI, or paste the browser's response into the terminal for Claude Code. The CLI saves its own credentials on the host. Once sign-in finishes, press Return to close the sign-in session.
+Choose **Add → Sign In to a Tool**, then select a host and an installed tool. Agents starts a private session for Claude Code, Codex or GitHub CLI. Open the displayed sign-in page on your current device. Copy the terminal's device code for Codex or GitHub CLI, or paste the browser's response into the terminal for Claude Code. The CLI saves its own credentials on the host. Once sign-in finishes, press Return to close the sign-in session.
 
 When a host has six or more sessions and at least one belongs to a project, the sidebar offers **Group by Project**. Select a project heading to collapse or expand its sessions. Sessions without a project remain directly under their host. Choose **Show Flat List** to turn grouping off.
 
@@ -66,11 +66,11 @@ A standard remote pairing grants viewing and input. On the host Mac, open **Serv
 
 ## Pair a device without typing an address
 
-**Add Host** lists nearby GitKittie Terminal servers. Select a nearby Mac and use **Request Pairing** to connect with its owner's approval. For a VPS outside the local network, choose **Add Host → Use a Pairing Invite**. Paste a one-time invite issued by the VPS administrator and choose **Pair**. The invite carries the private HTTPS address, uses the name advertised by the host, and expires after ten minutes. For a Tailscale HTTPS address, the client must be connected to the same Tailnet.
+**Add Host** lists nearby Agents servers. Select a nearby Mac and use **Request Pairing** to connect with its owner's approval. For a VPS outside the local network, choose **Add Host → Use a Pairing Invite**. Paste a one-time invite issued by the VPS administrator and choose **Pair**. The invite carries the private HTTPS address, uses the name advertised by the host, and expires after ten minutes. For a Tailscale HTTPS address, the client must be connected to the same Tailnet.
 
-If one Mac shows different sessions on two clients, compare the paired host with the name shown in Server Mode. A Mac can run several independent Terminal listeners, each with its own address and port. In Add Host, choose the entry advertised by Server Mode. Compare the live sessions before removing an older pairing.
+If one Mac shows different sessions on two clients, compare the paired host with the name shown in Server Mode. A Mac can run several independent Agents listeners, each with its own address and port. In Add Host, choose the entry advertised by Server Mode. Compare the live sessions before removing an older pairing.
 
-If a Mac reports that it cannot access a saved host token after an app update, choose **Allow Keychain Access** below that host and approve access in macOS. Terminal can then retry using the saved pairing.
+If a Mac reports that it cannot access a saved host token after an app update, choose **Allow Keychain Access** below that host and approve access in macOS. Agents can then retry using the saved pairing.
 
 The headless service can use an existing private HTTPS reverse proxy or serve TLS directly. For direct TLS, set `--bind-address` to the LAN interface address and provide `--tls-certificate` and `--tls-key`. When you create the invite, pass the same certificate to pin it on the client.
 
@@ -129,11 +129,11 @@ For a device with restart permission, **Session Actions → Restart Pane** shows
 
 ## iPhone prompts and screenshots
 
-In a live session, **Compose → Enhance Prompt** can clarify the draft or turn it into a plan with completion checks. Use your own OpenAI API key, which Terminal keeps in the device’s Keychain. **Generate with OpenAI** sends the draft text to OpenAI. **Use Draft** copies the suggestion into the editor for review. Sending it to the terminal is a separate action. Enhance Prompt is unavailable in tool sign-in sessions.
+In a live session, **Compose → Enhance Prompt** can clarify the draft or turn it into a plan with completion checks. Use your own OpenAI API key, which Agents keeps in the device’s Keychain. **Generate with OpenAI** sends the draft text to OpenAI. **Use Draft** copies the suggestion into the editor for review. Sending it to the terminal is a separate action. Enhance Prompt is unavailable in tool sign-in sessions.
 
-To share a screenshot, choose **Terminal** in the iOS share sheet while viewing an image and pick a session. Terminal queues the image on the phone, then uploads it and inserts its path at the cursor when you open that session and have input. It leaves Return to you.
+To share a screenshot, choose **Agents** in the iOS share sheet while viewing an image and pick a session. Agents queues the image on the phone, then uploads it and inserts its path at the cursor when you open that session and have input. It leaves Return to you.
 
-Both the iOS app and the share extension need provisioning profiles with the `group.app.hakobs.gitkittie.terminal` App Group. The shared container holds the session picker’s metadata and queued images. Paired host credentials remain in Terminal’s Keychain.
+Both the iOS app and the share extension need provisioning profiles with the `group.app.hakobs.gitkittie.terminal` App Group. The shared container holds the session picker’s metadata and queued images. Paired host credentials remain in Agents’s Keychain.
 
 ## Sidebar order, shared names and text size
 
@@ -159,7 +159,7 @@ tmux set-option -p -t "$TMUX_PANE" @gitkittie_agent_state "$(date +%s):waiting-f
 tmux set-option -p -t "$TMUX_PANE" @gitkittie_agent_state "$(date +%s):running:claude:2:1"
 ```
 
-Terminal identifies known agent executables in the active tmux pane. An empty status marker means Terminal recognized the agent and has no lifecycle report. A fresh report can also supply an identity, activity (including `done`), and subagent counts. For ordinary iTerm2 panes, use the iTerm2 Python API to set the session variable `user.gitKittieAgentState` to the same Unix timestamp and state string. Refresh the timestamp at least once a minute while the state is current. Reports expire after two minutes. On exit, unset the tmux option with `tmux set-option -pu -t "$TMUX_PANE" @gitkittie_agent_state` or set the iTerm2 variable to an empty string.
+Agents identifies known agent executables in the active tmux pane. An empty status marker means Agents recognized the agent and has no lifecycle report. A fresh report can also supply an identity, activity (including `done`), and subagent counts. For ordinary iTerm2 panes, use the iTerm2 Python API to set the session variable `user.gitKittieAgentState` to the same Unix timestamp and state string. Refresh the timestamp at least once a minute while the state is current. Reports expire after two minutes. On exit, unset the tmux option with `tmux set-option -pu -t "$TMUX_PANE" @gitkittie_agent_state` or set the iTerm2 variable to an empty string.
 
 To show individual subagents, use a JSON report in the same option or variable. The report has a Unix `timestamp`, an `agent` identifier such as `codex`, a parent `state` and a `subagents` array. Each subagent has an `id`, `name` and `state`. Subagents can also report `queued`, `failed` or `cancelled`. Keep the report current and include display labels and states only. Open **Session Actions → Subagents** to inspect the roster.
 

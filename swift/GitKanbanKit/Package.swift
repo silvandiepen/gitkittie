@@ -35,6 +35,7 @@ let package = Package(
             name: "GitKanbanKit",
             dependencies: [
                 "GitKittieKit",
+                .product(name: "GitKittieNetworkKeys", package: "GitKittieKit"),
                 "TasksAgentTools",
                 .product(name: "GitPontCore", package: "git-pont"),
                 .product(name: "GitPontKeychain", package: "git-pont"),

@@ -36,7 +36,7 @@ import Observation
             let result = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "GitKittie Terminal working agents" as CFString,
+                "Agents working" as CFString,
                 &id
             )
             if result == kIOReturnSuccess {

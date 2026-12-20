@@ -26,7 +26,7 @@ enum TerminalScreenshotInbox {
         var errorDescription: String? {
             switch self {
             case .unavailable: "Screenshot sharing storage is unavailable."
-            case .full: "Open Terminal and finish sending the queued screenshots before adding another."
+            case .full: "Open Agents and finish sending the queued screenshots before adding another."
             case .imageTooLarge: "Choose an image that fits within 8 MB."
             }
         }
