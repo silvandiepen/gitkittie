@@ -74,47 +74,49 @@ struct TerminalHostAppearanceView: View {
 
     private var form: some View {
         Form {
-            Section {
-                TextField("Display name", text: $title, prompt: Text(host.name))
-                    .accessibilityIdentifier("terminal-host-display-name")
-            }
-            if let issue { Text(issue).foregroundStyle(.orange) }
-            Section("Color") {
-                HStack(spacing: 8) {
-                    ForEach(TerminalHostColor.allCases) { choice in
-                        Button {
-                            color = choice
-                        } label: {
-                            Image(systemName: color == choice ? "checkmark.circle.fill" : "circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(choice.color)
-                                .frame(minWidth: 31, minHeight: 36)
-                                .contentShape(Rectangle())
+            Group {
+                Section {
+                    TextField("Display name", text: $title, prompt: Text(host.name))
+                        .accessibilityIdentifier("terminal-host-display-name")
+                }
+                if let issue { Text(issue).foregroundStyle(.orange) }
+                Section("Color") {
+                    HStack(spacing: 8) {
+                        ForEach(TerminalHostColor.allCases) { choice in
+                            Button {
+                                color = choice
+                            } label: {
+                                Image(systemName: color == choice ? "checkmark.circle.fill" : "circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(choice.color)
+                                    .frame(minWidth: 31, minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(choice.rawValue.capitalized)
+                            .accessibilityAddTraits(color == choice ? .isSelected : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(choice.rawValue.capitalized)
-                        .accessibilityAddTraits(color == choice ? .isSelected : [])
                     }
                 }
-            }
-            Section("Icon") {
-                HStack(spacing: 8) {
-                    ForEach(TerminalHostIcon.allCases) { choice in
-                        Button {
-                            icon = choice
-                        } label: {
-                            Image(systemName: choice.rawValue)
-                                .font(.title3)
-                                .foregroundStyle(icon == choice ? color.color : .secondary)
-                                .frame(minWidth: 36, minHeight: 38)
-                                .contentShape(Rectangle())
+                Section("Icon") {
+                    HStack(spacing: 8) {
+                        ForEach(TerminalHostIcon.allCases) { choice in
+                            Button {
+                                icon = choice
+                            } label: {
+                                Image(systemName: choice.rawValue)
+                                    .font(.title3)
+                                    .foregroundStyle(icon == choice ? color.color : .secondary)
+                                    .frame(minWidth: 36, minHeight: 38)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(choice.id == TerminalHostIcon.mini.id ? "Mac mini" : String(describing: choice).capitalized)
+                            .accessibilityAddTraits(icon == choice ? .isSelected : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(choice.id == TerminalHostIcon.mini.id ? "Mac mini" : String(describing: choice).capitalized)
-                        .accessibilityAddTraits(icon == choice ? .isSelected : [])
                     }
                 }
-            }
+            }.mobileTerminalRows()
         }
         .formStyle(.grouped)
     }

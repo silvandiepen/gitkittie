@@ -369,92 +369,94 @@ struct NewTerminalSession: View {
 
     private var fields: some View {
         Form {
-            if let recovery {
-                LabeledContent("Session", value: recovery.name)
-                if let destination { LabeledContent("Host", value: destination.host.name) }
-                if let project { LabeledContent("Location", value: project.name) }
-                Group {
-                    if recovery.resumes_codex == true {
-                        Text("Resume the saved Codex conversation in its original starting folder.")
-                    } else if recovery.interrupted_by_reboot == true {
-                        Text("The Mac restarted. Restore this session’s name and starting folder in a fresh shell.")
-                    } else {
-                        Text("The previous process ended. Start a fresh shell in this location.")
-                    }
-                }
-                .foregroundStyle(.secondary)
-            } else {
-                Picker("Host", selection: $selectedHost) {
-                    ForEach(destinations) { destination in
-                        Text(destination.host.name).tag(destination.id)
-                    }
-                }
-                if signIn {
-                    Picker("Tool", selection: $loginTool) {
-                        ForEach(destination?.loginTools ?? []) { tool in
-                            Text(tool.name).tag(Optional(tool))
+            Group {
+                if let recovery {
+                    LabeledContent("Session", value: recovery.name)
+                    if let destination { LabeledContent("Host", value: destination.host.name) }
+                    if let project { LabeledContent("Location", value: project.name) }
+                    Group {
+                        if recovery.resumes_codex == true {
+                            Text("Resume the saved Codex conversation in its original starting folder.")
+                        } else if recovery.interrupted_by_reboot == true {
+                            Text("The Mac restarted. Restore this session’s name and starting folder in a fresh shell.")
+                        } else {
+                            Text("The previous process ended. Start a fresh shell in this location.")
                         }
                     }
-                    Text("The tool saves your sign-in on this host so you can use it from any paired device.")
-                        .foregroundStyle(.secondary)
-                } else if (destination?.projects.count ?? 0) > 1 {
-                    Picker("Project", selection: $selectedProject) {
-                        ForEach(destination?.projects ?? []) { project in
-                            Text(project.name).tag(project.id)
+                    .foregroundStyle(.secondary)
+                } else {
+                    Picker("Host", selection: $selectedHost) {
+                        ForEach(destinations) { destination in
+                            Text(destination.host.name).tag(destination.id)
+                        }
+                    }
+                    if signIn {
+                        Picker("Tool", selection: $loginTool) {
+                            ForEach(destination?.loginTools ?? []) { tool in
+                                Text(tool.name).tag(Optional(tool))
+                            }
+                        }
+                        Text("The tool saves your sign-in on this host so you can use it from any paired device.")
+                            .foregroundStyle(.secondary)
+                    } else if (destination?.projects.count ?? 0) > 1 {
+                        Picker("Project", selection: $selectedProject) {
+                            ForEach(destination?.projects ?? []) { project in
+                                Text(project.name).tag(project.id)
+                            }
                         }
                     }
                 }
-            }
-            if !signIn {
-                Section("Starting Folder") {
-                    if destination?.folderBrowser == true && recovery == nil {
-                        folderSelector
-                    } else {
-                        Text(directory).textSelection(.enabled).font(.callout.monospaced())
-                    }
-                    if !recentFolders.isEmpty {
-                        Menu("Recent Folders", systemImage: "clock") {
-                            if let destination {
-                                ForEach(recentFolders, id: \.self) { folder in
-                                    Button(recentLabel(folder)) {
-                                        choose(project: folder.project, directory: folder.directory, on: destination.host)
+                if !signIn {
+                    Section("Starting Folder") {
+                        if destination?.folderBrowser == true && recovery == nil {
+                            folderSelector
+                        } else {
+                            Text(directory).textSelection(.enabled).font(.callout.monospaced())
+                        }
+                        if !recentFolders.isEmpty {
+                            Menu("Recent Folders", systemImage: "clock") {
+                                if let destination {
+                                    ForEach(recentFolders, id: \.self) { folder in
+                                        Button(recentLabel(folder)) {
+                                            choose(project: folder.project, directory: folder.directory, on: destination.host)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if plainSession, let agents = destination?.agents, !agents.isEmpty {
-                agentSection(agents)
-            }
-            if let destination, matchedFolder == folderSearch, !matches.isEmpty {
-                Section("Open an Existing Session") {
-                    ForEach(matches, id: \.session.stableIdentity) { match in
-                        Button {
-                            if let project { choose(project: project.id, directory: directory, on: destination.host) }
-                            openExisting(destination.host, match.session)
-                            dismiss()
-                        } label: {
-                            LabeledContent {
-                                Text(Date(timeIntervalSince1970: match.created_at), style: .relative)
+                if plainSession, let agents = destination?.agents, !agents.isEmpty {
+                    agentSection(agents)
+                }
+                if let destination, matchedFolder == folderSearch, !matches.isEmpty {
+                    Section("Open an Existing Session") {
+                        ForEach(matches, id: \.session.stableIdentity) { match in
+                            Button {
+                                if let project { choose(project: project.id, directory: directory, on: destination.host) }
+                                openExisting(destination.host, match.session)
+                                dismiss()
                             } label: {
-                                Label(match.session.name, systemImage: "terminal")
+                                LabeledContent {
+                                    Text(Date(timeIntervalSince1970: match.created_at), style: .relative)
+                                } label: {
+                                    Label(match.session.name, systemImage: "terminal")
+                                }
                             }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-            }
-            if recovery == nil && !signIn {
-                Section("Session") {
-                    TextField("Name", text: $name, prompt: Text(project?.defaultSessionName ?? "Shell"))
-                        .accessibilityIdentifier("new-session-name")
-                        .onSubmit(start)
+                if recovery == nil && !signIn {
+                    Section("Session") {
+                        TextField("Name", text: $name, prompt: Text(project?.defaultSessionName ?? "Shell"))
+                            .accessibilityIdentifier("new-session-name")
+                            .onSubmit(start)
+                    }
                 }
-            }
-            if working { ProgressView(signIn ? "Starting sign-in…" : "Starting shell…") }
-            if let issue { Text(issue).foregroundStyle(.orange) }
+                if working { ProgressView(signIn ? "Starting sign-in…" : "Starting shell…") }
+                if let issue { Text(issue).foregroundStyle(.orange) }
+            }.mobileTerminalRows()
         }
         .formStyle(.grouped)
         .disabled(working)
@@ -685,23 +687,25 @@ private struct TerminalFolderPicker: View {
                         ContentUnavailableView("No Subfolders", systemImage: "folder")
                     } else {
                         List {
-                            ForEach(listing.folders, id: \.self) { name in
-                                Button {
-                                    path = (listing.path as NSString).appendingPathComponent(name)
-                                } label: {
-                                    HStack {
-                                        Label(name, systemImage: "folder")
-                                        Spacer()
-                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                            Group {
+                                ForEach(listing.folders, id: \.self) { name in
+                                    Button {
+                                        path = (listing.path as NSString).appendingPathComponent(name)
+                                    } label: {
+                                        HStack {
+                                            Label(name, systemImage: "folder")
+                                            Spacer()
+                                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        .contentShape(Rectangle())
                                     }
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
-                            }
-                            if listing.truncated {
-                                Text("Showing the first 500 folders. You can enter a path directly in New Session.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
+                                if listing.truncated {
+                                    Text("Showing the first 500 folders. You can enter a path directly in New Session.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }.mobileTerminalRows()
                         }
                     }
                 }

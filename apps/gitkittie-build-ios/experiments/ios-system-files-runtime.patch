@@ -1,0 +1,59 @@
+--- a/file_cmds/rm/rm.c
++++ b/file_cmds/rm/rm.c
+@@ -425,7 +425,7 @@
+ 	struct stat *sbp;
+ {
+ 	struct stat sb;
+-	struct statfs fsb;
++	struct stat opened;
+ 	off_t len;
+ 	int bsize, fd, wlen;
+ 	char *buf = NULL;
+@@ -439,9 +439,9 @@
+ 		return;
+ 	if ((fd = open(file, O_WRONLY, 0)) == -1)
+ 		goto err;
+-	if (fstatfs(fd, &fsb) == -1)
++	if (fstat(fd, &opened) == -1)
+ 		goto err;
+-	bsize = MAX(fsb.f_iosize, 1024);
++	bsize = MAX(opened.st_blksize, 1024);
+     if ((buf = malloc(bsize)) == NULL) {
+ 		err(1, "malloc");
+     }
+--- a/file_cmds/gzip/gzip.c
++++ b/file_cmds/gzip/gzip.c
+@@ -66,7 +66,7 @@
+ #include <time.h>
+ 
+ #ifdef __APPLE__
+-#include <sys/attr.h>
++#include <sys/xattr.h>
+ #include <copyfile.h>
+ // #include <get_compat.h>
+ #define COMPAT_MODE(func, mode) 1
+@@ -1271,19 +1271,11 @@
+ static void
+ clear_type_and_creator(int fd)
+ {
+-	struct attrlist alist;
+-	struct {
+-		u_int32_t length;
+-		char info[32];
+-	} abuf;
+-
+-	memset(&alist, 0, sizeof(alist));
+-	alist.bitmapcount = ATTR_BIT_MAP_COUNT;
+-	alist.commonattr = ATTR_CMN_FNDRINFO;
+-
+-	if (!fgetattrlist(fd, &alist, &abuf, sizeof(abuf), 0) && abuf.length == sizeof(abuf)) {
+-		memset(abuf.info, 0, 8);
+-		fsetattrlist(fd, &alist, abuf.info, sizeof(abuf.info), 0);
++	char info[32];
++
++	if (fgetxattr(fd, "com.apple.FinderInfo", info, sizeof(info), 0, 0) == sizeof(info)) {
++		memset(info, 0, 8);
++		fsetxattr(fd, "com.apple.FinderInfo", info, sizeof(info), 0, 0);
+ 	}
+ }
+ #endif /* __APPLE__ */

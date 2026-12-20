@@ -126,14 +126,16 @@ struct AgentSetupView: View {
     var body: some View {
         TerminalSheet(title: "Agent Setup") {
             List {
-                instructionsSection
-                ForEach(shown) { agent in
-                    Section(agent.name) {
-                        ForEach(agent.accounts) { account in accountRows(agent, account) }
+                Group {
+                    instructionsSection
+                    ForEach(shown) { agent in
+                        Section(agent.name) {
+                            ForEach(agent.accounts) { account in accountRows(agent, account) }
+                        }
                     }
-                }
-                if let busy { Section { ProgressView(busy) } }
-                if let issue { Section { Text(issue).foregroundStyle(.orange) } }
+                    if let busy { Section { ProgressView(busy) } }
+                    if let issue { Section { Text(issue).foregroundStyle(.orange) } }
+                }.mobileTerminalRows()
             }
         } secondary: {
         } primary: {

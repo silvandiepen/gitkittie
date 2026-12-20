@@ -113,3 +113,11 @@ While the Mac app is running with a window open, each inventory refresh of a pai
 Terminal uses the GitKittie family’s white glyph and offset shadow on a deeper purple tile. The macOS and iOS Debug configurations use a DEV ribbon styled after Tasks. Both Release configurations use the plain icon.
 
 Terminal starts and resumes managed Codex sessions in inline mode so tmux can keep normal scrollback. Codex chat pages use a larger scan budget for tool-heavy journals. Opening a Codex conversation can load up to two earlier pages when the newest page contains little conversational text. The host signals when a forward scan stopped early so the client can continue across ranges with no displayable records.
+
+## Native Claude Code on iOS
+
+Keep Claude Code on paired hosts while evaluating native Codex separately. The current published Claude Code binaries have no documented iOS target, and the historical L Shell embedding does not establish a distribution path for Terminal. [Feasibility and distribution review](NativeClaudeFeasibility.md)
+
+## Mobile form surfaces
+
+Apply `MobileTerminalTheme.surface` to the rows inside mobile Forms and Lists while retaining the existing navy container background. The same shared forms use their existing macOS row appearance. The iPhone client sources passed a full iPhone SDK type check after the surface change; physical-device visual inspection remains outstanding.

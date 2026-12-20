@@ -50,6 +50,13 @@ final class ThemeTests: XCTestCase {
         XCTAssertGreaterThan(contrast(text, 0x2C2C2E), contrast(Theme.Swatch.accentText.hex(for: dark), 0x2C2C2E))
     }
 
+    func testAccentTextReadsOnEveryStandardLightSurface() {
+        let text = Theme.Swatch.accentText.hex(for: light)
+        for surface in Theme.Swatch.surfaces {
+            XCTAssertGreaterThanOrEqual(contrast(text, surface.hex(for: light)), 4.5)
+        }
+    }
+
     func testAccentsAreTextOnLightSurfacesAtHighContrast() {
         for swatch in [Theme.Swatch.accent, .accentText] {
             for surface in Theme.Swatch.surfaces {
