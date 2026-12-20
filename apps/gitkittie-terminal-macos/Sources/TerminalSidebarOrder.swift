@@ -74,6 +74,22 @@ enum TerminalSidebarView: String, CaseIterable, Identifiable {
     }
 }
 
+/// The menu behind a session's name in its header: a short list of the agents worked with most recently, and the way
+/// to every session (the command palette, which searches them all).
+struct TerminalSwitcher {
+    static let limit = 5
+    let choices: [TerminalSwitchChoice]
+    let showAll: () -> Void
+}
+
+struct TerminalSwitchChoice: Identifiable {
+    let id: String
+    let name: String
+    /// The device (when there are several) and what the agent is working on.
+    let detail: String?
+    let open: () -> Void
+}
+
 /// A named folder of sessions under a host in the sidebar.
 struct TerminalSidebarFolder: Codable, Identifiable, Hashable {
     var id = UUID()

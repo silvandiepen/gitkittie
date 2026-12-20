@@ -714,6 +714,22 @@ struct TerminalBrowser: View {
         return SessionTarget(host: host, session: current ?? reference.session)
     }
 
+    /// The header's switcher: the agent sessions with the most recent activity, on every device, besides the open one.
+    private func switchChoices(besides current: SessionSelection) -> [TerminalSwitchChoice] {
+        let entries = hosts.flatMap { host -> [(TerminalHost, TerminalSession)] in
+            guard let state = states[host.id] else { return [] }
+            return state.sessions.filter { $0.agent_name != nil && !$0.isLogin && state.canOpen($0)
+                && SessionSelection(hostID: host.id, session: $0) != current }.map { (host, $0) }
+        }
+        return entries.sorted { ($0.1.last_used_at ?? 0) > ($1.1.last_used_at ?? 0) }
+            .prefix(TerminalSwitcher.limit).map { host, session in
+                let detail = [hosts.count > 1 ? host.name : nil, session.workingOn].compactMap { $0 }
+                return TerminalSwitchChoice(id: "\(host.id.uuidString)\u{1F}\(session.stableIdentity.joined(separator: "\u{1F}"))",
+                                            name: session.name, detail: detail.isEmpty ? nil : detail.joined(separator: " · "),
+                                            open: { select(session, on: host) })
+            }
+    }
+
     /// The sessions a flat view (Recent, A to Z, Favorites) lists, across every device.
     private var flatEntries: [(host: TerminalHost, session: TerminalSession)] {
         TerminalSidebarView.entries(sidebarView, hosts: hosts,
@@ -1014,7 +1030,8 @@ struct TerminalBrowser: View {
                             Task { await refresh([host]) }
                         } : nil,
                         problemAction: { action in handleProblemAction(action, on: host, session: target, state: state) },
-                        canWake: host.wakeRelayURL != nil && !host.isLocal)
+                        canWake: host.wakeRelayURL != nil && !host.isLocal,
+                        switcher: TerminalSwitcher(choices: switchChoices(besides: selection), showAll: togglePalette))
                 .id(selection)
                 #if os(iOS)
                 .environment(\.terminalDraft, Binding(
@@ -4018,6 +4035,8 @@ private struct SessionPane: View {
     /// Lets the workspace do what a problem card offers that the pane cannot: wake, host settings, restore, start new, pair.
     let problemAction: (TerminalProblemAction) -> Void
     let canWake: Bool
+    /// The menu behind the session's name in the header: the agents worked with most recently, and the full list.
+    let switcher: TerminalSwitcher
     @State private var diagnosis: TerminalProblem?
     @State private var showingChanges = false
     @StateObject private var pullRequest = TerminalPullRequestModel()
@@ -4746,6 +4765,9 @@ private struct SessionPane: View {
         .background(MobileTerminalTheme.background)
         #endif
         .navigationTitle(terminal.name)
+        #if os(macOS)
+        .toolbarTitleMenu { switcherItems }
+        #endif
         .toolbar { sessionToolbar }
         .alert("Send pasted text?", isPresented: Binding(
             get: { pendingPaste != nil },
@@ -4834,15 +4856,40 @@ private struct SessionPane: View {
         }
     }
 
+    @ViewBuilder private var switcherItems: some View {
+        Section("Recent Agents") {
+            ForEach(switcher.choices) { choice in
+                Button(action: choice.open) {
+                    Text(choice.name)
+                    if let detail = choice.detail { Text(detail) }
+                }
+                .accessibilityIdentifier("terminal-switch-\(choice.name)")
+            }
+        }
+        Button("Show All…", systemImage: "list.bullet", action: switcher.showAll)
+            .accessibilityIdentifier("terminal-switch-all")
+    }
+
     @ToolbarContentBuilder private var sessionToolbar: some ToolbarContent {
         #if os(iOS)
         ToolbarItem(placement: .principal) {
-            VStack(spacing: 1) {
-                Text(terminal.name).font(.headline).lineLimit(1)
-                Text("\(host.name) · \(inputStatus)")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Menu {
+                switcherItems
+            } label: {
+                VStack(spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(terminal.name).font(.headline).lineLimit(1)
+                        Image(systemName: "chevron.down.circle.fill")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    Text("\(host.name) · \(inputStatus)")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .foregroundStyle(.primary)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("Switch to another agent")
             }
-            .accessibilityElement(children: .combine)
             .accessibilityIdentifier("terminal-session-heading")
         }
         // The lock comes first so it never folds into the overflow. Changes, Preview and the agent mode
