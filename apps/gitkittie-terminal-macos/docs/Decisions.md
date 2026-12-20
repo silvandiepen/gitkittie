@@ -358,3 +358,21 @@ The sidebar shows one line under each agent session. The host resolves it, so ev
 ## One AI key store for GitKittie
 
 The Enhance Prompt OpenAI key lives in the GitKittie key store (`GitKittieNetworkKeys`), shared with Tasks and the other GitKittie apps through iCloud Keychain, not in an item private to Agents. The key sheet says "Shared with all GitKittie apps on your devices (iCloud Keychain)" or "This device only". The old item is copied over on first read and removed once the copy is verified. Agents iOS carries the shared keychain access group. Agents Mac does not: a Developer ID build without a provisioning profile is killed at launch with that entitlement, so on the Mac keys stay on this device until a Developer ID profile for the app exists. The full record and the signing findings are in the Tasks decision TASKS-50.
+
+## Session list views, shared favourites and the header switcher
+
+**Views.** The session list shows By Device (folders, shared order: unchanged), Recent (last tmux activity first, from the host's `last_used_at`), A to Z, or Favorites. The three flat views are one list across every device; with more than one device each row starts its second line with the device. Which view is shown is chosen per device (`terminal.sidebarView`), as collapsed state is.
+
+**Favourites are shared through each host**, in the sidebar layout every paired device already reads and writes (`favorites`: the sessions' `folderKey`s, so a restored session stays a favourite). There is no main server: a host's favourites are on that host. A client from before favourites writes the layout without the key, and the host then keeps the favourites it has. Against a host older than favourites, a device keeps its own. The Mac's own list from before moves to each host once that host's sessions are known; it named sessions by their identity of the moment, so only sessions listed then can be matched.
+
+**Header switcher.** The session's name in the header opens a menu of the five agent sessions with the most recent activity on any device, besides the open one, and Show All, which opens the command palette (it searches every session). "Recent" is the host's activity time, not when this device last opened the session: a busy agent counts as one being worked with.
+
+## Updates from GitKittie Shelf (iOS)
+
+Agents on iPhone and iPad offers its newest build from the shelf (app `gitkittie-terminal`, dev channel): a bar at the top of the session list when the shelf has a higher build number, and Update opens the shelf's signed install link, so iOS asks and replaces the app. The check runs when the app comes to the front, at most every 15 minutes; the install asks the shelf again first, as install links expire after an hour.
+
+**Agents signs in to the shelf as its own device**, with a login link pasted under + > Updates. Sharing the Shelf app's token was not possible: each app's Keychain items are its own unless both share a group, and Agents on the Mac cannot carry one (no provisioning profile). The token is kept in the Keychain on this device only and never shown.
+
+**The shelf client is a package** (`swift/GitKittieKit`, product `GitKittieShelf`), not code from the Shelf app: apps do not depend on each other. The Shelf app can move onto it.
+
+**Not yet on the Mac.** The shelf holds only iOS builds of Agents (dev-ship pushes those), and replacing the running Mac app also means stopping the host it carries. That is the next step: push the Mac build and swap it the way dev-ship's swap does.

@@ -90,6 +90,8 @@ targets:
         product: GitPontGitCLI
       - package: GitKittieKit
         product: GitKittieNetworkKeys
+      - package: GitKittieKit
+        product: GitKittieShelf
     settings:
       groups: [TerminalIcons]
       base:
@@ -128,6 +130,8 @@ targets:
         product: GitPontGitCLI
       - package: GitKittieKit
         product: GitKittieNetworkKeys
+      - package: GitKittieKit
+        product: GitKittieShelf
       - target: TerminalShare
     settings:
       groups: [TerminalIcons]

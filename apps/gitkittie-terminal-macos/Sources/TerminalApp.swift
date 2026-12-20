@@ -466,6 +466,10 @@ struct TerminalBrowser: View {
     @State private var problem: String?
     @State private var paletteRegistry = TerminalPaletteRegistry()
     @State private var showingPalette = false
+    #if os(iOS)
+    @State private var shelfUpdates = TerminalShelfUpdates()
+    @State private var showingShelf = false
+    #endif
     @State private var paletteRecents: [String] = []
     /// Runs once the iOS palette sheet has gone, so the sheet a command opens is not presented over it.
     @State private var afterPalette: (() -> Void)?
@@ -1127,6 +1131,9 @@ struct TerminalBrowser: View {
                     }
                     .onMove(perform: moveDevices)
                 } else {
+                    if shelfUpdates.available != nil {
+                        Section { TerminalShelfUpdateBar(updates: shelfUpdates) }
+                    }
                     Section { inboxEntry; reviewsEntry }
                     sessionSections
                 }
@@ -1202,6 +1209,7 @@ struct TerminalBrowser: View {
                             signInAction
                             newFolderAction
                             Button("Add Host", systemImage: "desktopcomputer") { adding = true }
+                            Button("Updates…", systemImage: "arrow.down.app") { showingShelf = true }
                         } label: {
                             Image(systemName: "plus")
                         }
@@ -1390,6 +1398,9 @@ struct TerminalBrowser: View {
             }
             newFolderAction
             Button("Add Host", systemImage: "desktopcomputer") { adding = true }
+            #if os(iOS)
+            Button("Updates…", systemImage: "arrow.down.app") { showingShelf = true }
+            #endif
             if states.values.contains(where: \.canGroupByProject) {
                 Button(groupByProject ? "Show Flat List" : "Group by Project",
                        systemImage: "folder") { groupByProject.toggle() }
@@ -1659,8 +1670,13 @@ struct TerminalBrowser: View {
         }
         #if os(iOS)
         .onChange(of: browserScenePhase) { _, phase in
-            if phase == .active { Task { await refresh(hosts) } }
+            if phase == .active {
+                Task { await refresh(hosts) }
+                Task { await shelfUpdates.check() }
+            }
         }
+        .task { await shelfUpdates.check() }
+        .sheet(isPresented: $showingShelf) { TerminalShelfSettings(updates: shelfUpdates) }
         #endif
     }
 

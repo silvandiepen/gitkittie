@@ -18,7 +18,9 @@ let package = Package(
         .library(name: "AppStoreUpdates", targets: ["AppStoreUpdates"]),
         // The one AI key store every GitKittie app shares (iCloud Keychain, GITKITTIE-226). Its own product
         // with no dependencies, so Agents links it without the git engine.
-        .library(name: "GitKittieNetworkKeys", targets: ["GitKittieNetworkKeys"])
+        .library(name: "GitKittieNetworkKeys", targets: ["GitKittieNetworkKeys"]),
+        // Updates from GitKittie Shelf: sign in with a login link, find this app's newest build. No dependencies.
+        .library(name: "GitKittieShelf", targets: ["GitKittieShelf"])
     ],
     dependencies: [
         .package(url: "https://github.com/jpsim/Yams.git", from: "5.1.0"),
@@ -38,6 +40,8 @@ let package = Package(
         .testTarget(name: "AppStoreUpdatesTests", dependencies: ["AppStoreUpdates"],
                     resources: [.copy("Fixtures")]),
         .target(name: "GitKittieNetworkKeys"),
-        .testTarget(name: "GitKittieNetworkKeysTests", dependencies: ["GitKittieNetworkKeys"])
+        .testTarget(name: "GitKittieNetworkKeysTests", dependencies: ["GitKittieNetworkKeys"]),
+        .target(name: "GitKittieShelf"),
+        .testTarget(name: "GitKittieShelfTests", dependencies: ["GitKittieShelf"])
     ]
 )
