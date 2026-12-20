@@ -9,7 +9,8 @@ Three sources, in this order:
 
 The agent's own line counts only while it is newer than the latest prompt: a new prompt clears it and the agent is
 expected to set a new one. A plan beats a prompt. Transcripts are read incrementally: the first look reads the last
-megabyte backwards, later looks read only the complete lines appended since.
+megabyte backwards (up to DEEP_SCAN when no prompt is in it yet), later looks read only the complete lines appended since.
+A compaction summary and text the harness sends in the person's place (`<task-notification>` and the like) are not prompts.
 
 This module also is the `gitkittie-focus` command (`python focus.py "text"`): the command itself needs only the standard
 library; `conversations` (the line readers) is imported when a transcript is read.
@@ -35,6 +36,11 @@ SHIM_NAME = "gitkittie-focus"
 ENV_NAME = "GITKITTIE_FOCUS"
 SEED_SCAN = 1024 * 1024
 MAX_FILES = 64
+# A long session can bury its latest prompt under megabytes of tool output; the first look goes further back for it.
+DEEP_SCAN = 32 * 1024 * 1024
+# Text the agent's harness sends in the person's place (a background task's notice, an answer form): `<tag>` first.
+HARNESS_WRAPPER = re.compile(r"\s*<[a-z][a-z0-9_-]*>")
+LOCATE_SECONDS = 15.0
 NO_PLAN = object()
 
 
@@ -84,16 +90,6 @@ def parse_report(raw):
     return text, float(at)
 
 
-def report_session(report):
-    """The conversation id a Codex hook report names, or None."""
-    try:
-        body = json.loads(report) if isinstance(report, str) and report.startswith("{") else None
-    except (ValueError, RecursionError):
-        return None
-    session = body.get("session") if isinstance(body, dict) else None
-    return session if isinstance(session, str) else None
-
-
 # Reading the agent's own plan and the person's prompts from a transcript
 
 def claude_plan(record):
@@ -139,9 +135,11 @@ def codex_plan(record):
 def prompt_of(agent, record, start):
     """(first line, time) of a prompt the person sent, or None. The harness's own wrappers are not prompts."""
     import conversations
+    if record.get("isCompactSummary"):
+        return None
     read = conversations.claude_messages if agent == "claude" else conversations.codex_messages
     for item in read(record, start):
-        if item["role"] == "user" and item["kind"] == "text":
+        if item["role"] == "user" and item["kind"] == "text" and not HARNESS_WRAPPER.match(item["text"]):
             if (text := first_line(item["text"])) is not None:
                 return text, stamp(record.get("timestamp"))
     return None
@@ -180,7 +178,7 @@ class TranscriptFocus:
     def __init__(self):
         self.lock = threading.Lock()
         self.files = {}
-        self.threads = {}
+        self.located = {}
 
     def read(self, path, agent):
         """{"plan": (text, time) | None, "prompt": (text, time) | None} for the transcript, or None when unreadable."""
@@ -206,7 +204,7 @@ class TranscriptFocus:
                     if found is None:
                         found = Found()
                         for start, body, _ in conversations.lines_backward(reader, top):
-                            if top - start >= SEED_SCAN or found.complete:
+                            if found.complete or top - start >= (SEED_SCAN if found.prompt is not None else DEEP_SCAN):
                                 break
                             self.fold(found, agent, body, start, newest_first=True)
                     else:
@@ -221,34 +219,29 @@ class TranscriptFocus:
                                 "found": found}
             return found.snapshot()
 
-    def transcript(self, agent, report, thread, home):
-        """The agent's transcript path as far as it can be found without a process search, or None.
-
-        Claude Code's hooks name their transcript in the pane's report. Codex's rollout is found by its conversation id.
-        """
+    def transcript(self, agent, report, thread, home, pane_pid="", terminal="", folder=None):
+        """The agent's transcript path, or None. Found as the chat finds it (`conversations.locate_transcript`): the hook
+        report when there is one, else the pane's own process. A process search costs tens of milliseconds and the
+        sidebar asks every few seconds, so each answer, a miss too, is kept for LOCATE_SECONDS."""
         import conversations
-        if agent == "claude":
-            path = conversations.transcript_from_report(report)
-            return conversations.accept(path, "claude", home) if path else None
-        if agent == "codex" and thread:
-            with self.lock:
-                known = self.threads.get(thread)
-            if known is not None and known.is_file():
-                return known
-            found = conversations.locate_codex(home, thread)
-            if found is not None:
-                with self.lock:
-                    if len(self.threads) >= MAX_FILES:
-                        self.threads.clear()
-                    self.threads[thread] = found
-            return found
-        return None
+        key = (agent, report, thread, str(pane_pid or ""), terminal, folder)
+        now = time.monotonic()
+        with self.lock:
+            hit = self.located.get(key)
+        if hit is not None and now - hit[1] < LOCATE_SECONDS and (hit[0] is None or hit[0].is_file()):
+            return hit[0]
+        found = conversations.locate_transcript(agent, home, report, thread, pane_pid, terminal, folder)
+        with self.lock:
+            if len(self.located) >= MAX_FILES:
+                self.located.clear()
+            self.located[key] = (found, now)
+        return found
 
-    def working_on(self, agent, report, thread, raw_focus, home):
+    def working_on(self, agent, report, thread, raw_focus, home, pane_pid="", terminal="", folder=None):
         """The session's `working_on`, `working_on_source` and `working_on_at` fields; empty when there is nothing to say."""
         found = None
         if agent in ("claude", "codex"):
-            path = self.transcript(agent, report, thread, home)
+            path = self.transcript(agent, report, thread, home, pane_pid, terminal, folder)
             found = self.read(str(path), agent) if path else None
         chosen = resolve(parse_report(raw_focus), found)
         if chosen is None:

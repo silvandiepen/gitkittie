@@ -483,10 +483,8 @@ class Tmux:
             working = {}
             if read_activity and ordinary_pane and activity.get("agent_name") in conversations.AGENTS:
                 thread = conversation[0] if conversation else None
-                if thread is None and activity.get("agent_name") == "codex":
-                    thread = focus.report_session(report)
                 working = await asyncio.to_thread(self.focus.working_on, activity["agent_name"], report, thread,
-                                                  focus_report, Path.home())
+                                                  focus_report, Path.home(), pane_pid, terminal, directory)
             found = quick_branch(directory) if directory and ordinary_pane else None
             branch = {"branch": found[0], "worktree": found[1]} if found else {}
             return Session(socket, identity, f"{pid}.{started}.{created}", label or backend_name,
@@ -1307,28 +1305,8 @@ class Host:
         return found
 
     def _locate_conversation_file(self, session, pane_pid, terminal, report, folder):
-        home = Path.home()
-        if session.agent_name == "claude":
-            process = conversations.claude_process(int(pane_pid), terminal) if pane_pid.isdecimal() else None
-            if process is not None and conversations.transcript_from_report(report) is None:
-                found = conversations.locate_claude_by_process(home, *process)
-                if found is not None:
-                    return found
-            return conversations.locate_claude(home, report, folder, process[1] if process else None)
         thread = session.codex_conversation[0] if session.codex_conversation else None
-        if thread is None and report.startswith("{"):
-            try:
-                body = json.loads(report)
-            except (ValueError, RecursionError):
-                body = None
-            if isinstance(body, dict) and body.get("agent") == "codex" and isinstance(body.get("session"), str):
-                thread = body["session"]
-        located = conversations.locate_codex(home, thread)
-        if located is None and pane_pid.isdecimal():
-            launch = conversations.codex_launch(int(pane_pid), terminal)
-            if launch is not None:
-                located = conversations.locate_codex_by_start(home, *launch)
-        return located
+        return conversations.locate_transcript(session.agent_name, Path.home(), report, thread, pane_pid, terminal, folder)
 
     async def list_panes(self, request):
         self.authorize_restart(request)

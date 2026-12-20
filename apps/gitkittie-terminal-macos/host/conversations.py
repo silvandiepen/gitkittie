@@ -362,6 +362,44 @@ def locate_codex_by_start(home, started, folder):
     return accept(best[1], "codex", home) if best else None
 
 
+def report_thread(report):
+    """The Codex conversation id a pane's hook report names, or None."""
+    if not isinstance(report, str) or not report.startswith("{"):
+        return None
+    try:
+        body = json.loads(report)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(body, dict) and body.get("agent") == "codex" and isinstance(body.get("session"), str):
+        return body["session"]
+    return None
+
+
+def locate_transcript(agent, home, report, thread, pane_pid, terminal, folder):
+    """The transcript of the agent running in a pane, found the best way the pane allows.
+
+    Claude: the hook report names it; without hooks, Claude Code's per-process file, then the newest file in the
+    folder's project started after the process. Codex: the conversation id, from tmux or the hook report; without
+    one, the rollout named after the moment the process started.
+    """
+    pane_pid = str(pane_pid or "")
+    if agent == "claude":
+        process = claude_process(int(pane_pid), terminal) if pane_pid.isdecimal() else None
+        if process is not None and transcript_from_report(report) is None:
+            found = locate_claude_by_process(home, *process)
+            if found is not None:
+                return found
+        return locate_claude(home, report, folder, process[1] if process else None)
+    if agent != "codex":
+        return None
+    located = locate_codex(home, thread or report_thread(report))
+    if located is None and pane_pid.isdecimal():
+        launch = codex_launch(int(pane_pid), terminal)
+        if launch is not None:
+            located = locate_codex_by_start(home, *launch)
+    return located
+
+
 # Reading pages
 
 def lines_backward(reader, top):

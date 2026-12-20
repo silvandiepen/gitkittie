@@ -225,6 +225,53 @@ class WorkingOnTests(unittest.TestCase):
         self.assertEqual((found["working_on"], found["working_on_source"]),
                          ("Why does the login test flake on CI?", "prompt"))
 
+    def test_codex_is_found_by_the_conversation_its_hook_report_names(self):
+        self.codex()
+        report = json.dumps({"agent": "codex", "state": "running", "session": CODEX_THREAD, "timestamp": 1})
+        found = self.reader.working_on("codex", report, None, "", self.home)
+        self.assertEqual((found["working_on"], found["working_on_source"]), ("Port it to the new store", "plan"))
+
+    def test_a_found_transcript_is_remembered_until_it_is_gone(self):
+        report = self.claude()
+        path = self.reader.transcript("claude", report, None, self.home)
+        self.assertIsNotNone(path)
+        self.assertEqual(self.reader.transcript("claude", report, None, self.home), path)
+        path.unlink()
+        self.assertIsNone(self.reader.transcript("claude", report, None, self.home))
+
+    def test_a_pane_without_a_report_or_an_agent_process_has_no_transcript(self):
+        self.codex()
+        self.assertIsNone(self.reader.transcript("codex", "", None, self.home, str(os.getpid()), "/dev/none", "/work"))
+        self.assertIsNone(self.reader.transcript("claude", "", None, self.home, str(os.getpid()), "/dev/none", "/work"))
+
+    def claude_lines(self, records):
+        project = self.home / ".claude" / "projects" / "-Users-x-Repositories-demo"
+        project.mkdir(parents=True, exist_ok=True)
+        path = project / "8ea2c9c4-043d-4fb7-b028-b0613b33ebda.jsonl"
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        return json.dumps({"agent": "claude", "state": "running", "transcript": str(path), "timestamp": 1, "subagents": []})
+
+    @staticmethod
+    def user(text, at, **extra):
+        return {"type": "user", "timestamp": at, "message": {"role": "user", "content": text}, **extra}
+
+    def test_summaries_and_harness_notices_are_not_prompts(self):
+        report = self.claude_lines([
+            self.user("Make the export faster", "2026-12-01T09:00:00.000Z"),
+            self.user("This session is being continued from a previous conversation", "2026-12-01T09:01:00.000Z",
+                      isCompactSummary=True),
+            self.user("<task-notification>\n<task-id>abc</task-id>", "2026-12-01T09:02:00.000Z"),
+        ])
+        found = self.reader.working_on("claude", report, None, "", self.home)
+        self.assertEqual((found["working_on"], found["working_on_source"]), ("Make the export faster", "prompt"))
+
+    def test_a_prompt_buried_under_megabytes_of_output_is_still_found(self):
+        noise = {"type": "assistant", "timestamp": "2026-12-01T09:05:00.000Z",
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 100_000}]}}
+        report = self.claude_lines([self.user("Profile the importer", "2026-12-01T09:00:00.000Z"), *[noise] * 30])
+        found = self.reader.working_on("claude", report, None, "", self.home)
+        self.assertEqual(found["working_on"], "Profile the importer")
+
     def test_a_transcript_outside_the_accounts_is_not_read(self):
         outside = self.home / "elsewhere.jsonl"
         shutil.copy(FIXTURES / "claude_plan.jsonl", outside)
