@@ -21,6 +21,59 @@ enum TerminalFolderColor: String, Codable, CaseIterable {
     }
 }
 
+/// What the session list shows. Chosen per device; the favourites themselves are shared through each host.
+enum TerminalSidebarView: String, CaseIterable, Identifiable {
+    /// Sessions under their device, in folders and in the shared order.
+    case devices
+    /// Every session in one list, most recently used first.
+    case recent
+    /// Every session in one list, by name.
+    case alphabetical
+    /// The favourite sessions of every device in one list, by name.
+    case favorites
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .devices: "By Device"
+        case .recent: "Recent"
+        case .alphabetical: "A to Z"
+        case .favorites: "Favorites"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .devices: "desktopcomputer"
+        case .recent: "clock"
+        case .alphabetical: "textformat.abc"
+        case .favorites: "star"
+        }
+    }
+
+    /// The sessions this view lists, across `hosts`, in its order. `.devices` has its own layout and lists none here.
+    static func entries(_ view: TerminalSidebarView, hosts: [TerminalHost], sessions: (TerminalHost) -> [TerminalSession],
+                        isFavorite: (TerminalSession, TerminalHost) -> Bool) -> [(host: TerminalHost, session: TerminalSession)] {
+        guard view != .devices else { return [] }
+        typealias Entry = (host: TerminalHost, session: TerminalSession)
+        var all: [Entry] = hosts.flatMap { host in sessions(host).map { (host: host, session: $0) } }
+        if view == .favorites { all = all.filter { isFavorite($0.session, $0.host) } }
+        func before(_ a: Entry, _ b: Entry) -> Bool? {
+            if view == .recent, (a.session.last_used_at ?? 0) != (b.session.last_used_at ?? 0) {
+                return (a.session.last_used_at ?? 0) > (b.session.last_used_at ?? 0)
+            }
+            let byName = a.session.name.localizedStandardCompare(b.session.name)
+            if byName != .orderedSame { return byName == .orderedAscending }
+            let byHost = a.host.name.localizedStandardCompare(b.host.name)
+            return byHost == .orderedSame ? nil : byHost == .orderedAscending
+        }
+        let indexed: [(offset: Int, element: Entry)] = Array(all.enumerated()).map { (offset: $0.offset, element: $0.element) }
+        return indexed.sorted { left, right in before(left.element, right.element) ?? (left.offset < right.offset) }
+            .map(\.element)
+    }
+}
+
 /// A named folder of sessions under a host in the sidebar.
 struct TerminalSidebarFolder: Codable, Identifiable, Hashable {
     var id = UUID()
@@ -38,7 +91,7 @@ extension TerminalSession {
     }
 }
 
-/// How the sidebar is arranged on this device: device order, session order, and the folders under each host.
+/// How the sidebar is arranged on this device: device order, session order, the folders under each host and its favourites.
 ///
 /// Kept on the device as a cache of what the host shares (see TerminalSidebarSync.swift): the host stores the folders,
 /// their members and the order, and every paired device adopts them. An older host stores none, so there they stay
@@ -51,11 +104,13 @@ struct TerminalSidebarOrder: Codable {
     private var folderLists: [UUID: [TerminalSidebarFolder]] = [:]
     /// Per host: session `folderKey` to the folder holding it. Entries outlive the session, so a restored one is found.
     private var membership: [UUID: [String: UUID]] = [:]
+    /// Per host: the `folderKey`s of its favourite sessions, in the order they were marked.
+    private var favorites: [UUID: [String]] = [:]
     var collapsedFolders: Set<UUID> = []
 
     init() {}
 
-    private enum CodingKeys: String, CodingKey { case devices, sessions, folderLists, membership, collapsedFolders, migratedHosts }
+    private enum CodingKeys: String, CodingKey { case devices, sessions, folderLists, membership, favorites, collapsedFolders, migratedHosts }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -63,6 +118,7 @@ struct TerminalSidebarOrder: Codable {
         sessions = try values.decodeIfPresent([UUID: [[String]]].self, forKey: .sessions) ?? [:]
         folderLists = try values.decodeIfPresent([UUID: [TerminalSidebarFolder]].self, forKey: .folderLists) ?? [:]
         membership = try values.decodeIfPresent([UUID: [String: UUID]].self, forKey: .membership) ?? [:]
+        favorites = try values.decodeIfPresent([UUID: [String]].self, forKey: .favorites) ?? [:]
         collapsedFolders = try values.decodeIfPresent(Set<UUID>.self, forKey: .collapsedFolders) ?? []
         migratedHosts = try values.decodeIfPresent(Set<UUID>.self, forKey: .migratedHosts) ?? []
     }
@@ -135,6 +191,19 @@ struct TerminalSidebarOrder: Codable {
         membership[hostID]?.removeValue(forKey: session.folderKey)
     }
 
+    // MARK: Favourites
+
+    func isFavorite(_ session: TerminalSession, on hostID: UUID) -> Bool {
+        favorites[hostID]?.contains(session.folderKey) == true
+    }
+
+    mutating func setFavorite(_ session: TerminalSession, _ favorite: Bool, on hostID: UUID) {
+        var keys = favorites[hostID, default: []]
+        keys.removeAll { $0 == session.folderKey }
+        if favorite { keys.append(session.folderKey) }
+        favorites[hostID] = keys
+    }
+
     mutating func toggleCollapsed(_ folder: UUID) {
         if collapsedFolders.remove(folder) == nil { collapsedFolders.insert(folder) }
     }
@@ -184,15 +253,17 @@ struct TerminalSidebarOrder: Codable {
     func folderList(on hostID: UUID) -> [TerminalSidebarFolder] { folderLists[hostID, default: []] }
     func membershipMap(on hostID: UUID) -> [String: UUID] { membership[hostID, default: [:]] }
     func sessionOrder(on hostID: UUID) -> [[String]] { sessions[hostID, default: []] }
+    func favoriteKeys(on hostID: UUID) -> [String] { favorites[hostID, default: []] }
     func allFolderIDs(except hostID: UUID) -> Set<UUID> {
         Set(folderLists.filter { $0.key != hostID }.values.flatMap { $0.map(\.id) })
     }
 
     mutating func replaceArrangement(on hostID: UUID, folders: [TerminalSidebarFolder],
-                                     membership newMembership: [String: UUID], order: [[String]]) {
+                                     membership newMembership: [String: UUID], order: [[String]], favorites newFavorites: [String]) {
         folderLists[hostID] = folders
         membership[hostID] = newMembership
         sessions[hostID] = order
+        favorites[hostID] = newFavorites
     }
 
     /// Hosts whose folders from before sharing were already offered to the host.
@@ -205,6 +276,7 @@ struct TerminalSidebarOrder: Codable {
         collapsedFolders.subtract(folderLists[hostID, default: []].map(\.id))
         folderLists.removeValue(forKey: hostID)
         membership.removeValue(forKey: hostID)
+        favorites.removeValue(forKey: hostID)
     }
 
     private func ordered<Item, ID: Hashable>(_ items: [Item], by ids: [ID], key: KeyPath<Item, ID>) -> [Item] {

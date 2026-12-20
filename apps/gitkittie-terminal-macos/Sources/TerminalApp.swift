@@ -400,6 +400,7 @@ struct TerminalBrowser: View {
     @AppStorage("terminal.hosts") private var stored = Data()
     @AppStorage("terminal.sidebarOrder") private var storedSidebarOrder = Data()
     @AppStorage("terminal.groupByProject") private var groupByProject = false
+    @AppStorage("terminal.sidebarView") private var sidebarView: TerminalSidebarView = .devices
     @AppStorage(LastTerminalRestart.storageKey) private var lastRestart = Data()
     @State private var states: [UUID: HostViewState] = [:]
     @State private var deviceStats: [UUID: TerminalDeviceStats] = [:]
@@ -483,7 +484,6 @@ struct TerminalBrowser: View {
     @Environment(MacServerMode.self) private var serverMode
     @State private var sidebarVisibility: NavigationSplitViewVisibility = .automatic
     @State private var showingServerMode = false
-    @State private var showingFavorites = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draggedHost: UUID?
     @State private var draggedSession: TerminalSidebarSessionDrag?
@@ -714,16 +714,26 @@ struct TerminalBrowser: View {
         return SessionTarget(host: host, session: current ?? reference.session)
     }
 
-    private var visibleHosts: [TerminalHost] {
-        #if os(macOS)
-        if showingFavorites {
-            let favorites = favoriteSessions
-            return hosts.filter { host in
-                states[host.id]?.sessions.contains { favorites.contains(favoriteKey($0, on: host)) } == true
+    /// The sessions a flat view (Recent, A to Z, Favorites) lists, across every device.
+    private var flatEntries: [(host: TerminalHost, session: TerminalSession)] {
+        TerminalSidebarView.entries(sidebarView, hosts: hosts,
+                                    sessions: { host in states[host.id].map { orderedSessions(on: host, state: $0) } ?? [] },
+                                    isFavorite: { session, host in sidebarOrder.isFavorite(session, on: host.id) })
+    }
+
+    @ViewBuilder private var flatSections: some View {
+        let entries = flatEntries
+        if entries.isEmpty, !hosts.isEmpty {
+            Text(sidebarView == .favorites ? "No favorites yet. Add one from a session's menu." : "No sessions.")
+                .font(.callout).foregroundStyle(.secondary)
+                .terminalRowSurface()
+        }
+        ForEach(entries, id: \.session.stableIdentity.description) { entry in
+            if let state = states[entry.host.id] {
+                sessionRowItem(entry.session, in: [], on: entry.host, state: state, listCount: 1,
+                               device: hosts.count > 1 ? entry.host.name : nil)
             }
         }
-        #endif
-        return hosts
     }
 
     @ViewBuilder private var sessionSections: some View {
@@ -749,7 +759,21 @@ struct TerminalBrowser: View {
             .listRowBackground(MobileTerminalTheme.surface)
             #endif
         }
-        let devices = visibleHosts
+        if sidebarView != .devices {
+            #if os(macOS)
+            flatSections
+            #else
+            Section { flatSections } header: {
+                Text(sidebarView.title).font(.subheadline.weight(.semibold)).textCase(nil)
+            }
+            #endif
+        } else {
+            deviceSections
+        }
+    }
+
+    @ViewBuilder private var deviceSections: some View {
+        let devices = hosts
         let deviceOrder = devices.map(\.id)
         ForEach(devices) { host in
             #if os(macOS)
@@ -1105,12 +1129,28 @@ struct TerminalBrowser: View {
                     }
                 } else if !hosts.isEmpty {
                     ToolbarItem {
-                        Menu("Reorder Sidebar", systemImage: "arrow.up.arrow.down") {
-                            Button("Reorder Devices") { sidebarReordering = .devices }
-                                .disabled(hosts.count < 2)
-                            Button("Reorder Sessions") { sidebarReordering = .sessions }
+                        Menu {
+                            Picker("Show", selection: $sidebarView) {
+                                ForEach(TerminalSidebarView.allCases) { view in
+                                    Label(view.title, systemImage: view.icon).tag(view)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                            Section {
+                                Button("Reorder Devices", systemImage: "arrow.up.arrow.down") { sidebarReordering = .devices }
+                                    .disabled(hosts.count < 2)
+                                Button("Reorder Sessions", systemImage: "arrow.up.arrow.down") {
+                                    sidebarView = .devices
+                                    sidebarReordering = .sessions
+                                }
                                 .disabled(!states.values.contains { $0.sessions.count >= 2 })
+                            }
+                        } label: {
+                            Image(systemName: sidebarView == .devices ? "line.3.horizontal.decrease.circle"
+                                  : "line.3.horizontal.decrease.circle.fill")
                         }
+                        .accessibilityLabel("Show: \(sidebarView.title)")
+                        .accessibilityIdentifier("terminal-sidebar-view")
                     }
                 }
                 ToolbarItem {
@@ -1168,7 +1208,6 @@ struct TerminalBrowser: View {
                     inboxEntry
                     reviewsEntry
                     Button {
-                        showingFavorites = false
                         inboxOpen = false
                     } label: {
                         HStack(spacing: 10) {
@@ -1188,21 +1227,11 @@ struct TerminalBrowser: View {
                     .buttonStyle(.plain)
                     .selectionDisabled()
 
-                    Toggle(isOn: $showingFavorites) {
-                        Label {
-                            Text("Favorites").font(.body.weight(.medium))
-                        } icon: {
-                            Image(systemName: showingFavorites ? "star.fill" : "star")
-                                .foregroundStyle(.yellow)
-                                .frame(width: 20)
-                        }
-                    }
-                    .toggleStyle(.button)
-                    .buttonStyle(.plain)
-                    .selectionDisabled()
+                    sidebarViewPicker
+                        .selectionDisabled()
                 }
 
-                Section(showingFavorites ? "Favorite Sessions" : "Hosts") {
+                Section(sidebarView == .devices ? "Hosts" : sidebarView.title) {
                     sessionSections
                 }
             }
@@ -1251,12 +1280,46 @@ struct TerminalBrowser: View {
         favoritesMemo.decode(storedFavorites, fallback: [])
     }
 
-    private func toggleFavorite(_ key: [String]) {
-        var favorites = favoriteSessions
-        if favorites.remove(key) == nil { favorites.insert(key) }
-        if let encoded = try? JSONEncoder().encode(favorites) { storedFavorites = encoded }
+    private var sidebarViewPicker: some View {
+        Picker("Show", selection: $sidebarView) {
+            ForEach(TerminalSidebarView.allCases) { view in
+                Image(systemName: view == .favorites && sidebarView == .favorites ? "star.fill" : view.icon)
+                    .accessibilityLabel(view.title)
+                    .help(view.title)
+                    .tag(view)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityIdentifier("terminal-sidebar-view")
+        .padding(.vertical, 2)
+    }
+
+    /// Favourites from before they were shared, one list on each Mac, move to each host once its sessions are known.
+    /// The old list named a session by its identity of that moment, so only sessions listed now can be matched.
+    private func moveLocalFavorites(_ sessions: [TerminalSession], hostID: UUID) {
+        let stored = favoriteSessions
+        guard !stored.isEmpty, let host = hosts.first(where: { $0.id == hostID }),
+              states[hostID]?.sidebarMayEdit != false else { return }
+        let mine = stored.filter { $0.first == hostID.uuidString }
+        guard !mine.isEmpty else { return }
+        for session in sessions where mine.contains(favoriteKey(session, on: host)) && !sidebarOrder.isFavorite(session, on: hostID) {
+            setFavorite(session, true, on: host)
+        }
+        if let encoded = try? JSONEncoder().encode(stored.subtracting(mine)) { storedFavorites = encoded }
     }
     #endif
+
+    private func setFavorite(_ session: TerminalSession, _ favorite: Bool, on host: TerminalHost) {
+        updateSharedSidebar(on: host.id) { $0.setFavorite(session, favorite, on: host.id) }
+    }
+
+    @ViewBuilder private func favoriteAction(_ session: TerminalSession, on host: TerminalHost) -> some View {
+        let favorite = sidebarOrder.isFavorite(session, on: host.id)
+        Button(favorite ? "Remove from Favorites" : "Add to Favorites", systemImage: favorite ? "star.slash" : "star") {
+            setFavorite(session, !favorite, on: host)
+        }
+    }
 
     /// The floating bar over the foot of the sidebar: usage gauges, the menu of ways to add things, device stats.
     @ViewBuilder private var sidebarBar: some View {
@@ -1679,7 +1742,7 @@ struct TerminalBrowser: View {
             problem = "This session is no longer available on \(host.name)."
             return
         }
-        showingFavorites = false
+        if sidebarView == .favorites, !sidebarOrder.isFavorite(session, on: host.id) { sidebarView = .devices }
         select(session, on: host)
     }
     #endif
@@ -1718,9 +1781,7 @@ struct TerminalBrowser: View {
             }
             inventoryRevision[host.id, default: 0] += 1
             applyInventory(inventory, hostID: host.id)
-            #if os(macOS)
-            showingFavorites = false
-            #endif
+            if sidebarView == .favorites, !sidebarOrder.isFavorite(session, on: host.id) { sidebarView = .devices }
             select(session, on: host)
             saveInventory()
         } catch {
@@ -1729,19 +1790,7 @@ struct TerminalBrowser: View {
     }
 
     @ViewBuilder private func rows(for host: TerminalHost) -> some View {
-        #if os(macOS)
-        if showingFavorites {
-            if let state = states[host.id] {
-                let favorites = orderedSessions(on: host, state: state)
-                    .filter { favoriteSessions.contains(favoriteKey($0, on: host)) }
-                sessionRows(favorites, on: host, state: state)
-            }
-        } else {
-            allRows(for: host)
-        }
-        #else
         allRows(for: host)
-        #endif
     }
 
     @ViewBuilder private func allRows(for host: TerminalHost) -> some View {
@@ -1981,9 +2030,9 @@ struct TerminalBrowser: View {
 
     private func sessionRowItem(_ target: TerminalSession, in arrangement: [[String]], on host: TerminalHost,
                                 state: HostViewState, inProjectGroup: Bool = false, inFolder: Bool = false,
-                                listCount: Int = 2, endsGroup: Bool = false) -> some View {
+                                listCount: Int = 2, endsGroup: Bool = false, device: String? = nil) -> some View {
         sessionWithSubagents(target, on: host, state: state, inProjectGroup: inProjectGroup,
-                             inFolder: inFolder, groupOrder: arrangement, endsGroup: endsGroup)
+                             inFolder: inFolder, groupOrder: arrangement, endsGroup: endsGroup, device: device)
         #if os(macOS)
             .selectionDisabled()
         #else
@@ -2121,7 +2170,7 @@ struct TerminalBrowser: View {
 
     private func sessionWithSubagents(_ target: TerminalSession, on host: TerminalHost, state: HostViewState,
                                       inProjectGroup: Bool, inFolder: Bool, groupOrder: [[String]],
-                                      endsGroup: Bool = false) -> some View {
+                                      endsGroup: Bool = false, device: String? = nil) -> some View {
         let key = SessionSelection(hostID: host.id, session: target)
         let activity = state.canAttach(to: target) && !target.isLogin ? target.agentActivity : nil
         let expanded = expandedSubagents.contains(key)
@@ -2132,7 +2181,7 @@ struct TerminalBrowser: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 sessionRow(target, on: host, state: state, inProjectGroup: inProjectGroup, inFolder: inFolder,
-                           groupOrder: groupOrder)
+                           groupOrder: groupOrder, device: device)
                 if let activity, let summary = activity.subagentsLabel {
                     if activity.roster.isEmpty {
                         subagentCount(activity).accessibilityLabel(summary)
@@ -2344,7 +2393,7 @@ struct TerminalBrowser: View {
         guard source.hostID == host.id, source.sessionID != target.stableIdentity, let state = states[host.id],
               let dragged = state.sessions.first(where: { $0.stableIdentity == source.sessionID }) else { return }
         let all = orderedSessions(on: host, state: state)
-        let grouping = !showingFavorites
+        let grouping = sidebarView == .devices
         updateSharedSidebar(on: host.id) { order in
             order.place(source.sessionID, onto: target.stableIdentity, within: all, on: host.id)
             // The favourites list shows no folders, so reordering there leaves folders alone.
@@ -2374,13 +2423,11 @@ struct TerminalBrowser: View {
     private func navigateSessions(_ offset: Int) {
         guard !adding, !showingServerMode, starting == nil, restartTarget == nil,
               renameTarget == nil, closeTarget == nil, showingStats == nil, editingAppearance == nil, editingWakeRelay == nil else { return }
-        let favorites = favoriteSessions
-        let targets = visibleHosts.flatMap { host -> [(TerminalHost, TerminalSession)] in
+        let targets = sidebarView != .devices ? flatEntries.filter { states[$0.host.id]?.canAttach(to: $0.session) == true }
+            .map { ($0.host, $0.session) } : hosts.flatMap { host -> [(TerminalHost, TerminalSession)] in
             guard !collapsed.contains(host.id), let state = states[host.id] else { return [] }
             var sessions = orderedSessions(on: host, state: state)
-            if showingFavorites {
-                sessions = sessions.filter { favorites.contains(favoriteKey($0, on: host)) }
-            } else {
+            do {
                 // The order the sidebar shows: folders (collapsed ones hide their sessions), then the rest.
                 let layout = hostLayout(on: host, state: state)
                 let collapsedFolders = sidebarOrder.collapsedFolders
@@ -2415,8 +2462,9 @@ struct TerminalBrowser: View {
     }
     #endif
 
+    /// `device` names the session's device in a list that mixes devices (Recent, A to Z, Favorites).
     private func sessionRow(_ target: TerminalSession, on host: TerminalHost, state: HostViewState,
-                            inProjectGroup: Bool, inFolder: Bool, groupOrder: [[String]]) -> some View {
+                            inProjectGroup: Bool, inFolder: Bool, groupOrder: [[String]], device: String? = nil) -> some View {
         let projectName = inProjectGroup ? nil : target.projectID.map { state.projectName(for: $0) }
         let windows = target.windows == 1 ? "1 window" : "\(target.windows) windows"
         let subtitle = target.isNativeITerm ? "iTerm2 pane · Live preview" :
@@ -2428,7 +2476,6 @@ struct TerminalBrowser: View {
         #if os(macOS)
         let row = SessionSelection(hostID: host.id, session: target)
         let isSelected = selection == row
-        let key = favoriteKey(target, on: host)
         let dragItem = TerminalSidebarSessionDrag(hostID: host.id, sessionID: target.stableIdentity)
         let dragSource = draggedSession?.hostID == host.id ? draggedSession?.sessionID : nil
         let tint = activity?.name?.tint ?? Theme.accent
@@ -2458,8 +2505,9 @@ struct TerminalBrowser: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(target.name).font(.body).lineLimit(1)
                     // What the agent is working on: one line, only when the host reports it, so a row without it keeps its height.
-                    if let workingOn {
-                        Text(workingOn).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    // In a list that mixes devices the line starts with the device.
+                    if let line = Self.rowDetail(device: device, workingOn: workingOn) {
+                        Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                     }
                 }
                 Spacer(minLength: 4)
@@ -2502,8 +2550,7 @@ struct TerminalBrowser: View {
         .contextMenu {
             sessionActions(target, host: host, state: state)
             moveToFolderMenu(target, on: host)
-            Button(favoriteSessions.contains(key) ? "Remove from Favorites" : "Add to Favorites",
-                   systemImage: "star") { toggleFavorite(key) }
+            favoriteAction(target, on: host)
         }
         .foregroundStyle(open ? .primary : .secondary)
         .modifier(TerminalSidebarDrag(type: TerminalSidebarSessionDrag.type, item: dragItem,
@@ -2551,8 +2598,8 @@ struct TerminalBrowser: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(target.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    if let workingOn {
-                        Text(workingOn).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    if let line = Self.rowDetail(device: device, workingOn: workingOn) {
+                        Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                     }
                     if let activity {
                         HStack(spacing: 6) {
@@ -2586,9 +2633,16 @@ struct TerminalBrowser: View {
             }
             sessionActions(target, host: host, state: state)
             moveToFolderMenu(target, on: host)
+            favoriteAction(target, on: host)
         }
         .disabled(!state.canOpen(target))
         #endif
+    }
+
+    /// The row's second line: the device (in a list that mixes devices), then what the agent is working on.
+    private static func rowDetail(device: String?, workingOn: String?) -> String? {
+        let parts = [device, workingOn].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// The row's tooltip: where the session is, and its permission mode.
@@ -3084,6 +3138,9 @@ struct TerminalBrowser: View {
         if comparable != previous { states[id] = next }
         if let remote = inventory.inbox, let host = hosts.first(where: { $0.id == id }) { inbox.receive(remote, from: host) }
         if let remote = inventory.sidebar { receiveSidebar(remote, hostID: id) }
+        #if os(macOS)
+        moveLocalFavorites(inventory.sessions, hostID: id)
+        #endif
         followSelectionToSuccessor(in: inventory.sessions, hostID: id)
     }
 

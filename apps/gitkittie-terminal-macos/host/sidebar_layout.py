@@ -1,8 +1,11 @@
-"""The sidebar arrangement every device paired with this host shares: folders, their members and the order.
+"""The sidebar arrangement every device paired with this host shares: folders, their members, the order and favourites.
 
 The layout is one document with a revision. A client reads it with the inventory and writes it back whole with the
 revision it started from; a write from a stale revision is refused with the current layout so the client can apply its
-change to that and retry. Collapsed state is not part of it: that stays on each device.
+change to that and retry. Collapsed state and which view a device shows are not part of it: they stay on each device.
+
+Favourites came after the rest: a client that does not know them writes a layout without the key, and then the host keeps
+the favourites it has rather than losing them.
 """
 import json
 import sqlite3
@@ -58,8 +61,8 @@ class SidebarLayout:
     def read(self):
         row = self.db.execute("SELECT revision, body FROM sidebar_layout WHERE singleton = 1").fetchone()
         if row is None:
-            return {"revision": 0, "folders": [], "membership": {}, "order": []}
-        return {"revision": row[0], **json.loads(row[1])}
+            return {"revision": 0, "folders": [], "membership": {}, "order": [], "favorites": []}
+        return {"revision": row[0], "favorites": [], **json.loads(row[1])}
 
     @staticmethod
     def clean(body):
@@ -97,7 +100,14 @@ class SidebarLayout:
             if tuple(token) not in seen:
                 seen.add(tuple(token))
                 tokens.append(token)
-        return {"folders": kept, "membership": members, "order": tokens}
+        cleaned = {"folders": kept, "membership": members, "order": tokens}
+        if "favorites" in body:
+            favorites = body["favorites"]
+            if not isinstance(favorites, list) or len(favorites) > MAX_MEMBERS \
+                    or not all(isinstance(key, str) and 0 < len(key) <= 512 for key in favorites):
+                raise Invalid("Invalid sidebar favourites.")
+            cleaned["favorites"] = list(dict.fromkeys(favorites))
+        return cleaned
 
     def write(self, base_revision, body):
         """Stores `body` when `base_revision` is the current revision; else raises Conflict with the current layout."""
@@ -107,13 +117,15 @@ class SidebarLayout:
         current = self.read()
         if base_revision != current["revision"]:
             raise Conflict(current)
+        cleaned.setdefault("favorites", current["favorites"])
         now = int(self.clock())
         with self.db:
             self.db.execute("""
                 INSERT INTO sidebar_layout VALUES (1, ?, ?)
                 ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision, body=excluded.body
             """, (current["revision"] + 1, json.dumps(cleaned)))
-            keys = set(cleaned["membership"]) | {order_key(token) for token in cleaned["order"] if token[0] != "folder"}
+            keys = set(cleaned["membership"]) | set(cleaned["favorites"]) \
+                | {order_key(token) for token in cleaned["order"] if token[0] != "folder"}
             self.db.executemany("INSERT OR IGNORE INTO sidebar_seen VALUES (?, ?)", [(key, now) for key in keys])
             self.db.execute("DELETE FROM sidebar_seen WHERE key NOT IN (SELECT value FROM json_each(?))",
                             (json.dumps(sorted(keys)),))
@@ -137,7 +149,8 @@ class SidebarLayout:
         current = self.read()
         body = {"folders": current["folders"],
                 "membership": {key: folder for key, folder in current["membership"].items() if key not in stale},
-                "order": [token for token in current["order"] if token[0] == "folder" or order_key(token) not in stale]}
+                "order": [token for token in current["order"] if token[0] == "folder" or order_key(token) not in stale],
+                "favorites": [key for key in current["favorites"] if key not in stale]}
         with self.db:
             self.db.execute("UPDATE sidebar_layout SET revision = ?, body = ? WHERE singleton = 1",
                             (current["revision"] + 1, json.dumps(body)))

@@ -18,7 +18,7 @@ class SidebarLayoutTests(unittest.TestCase):
         self.layout = SidebarLayout(sqlite3.connect(":memory:"), clock=lambda: self.now)
 
     def test_starts_empty_and_every_write_advances_the_revision(self):
-        self.assertEqual(self.layout.read(), {"revision": 0, "folders": [], "membership": {}, "order": []})
+        self.assertEqual(self.layout.read(), {"revision": 0, "folders": [], "membership": {}, "order": [], "favorites": []})
         folder = {"id": "f1", "name": "Work", "color": "blue"}
         stored = self.layout.write(0, layout([folder], {"restore:abc": "f1"}, [["folder", "f1"]]))
         self.assertEqual(stored["revision"], 1)
@@ -79,3 +79,22 @@ class SidebarLayoutTests(unittest.TestCase):
         self.assertFalse(self.layout.observe([restored]))
         self.assertEqual(self.layout.read()["membership"], {member_key(first): "f1"})
         self.assertTrue(order_key(["a", "b", "c"]).startswith("order:"))
+
+    def test_favourites_are_shared_and_an_older_client_keeps_them(self):
+        one, two = session("one"), session("two", "chain")
+        stored = self.layout.write(0, {**layout(), "favorites": [member_key(one), member_key(two), member_key(one)]})
+        self.assertEqual(stored["favorites"], [member_key(one), member_key(two)])
+        # A client from before favourites writes folders only: the favourites stay.
+        stored = self.layout.write(1, layout([{"id": "f1", "name": "Work"}]))
+        self.assertEqual(stored["favorites"], [member_key(one), member_key(two)])
+        self.assertEqual(self.layout.write(2, {**layout(), "favorites": []})["favorites"], [])
+        for bad in ("x", [3], [""], ["k" * 513]):
+            with self.assertRaises(Invalid, msg=bad):
+                self.layout.write(3, {**layout(), "favorites": bad})
+
+    def test_a_favourite_unseen_for_a_long_time_is_forgotten(self):
+        gone, kept = session("gone"), session("kept")
+        self.layout.write(0, {**layout(), "favorites": [member_key(gone), member_key(kept)]})
+        self.now += PRUNE_AFTER + 10
+        self.assertTrue(self.layout.observe([kept]))
+        self.assertEqual(self.layout.read()["favorites"], [member_key(kept)])

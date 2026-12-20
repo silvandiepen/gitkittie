@@ -15,6 +15,8 @@ struct TerminalRemoteSidebar: Codable, Equatable {
     var membership: [String: String] = [:]
     /// Folders (`["folder", id]`) and sessions (`stableIdentity`) in one list.
     var order: [[String]] = []
+    /// Session `folderKey`s marked as favourites. Nil from a host older than favourites; such a host keeps none.
+    var favorites: [String]?
     /// Whether this device may change the layout. Only sent by the host.
     var may_edit: Bool?
 }
@@ -32,11 +34,13 @@ extension TerminalHTTP {
             let folders: [TerminalRemoteSidebar.Folder]
             let membership: [String: String]
             let order: [[String]]
+            let favorites: [String]?
         }
         var request = try request(host.endpoint("sidebar-layout"), hostID: host.id)
         request.httpMethod = "PUT"
         request.httpBody = try JSONEncoder().encode(Body(base_revision: layout.revision, folders: layout.folders,
-                                                         membership: layout.membership, order: layout.order))
+                                                         membership: layout.membership, order: layout.order,
+                                                         favorites: layout.favorites))
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, response) = try await load(request, on: host)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -60,7 +64,8 @@ extension TerminalSidebarOrder {
         return TerminalRemoteSidebar(
             folders: folders.map { .init(id: $0.id.uuidString, name: $0.name, color: $0.color?.rawValue) },
             membership: membershipMap(on: hostID).filter { ids.contains($0.value) }.mapValues(\.uuidString),
-            order: sessionOrder(on: hostID))
+            order: sessionOrder(on: hostID),
+            favorites: favoriteKeys(on: hostID))
     }
 
     /// Replaces this device's arrangement for a host with the host's. Collapsed state is kept.
@@ -72,7 +77,9 @@ extension TerminalSidebarOrder {
         let ids = Set(folders.map(\.id))
         replaceArrangement(on: hostID, folders: folders,
                            membership: remote.membership.compactMapValues { UUID(uuidString: $0) }.filter { ids.contains($0.value) },
-                           order: remote.order)
+                           order: remote.order,
+                           // A host older than favourites keeps none: this device's own stay.
+                           favorites: remote.favorites ?? favoriteKeys(on: hostID))
         collapsedFolders.formIntersection(ids.union(allFolderIDs(except: hostID)))
     }
 
@@ -99,6 +106,10 @@ extension TerminalSidebarOrder {
         for (key, folder) in legacy.membership where current.membership[key] == nil {
             if let target = renamed[folder] { current.membership[key] = target }
         }
+        // Favourites made on this device join the host's.
+        var favorites = current.favorites ?? []
+        favorites += (legacy.favorites ?? []).filter { !favorites.contains($0) }
+        current.favorites = favorites
         let known = Set(current.order)
         current.order += legacy.order.filter { token in
             !known.contains(token) && (token.first != "folder" || renamed[token.last ?? ""] != nil)

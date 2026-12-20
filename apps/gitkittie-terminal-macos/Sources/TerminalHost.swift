@@ -179,6 +179,8 @@ struct TerminalSession: Codable, Hashable {
     var working_on: String?
     var working_on_source: String?
     var working_on_at: TimeInterval?
+    /// When the session last had activity (tmux), from the host; the Recent view sorts by it.
+    var last_used_at: TimeInterval?
 
     var isNativeITerm: Bool { kind == "iterm2" }
     var isLogin: Bool { kind == "login" }
