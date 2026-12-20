@@ -1,0 +1,224 @@
+--- a/text_cmds/wc/wc.c
++++ b/text_cmds/wc/wc.c
+@@ -47,7 +47,6 @@
+ __FBSDID("$FreeBSD: src/usr.bin/wc/wc.c,v 1.21 2004/12/27 22:27:56 josef Exp $");
+ 
+ #include <sys/param.h>
+-#include <sys/mount.h>
+ #include <sys/stat.h>
+ 
+ #include <ctype.h>
+@@ -65,7 +64,7 @@
+ #include "ios_error.h"
+ 
+ /* We allocte this much memory statically, and use it as a fallback for
+-  malloc failure, or statfs failure.  So it should be small, but not
++  malloc failure, or fstat failure.  So it should be small, but not
+   "too small" */
+ #define SMALL_BUF_SIZE (1024 * 8)
+ 
+@@ -146,7 +145,7 @@
+ cnt(const char *file)
+ {
+ 	struct stat sb;
+-	struct statfs fsb;
++	size_t preferred_buf_size;
+ 	uintmax_t linect, wordct, charct;
+ 	int fd, len, warned;
+ 	int stat_ret;
+@@ -174,18 +173,20 @@
+ 		}
+ 	}
+ 
+-	if (fstatfs(fd, &fsb)) {
+-	    fsb.f_iosize = SMALL_BUF_SIZE;
+-	}
+-	if (fsb.f_iosize != buf_size) {
++	/* Size reads for the open file instead of querying the volume. */
++	preferred_buf_size = SMALL_BUF_SIZE;
++	if (fstat(fd, &sb) == 0 && sb.st_blksize > 0 &&
++	    sb.st_blksize <= 1024 * 1024)
++	    preferred_buf_size = (size_t)sb.st_blksize;
++	if (preferred_buf_size != buf_size) {
+ 	    if (buf != small_buf) {
+ 		free(buf);
+ 	    }
+-	    if (fsb.f_iosize == SMALL_BUF_SIZE || !(buf = malloc(fsb.f_iosize))) {
++	    if (preferred_buf_size == SMALL_BUF_SIZE || !(buf = malloc(preferred_buf_size))) {
+ 		buf = small_buf;
+ 		buf_size = SMALL_BUF_SIZE;
+ 	    } else {
+-		buf_size = fsb.f_iosize;
++		buf_size = preferred_buf_size;
+ 	    }
+ 	}
+ 
+--- a/text_cmds/tail/forward.c
++++ b/text_cmds/tail/forward.c
+@@ -43,7 +43,6 @@
+ #endif
+ 
+ #include <sys/param.h>
+-#include <sys/mount.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
+@@ -54,6 +53,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -76,6 +76,20 @@
+ int kq;
+ 
+ static const file_info_t *last;
++
++struct follow_resources {
++    int queue;
++    struct kevent *events;
++};
++
++static void
++release_follow_resources(void *context)
++{
++    struct follow_resources *resources = context;
++    if (resources->queue >= 0)
++        close(resources->queue);
++    free(resources->events);
++}
+ 
+ /*
+  * forward -- display the file, from an offset, forward.
+@@ -392,7 +406,6 @@
+ 	int i, n = 0;
+ 	file_info_t *file;
+ 	struct timespec ts;
+-	struct statfs sf;
+ 
+ 	ts.tv_sec = 0;
+ 	ts.tv_nsec = 0;
+@@ -402,11 +415,6 @@
+ 		if (! file->fp)
+ 			continue;
+ 
+-		if (fstatfs(fileno(file->fp), &sf) == 0 &&
+-		    (sf.f_flags & MNT_LOCAL) == 0) {
+-			action = USE_SLEEP;
+-			return;
+-		}
+ 
+ 		if (Fflag && fileno(file->fp) != STDIN_FILENO) {
+ 			EV_SET(&ev[n], fileno(file->fp), EVFILT_VNODE,
+@@ -465,9 +473,13 @@
+ 	ev = malloc(n * sizeof(struct kevent));
+ 	if (! ev)
+ 	    err(1, "Couldn't allocate memory for kevents.");
++	struct follow_resources resources = { kq, ev };
++	pthread_cleanup_push(release_follow_resources, &resources);
+ 	set_events(files);
+ 
+ 	for (;;) {
++		/* A bounded wait alone does not guarantee Darwin cancellation. */
++		pthread_testcancel();
+ 		for (i = 0, file = files; i < no_files; i++, file++) {
+ 			if (! file->fp)
+ 				continue;
+@@ -492,13 +504,14 @@
+ 
+ 		switch (action) {
+ 		case USE_KQUEUE:
+-			ts.tv_sec = 1;
+-			ts.tv_nsec = 0;
+ 			/*
+-			 * In the -F case we set a timeout to ensure that
+-			 * we re-stat the file at least once every second.
++			 * Use a bounded wait even when the backing filesystem does
++			 * not deliver vnode events reliably. The next iteration
++			 * reads and checks rotation again without probing the volume.
+ 			 */
+-			n = kevent(kq, NULL, 0, ev, 1, Fflag ? &ts : NULL);
++			ts.tv_sec = 0;
++			ts.tv_nsec = 250000000;
++			n = kevent(kq, NULL, 0, ev, 1, &ts);
+ 			if (n < 0)
+ 				err(1, "kevent");
+ 			if (n == 0) {
+@@ -518,4 +531,5 @@
+ 			break;
+ 		}
+ 	}
++	pthread_cleanup_pop(1);
+ }
+--- a/text_cmds/tail/tail.c
++++ b/text_cmds/tail/tail.c
+@@ -53,6 +53,7 @@
+ 
+ #include <err.h>
+ #include <errno.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -68,6 +69,24 @@
+ 
+ static void obsolete(char **);
+ static void usage(void);
++
++struct follow_files {
++    file_info_t *entries;
++    int count;
++};
++
++static void
++release_follow_files(void *context)
++{
++    struct follow_files *resources = context;
++    for (int i = 0; i < resources->count; i++) {
++        file_info_t *entry = &resources->entries[i];
++        if (entry->fp && entry->fp != thread_stdin)
++            fclose(entry->fp);
++        free(entry->file_name);
++    }
++    free(resources->entries);
++}
+ 
+ int
+ tail_main(int argc, char *argv[])
+@@ -194,10 +213,12 @@
+ 	}
+ 
+ 	if (fflag) {
+-		files = (struct file_info *) malloc(no_files * sizeof(struct file_info));
++		files = calloc(no_files, sizeof(struct file_info));
+ 		if (! files)
+ 			err(1, "Couldn't malloc space for file descriptors.");
+ 
++		struct follow_files resources = { files, no_files };
++		pthread_cleanup_push(release_follow_files, &resources);
+ 		for (file = files; (tail_fname = argc ? *argv++ : "stdin"); file++) {
+ 			file->file_name = malloc(strlen(tail_fname)+1);
+ 			if (! file->file_name)
+@@ -206,6 +227,8 @@
+ 			file->fp = argc ? fopen(file->file_name, "r") : thread_stdin;
+ 			if (file->fp == NULL ||
+ 			    fstat(fileno(file->fp), &file->st)) {
++				if (file->fp && file->fp != thread_stdin)
++					fclose(file->fp);
+ 				file->fp = NULL;
+ 				ierr();
+ 				continue;
+@@ -214,10 +237,7 @@
+ 				break;
+ 		}
+ 		follow(files, style, off);
+-		for (i = 0, file = files; i < no_files; i++, file++) {
+-		    free(file->file_name);
+-		}
+-		free(files);
++		pthread_cleanup_pop(1);
+ 	} else if (*argv) {
+ 		for (first = 1; (tail_fname = *argv++);) {
+ 			if ((fp = fopen(tail_fname, "r")) == NULL ||

@@ -151,74 +151,76 @@ struct RestartPaneView: View {
     var body: some View {
         TerminalSheet(title: "Restart a Pane") {
             Form {
-                Section {
-                    Text(host.name)
-                    Text(terminal.name)
-                    if let profile = inventory?.profile { Text("iTerm2 profile · \(profile)").foregroundStyle(.secondary) }
-                }
-                Section(terminal.isNativeITerm ? "Selected Pane" : "Panes") {
-                    if let inventory {
-                        ForEach(inventory.panes) { pane in
-                            Button {
-                                confirmation = PaneRestartRequest(terminal: terminal, pane: pane, inventory: inventory)
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(terminal.isNativeITerm ? inventory.shell : "\(pane.window) · Pane \(pane.index)")
-                                        Text(pane.exited ? "Exited" : "\(pane.program) · PID \(String(pane.pid))")
+                Group {
+                    Section {
+                        Text(host.name)
+                        Text(terminal.name)
+                        if let profile = inventory?.profile { Text("iTerm2 profile · \(profile)").foregroundStyle(.secondary) }
+                    }
+                    Section(terminal.isNativeITerm ? "Selected Pane" : "Panes") {
+                        if let inventory {
+                            ForEach(inventory.panes) { pane in
+                                Button {
+                                    confirmation = PaneRestartRequest(terminal: terminal, pane: pane, inventory: inventory)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(terminal.isNativeITerm ? inventory.shell : "\(pane.window) · Pane \(pane.index)")
+                                            Text(pane.exited ? "Exited" : "\(pane.program) · PID \(String(pane.pid))")
+                                                .foregroundStyle(.secondary)
+                                            Text(pane.directory).font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
                                             .foregroundStyle(.secondary)
-                                        Text(pane.directory).font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
+                                            .accessibilityHidden(true)
                                     }
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .accessibilityHidden(true)
+                                    .contentShape(Rectangle())
                                 }
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .disabled(inProgress || inventory.shell.isEmpty ||
+                                          (!terminal.isNativeITerm && pane.directory.isEmpty) ||
+                                          previous.result?.replacement != nil)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(inProgress || inventory.shell.isEmpty ||
-                                      (!terminal.isNativeITerm && pane.directory.isEmpty) ||
-                                      previous.result?.replacement != nil)
-                        }
-                    } else if issue == nil && previous.request == nil {
-                        ProgressView()
-                    }
-                }
-                if let result = previous.result {
-                    Section("Last restart") {
-                        Text(result.message)
-                        if result.state == "restarted", let pid = result.pid {
-                            let prefix = previous.request?.native_custom_command == true ? "Process PID" : "Shell PID"
-                            Text("\(prefix) \(String(pid))").foregroundStyle(.secondary)
-                        }
-                        if let status = result.exit_status {
-                            Text("Previous exit status \(status)").foregroundStyle(.secondary)
-                        }
-                        if let replacement = result.replacement {
-                            Button("Open Replacement", systemImage: "terminal") {
-                                onReplacement(replacement)
-                                dismiss()
-                            }
-                        }
-                        if let pending = previous.request {
-                            if result.state == "waiting" {
-                                Button("Force Restart", role: .destructive) { confirmation = pending.force() }
-                                    .disabled(inProgress)
-                            } else if result.state == "running" {
-                                Button("Check Restart Result") { check(pending) }.disabled(inProgress)
-                            } else if result.state == "unrecorded" {
-                                Button("Retry Restart…") { confirmation = pending }.disabled(inProgress)
-                            }
+                        } else if issue == nil && previous.request == nil {
+                            ProgressView()
                         }
                     }
-                } else if let pending = previous.request, !inProgress {
-                    Button("Check Restart Result") { check(pending) }
-                }
-                if inProgress { ProgressView("Restarting pane…") }
-                if let issue { Text(issue).foregroundStyle(.orange) }
+                    if let result = previous.result {
+                        Section("Last restart") {
+                            Text(result.message)
+                            if result.state == "restarted", let pid = result.pid {
+                                let prefix = previous.request?.native_custom_command == true ? "Process PID" : "Shell PID"
+                                Text("\(prefix) \(String(pid))").foregroundStyle(.secondary)
+                            }
+                            if let status = result.exit_status {
+                                Text("Previous exit status \(status)").foregroundStyle(.secondary)
+                            }
+                            if let replacement = result.replacement {
+                                Button("Open Replacement", systemImage: "terminal") {
+                                    onReplacement(replacement)
+                                    dismiss()
+                                }
+                            }
+                            if let pending = previous.request {
+                                if result.state == "waiting" {
+                                    Button("Force Restart", role: .destructive) { confirmation = pending.force() }
+                                        .disabled(inProgress)
+                                } else if result.state == "running" {
+                                    Button("Check Restart Result") { check(pending) }.disabled(inProgress)
+                                } else if result.state == "unrecorded" {
+                                    Button("Retry Restart…") { confirmation = pending }.disabled(inProgress)
+                                }
+                            }
+                        }
+                    } else if let pending = previous.request, !inProgress {
+                        Button("Check Restart Result") { check(pending) }
+                    }
+                    if inProgress { ProgressView("Restarting pane…") }
+                    if let issue { Text(issue).foregroundStyle(.orange) }
+                }.mobileTerminalRows()
             }
             .formStyle(.grouped)
         } secondary: {

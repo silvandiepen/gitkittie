@@ -1,0 +1,30 @@
+--- a/cli/src/doctor/disk.rs
++++ b/cli/src/doctor/disk.rs
+@@ -12,6 +12,18 @@
+ const FAIL_THRESHOLD: u64 = GIB;
+ const WARNING_THRESHOLD: u64 = 5 * GIB;
+ 
++#[cfg(target_os = "ios")]
++pub(super) fn check(_config: Option<&Config>, _cwd: &Path) -> DoctorCheck {
++    DoctorCheck::new(
++        "system.disk",
++        "disk",
++        CheckStatus::Warning,
++        "disk capacity is not queried by this iOS build",
++    )
++    .detail("Local workspace writes report insufficient storage errors directly.")
++}
++
++#[cfg(not(target_os = "ios"))]
+ pub(super) fn check(config: Option<&Config>, cwd: &Path) -> DoctorCheck {
+     let home = config
+         .map(|config| config.codex_home.as_path().to_path_buf())
+@@ -119,7 +131,7 @@
+     }
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "ios")))]
+ fn available_space(path: &Path) -> io::Result<u64> {
+     use std::ffi::CString;
+     use std::mem::MaybeUninit;

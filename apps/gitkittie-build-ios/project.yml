@@ -1,0 +1,149 @@
+name: GitKittieBuild
+options:
+  deploymentTarget:
+    iOS: "26.2"
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    exactVersion: 1.20.0
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.20
+  git-pont:
+    url: https://github.com/silvandiepen/git-pont.git
+    branch: master
+  GitKittieKit:
+    path: ../../swift/GitKittieKit
+  GitKanbanKit:
+    path: ../../swift/GitKanbanKit
+targets:
+  GitKittieBuild:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Assets.xcassets
+      - path: Resources
+        excludes:
+          - bin
+          - IndependentSwiftResources
+          - CodexDependencyNotices
+          - PrivacyInfo.xcprivacy
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Resources/bin
+        type: folder
+      - path: Resources/IndependentSwiftResources
+        type: folder
+      - path: Resources/CodexDependencyNotices
+        type: folder
+      - Compiler
+      - ../../swift/GitKittieUI/Theme.swift
+      - ../../swift/TasksUI/DictationButton.swift
+    dependencies:
+      - package: SwiftTerm
+      - package: GitKittieKit
+        product: GitKittieKit
+      - package: GitKanbanKit
+        product: GitKanbanKit
+      - package: git-pont
+        product: GitPontCore
+      - package: git-pont
+        product: GitPontGitHub
+      - package: ZIPFoundation
+      - framework: Frameworks/GitKittieNativeRuntime.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/XToolCompilerEngine.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/ios_system.framework
+        embed: true
+        codeSign: true
+      - framework: Frameworks/codex.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/dash.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/dashA.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/dashB.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/dashC.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/dashD.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/dashE.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/files.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/shell.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/text.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/awk.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/rg.framework
+        link: false
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.build
+        PRODUCT_NAME: GitKittieBuild
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/ProofRunner.h
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: GitKittie Build
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate app ideas and feedback.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Convert your spoken app ideas and feedback into text.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "61"
+  GitKittieBuildUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: GitKittieBuild
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: true
+        PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.build.uitests
+        TEST_TARGET_NAME: GitKittieBuild
+
+schemes:
+  GitKittieBuild:
+    build:
+      targets:
+        GitKittieBuild: all
+        GitKittieBuildUITests: [test]
+    test:
+      targets:
+        - GitKittieBuildUITests

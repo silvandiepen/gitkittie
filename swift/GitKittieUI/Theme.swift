@@ -25,8 +25,7 @@ enum Theme {
     static let stroke = Swatch.stroke.color
     /// The one accent: selection, links, the primary button.
     static let accent = Swatch.accent.color
-    /// The accent for text and symbols on the raised rows of a dark form or sheet (#2C2C2E,
-    /// #3A3A3C), where `accent` is under 4.5:1: 4.6:1 there, 7.8:1 on `window`.
+    /// The accent for readable text and symbols on app surfaces in either appearance.
     static let accentText = Swatch.accentText.color
     /// The accent under white text (a prominent button, a swipe action): 5:1, where white on
     /// `accent` is 3.2:1.
@@ -83,7 +82,7 @@ enum Theme {
         static let bar = Swatch(light: 0xFFFFFF, dark: 0x131C2C, lightHighContrast: 0xFFFFFF, darkHighContrast: 0x141D2E)
         static let stroke = Swatch(light: 0xD9DEE8, dark: 0x232D42, lightHighContrast: 0x6E7A8F, darkHighContrast: 0x6B7A99)
         static let accent = Swatch(light: 0x4F8CFF, dark: 0x4F8CFF, lightHighContrast: 0x1F5BD1, darkHighContrast: 0x4F8CFF)
-        static let accentText = Swatch(light: 0x75A5FF, dark: 0x75A5FF, lightHighContrast: 0x1A4FB8, darkHighContrast: 0x9DC0FF)
+        static let accentText = Swatch(light: 0x1F5BD1, dark: 0x75A5FF, lightHighContrast: 0x1A4FB8, darkHighContrast: 0x9DC0FF)
         static let accentFill = Swatch(light: 0x2B68E0, dark: 0x2B68E0, lightHighContrast: 0x1A4FB8, darkHighContrast: 0x1A4FB8)
 
         /// The surfaces a stroke or an accent is drawn on.

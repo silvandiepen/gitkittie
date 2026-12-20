@@ -1,0 +1,7 @@
+/Frameworks/
+/Resources/
+/*.xcodeproj/
+/SigningRuntime
+/.generated-signing/
+
+__pycache__/

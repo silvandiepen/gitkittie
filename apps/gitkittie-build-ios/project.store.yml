@@ -1,0 +1,5 @@
+# Build/export candidate for distribution review. The development signing and
+# local device tunnel targets are deliberately absent from this project.
+include:
+  - project.yml
+name: GitKittieBuildStore

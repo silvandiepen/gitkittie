@@ -26,6 +26,16 @@ extension View {
 }
 #endif
 
+extension View {
+    @ViewBuilder func mobileTerminalRows() -> some View {
+        #if os(iOS)
+        listRowBackground(MobileTerminalTheme.surface)
+        #else
+        self
+        #endif
+    }
+}
+
 @main
 struct GitKittieTerminalApp: App {
     #if os(macOS)
@@ -2221,19 +2231,21 @@ private struct TerminalSubagentsPanel: View {
                     ContentUnavailableView("No Live Subagent Reports", systemImage: "person.2")
                 } else {
                     List {
-                        Section(sessionName) {
-                            ForEach(TerminalSubagentOrder.rows(roster)) { row in
-                                LabeledContent {
-                                    Label(row.agent.statusLabel, systemImage: row.agent.statusIcon)
-                                        .foregroundStyle(.secondary)
-                                } label: {
-                                    TerminalSubagentText(agent: row.agent)
+                        Group {
+                            Section(sessionName) {
+                                ForEach(TerminalSubagentOrder.rows(roster)) { row in
+                                    LabeledContent {
+                                        Label(row.agent.statusLabel, systemImage: row.agent.statusIcon)
+                                            .foregroundStyle(.secondary)
+                                    } label: {
+                                        TerminalSubagentText(agent: row.agent)
+                                    }
+                                    .padding(.leading, CGFloat(row.depth) * 18)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(row.agent.accessibilitySummary)
                                 }
-                                .padding(.leading, CGFloat(row.depth) * 18)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(row.agent.accessibilitySummary)
                             }
-                        }
+                        }.mobileTerminalRows()
                     }
                 }
             }

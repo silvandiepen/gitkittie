@@ -43,16 +43,18 @@ struct TerminalWakeRelaySettings: View {
     var body: some View {
         TerminalSheet(title: "Wake Relay") {
             Form {
-                LabeledContent("Host", value: host.name)
-                TextField("Wake URL", text: $address)
+                Group {
+                    LabeledContent("Host", value: host.name)
+                    TextField("Wake URL", text: $address)
                     #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
                     #endif
-                Text("Paste the host’s wake link from your Raspberry Pi. Clear the link to turn wake off.")
-                    .foregroundStyle(.secondary)
-                if let issue { Text(issue).foregroundStyle(.orange) }
+                    Text("Paste the host’s wake link from your Raspberry Pi. Clear the link to turn wake off.")
+                        .foregroundStyle(.secondary)
+                    if let issue { Text(issue).foregroundStyle(.orange) }
+                }.mobileTerminalRows()
             }
             .formStyle(.grouped)
         } secondary: {

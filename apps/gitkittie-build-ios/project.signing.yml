@@ -1,0 +1,81 @@
+include:
+  - project.yml
+
+targets:
+  GitKittieBuild:
+    sources:
+      - experiments/baristore/AppleSigningAccount.swift
+      - experiments/baristore/DeviceBuildSetup.swift
+      - experiments/baristore/DeviceInstallConnection.swift
+      - experiments/baristore/DevicePairingView.swift
+      - experiments/baristore/PairingLocalNetwork.swift
+      - experiments/baristore/SigningRuntimeProbe.m
+      - path: SigningRuntime
+        type: folder
+    dependencies:
+      - target: DeviceTunnel
+        embed: true
+      - framework: Frameworks/Python.framework
+        embed: true
+        codeSign: true
+      - framework: Frameworks/Python-_cffi_backend.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/Python-cryptography.hazmat.bindings._openssl.framework
+        link: false
+        embed: true
+        codeSign: true
+      - framework: Frameworks/Python-cryptography.hazmat.bindings._padding.framework
+        link: false
+        embed: true
+        codeSign: true
+    info:
+      path: .generated-signing/GitKittieBuild-Info.plist
+      properties:
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleURLTypes:
+          - CFBundleURLSchemes:
+              - gitkittie-build
+        NSMicrophoneUsageDescription: Dictate app ideas and feedback.
+        NSSpeechRecognitionUsageDescription: Convert your spoken app ideas and feedback into text.
+        NSLocalNetworkUsageDescription: GitKittie Build uses your local network to pair with this iPhone for development.
+        NSBonjourServices:
+          - _remotepairing-pairable-host._tcp
+    entitlements:
+      path: .generated-signing/GitKittieBuild.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) BARISTORE_RUNTIME"
+        HEADER_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Frameworks/Python.framework/Headers"
+        CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER: NO
+        SWIFT_OBJC_BRIDGING_HEADER: experiments/baristore/Signing-Bridging-Header.h
+
+  DeviceTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - experiments/baristore/DeviceTunnel
+    info:
+      path: .generated-signing/DeviceTunnel-Info.plist
+      properties:
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    entitlements:
+      path: .generated-signing/DeviceTunnel.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.hakobs.gitkittie.build.device-tunnel
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "61"

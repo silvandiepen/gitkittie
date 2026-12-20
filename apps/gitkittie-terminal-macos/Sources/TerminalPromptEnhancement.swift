@@ -139,41 +139,43 @@ struct TerminalPromptEnhancementSheet: View {
     var body: some View {
         TerminalSheet(title: "Enhance Prompt") {
             Form {
-                Section {
-                    Picker("Rewrite style", selection: $style) {
-                        ForEach(TerminalPromptStyle.allCases) { choice in Text(choice.rawValue).tag(choice) }
+                Group {
+                    Section {
+                        Picker("Rewrite style", selection: $style) {
+                            ForEach(TerminalPromptStyle.allCases) { choice in Text(choice.rawValue).tag(choice) }
+                        }
+                        .disabled(requestID != nil)
+                        Button("Generate with OpenAI", systemImage: "sparkles") {
+                            issue = nil
+                            suggestion = nil
+                            requestID = UUID()
+                        }
+                        .disabled(!savedKey || requestID != nil || editingKey)
+                    } footer: {
+                        Text("Only this draft is sent to OpenAI. Review the result before using it.")
+                    }
+                    if requestID != nil { ProgressView("Rewriting…") }
+                    if let suggestion {
+                        Section("Suggestion") {
+                            Text(suggestion).textSelection(.enabled)
+                        }
+                    }
+                    if let issue { Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
+                    Section("OpenAI") {
+                        if editingKey {
+                            SecureField("API key", text: $key)
+                                .textContentType(.password)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Save Key", action: save)
+                                .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        } else {
+                            Button("Change API Key") { editingKey = true }
+                            Button("Remove API Key", role: .destructive) { remove() }
+                        }
                     }
                     .disabled(requestID != nil)
-                    Button("Generate with OpenAI", systemImage: "sparkles") {
-                        issue = nil
-                        suggestion = nil
-                        requestID = UUID()
-                    }
-                    .disabled(!savedKey || requestID != nil || editingKey)
-                } footer: {
-                    Text("Only this draft is sent to OpenAI. Review the result before using it.")
-                }
-                if requestID != nil { ProgressView("Rewriting…") }
-                if let suggestion {
-                    Section("Suggestion") {
-                        Text(suggestion).textSelection(.enabled)
-                    }
-                }
-                if let issue { Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
-                Section("OpenAI") {
-                    if editingKey {
-                        SecureField("API key", text: $key)
-                            .textContentType(.password)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Save Key", action: save)
-                            .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    } else {
-                        Button("Change API Key") { editingKey = true }
-                        Button("Remove API Key", role: .destructive) { remove() }
-                    }
-                }
-                .disabled(requestID != nil)
+                }.mobileTerminalRows()
             }
         } secondary: {
             Button("Cancel") { dismiss() }

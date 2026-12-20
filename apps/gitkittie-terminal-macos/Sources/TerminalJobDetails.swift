@@ -32,60 +32,62 @@ struct TerminalJobDetails: View {
     var body: some View {
         TerminalSheet(title: "Job Details") {
             Form {
-                if let record {
-                    Section {
-                        LabeledContent("Host", value: host.name)
-                        LabeledContent("Project", value: record.project)
-                        LabeledContent("Profile", value: record.profile)
-                        if record.isolation == "offline" {
-                            LabeledContent("Workload", value: record.kind == "agent" ? "Agent · Offline" : "Command · Offline")
-                        }
-                        #if os(macOS)
-                        LabeledContent("Status") {
-                            Text(record.state.capitalized)
-                                .accessibilityLabel("Job status, \(record.state.capitalized)")
-                                .accessibilityIdentifier("job-status")
-                        }
-                        #else
-                        LabeledContent("Status", value: record.state.capitalized)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("Job status")
-                            .accessibilityValue(record.state.capitalized)
-                            .accessibilityIdentifier("job-status")
-                        #endif
-                        if let code = record.exit_status { LabeledContent("Exit status", value: String(code)) }
-                        if let message = record.message { Text(message).foregroundStyle(.secondary) }
-                        if let terminalError = record.terminal_error {
-                            Text(terminalError).foregroundStyle(.orange)
-                        }
-                    }
-                    Section("Source") {
-                        Text(record.revision).font(.caption.monospaced()).textSelection(.enabled)
-                        if let parent = resolveParent(record.parent) {
-                            Button {
-                                dismiss()
-                                parent.open()
-                            } label: {
-                                LabeledContent("Parent session", value: parent.name)
+                Group {
+                    if let record {
+                        Section {
+                            LabeledContent("Host", value: host.name)
+                            LabeledContent("Project", value: record.project)
+                            LabeledContent("Profile", value: record.profile)
+                            if record.isolation == "offline" {
+                                LabeledContent("Workload", value: record.kind == "agent" ? "Agent · Offline" : "Command · Offline")
                             }
-                            .accessibilityIdentifier("job-open-parent")
-                        } else {
-                            LabeledContent("Parent session", value: record.parent)
-                                .textSelection(.enabled)
+                        #if os(macOS)
+                            LabeledContent("Status") {
+                                Text(record.state.capitalized)
+                                    .accessibilityLabel("Job status, \(record.state.capitalized)")
+                                    .accessibilityIdentifier("job-status")
+                            }
+                        #else
+                            LabeledContent("Status", value: record.state.capitalized)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("Job status")
+                                .accessibilityValue(record.state.capitalized)
+                                .accessibilityIdentifier("job-status")
+                        #endif
+                            if let code = record.exit_status { LabeledContent("Exit status", value: String(code)) }
+                            if let message = record.message { Text(message).foregroundStyle(.secondary) }
+                            if let terminalError = record.terminal_error {
+                                Text(terminalError).foregroundStyle(.orange)
+                            }
                         }
-                        LabeledContent("Job ID", value: id)
-                        if let artifact = record.artifact { LabeledContent("Patch", value: artifact) }
-                    }
-                    if record.active && record.can_cancel {
-                        Button(record.cancel_requested ? "Cancellation Requested" : "Cancel Job…", role: .destructive) {
-                            confirming = true
+                        Section("Source") {
+                            Text(record.revision).font(.caption.monospaced()).textSelection(.enabled)
+                            if let parent = resolveParent(record.parent) {
+                                Button {
+                                    dismiss()
+                                    parent.open()
+                                } label: {
+                                    LabeledContent("Parent session", value: parent.name)
+                                }
+                                .accessibilityIdentifier("job-open-parent")
+                            } else {
+                                LabeledContent("Parent session", value: record.parent)
+                                    .textSelection(.enabled)
+                            }
+                            LabeledContent("Job ID", value: id)
+                            if let artifact = record.artifact { LabeledContent("Patch", value: artifact) }
                         }
-                        .disabled(cancelling || record.cancel_requested)
+                        if record.active && record.can_cancel {
+                            Button(record.cancel_requested ? "Cancellation Requested" : "Cancel Job…", role: .destructive) {
+                                confirming = true
+                            }
+                            .disabled(cancelling || record.cancel_requested)
+                        }
+                    } else if problem == nil {
+                        ProgressView()
                     }
-                } else if problem == nil {
-                    ProgressView()
-                }
-                if let problem { Text(problem).foregroundStyle(.orange) }
+                    if let problem { Text(problem).foregroundStyle(.orange) }
+                }.mobileTerminalRows()
             }
             .formStyle(.grouped)
         } secondary: {

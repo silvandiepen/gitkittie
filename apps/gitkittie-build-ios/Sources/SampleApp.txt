@@ -1,0 +1,82 @@
+// Minimal declarations for the public iOS APIs used by this development sample.
+// This keeps the first Clang/LLD probe independent of a copied Apple SDK.
+typedef struct { double x, y; } Point;
+typedef struct { double width, height; } Size;
+typedef struct { Point origin; Size size; } Rect;
+@class NSString, UIColor, UIView, UIWindow, UIViewController;
+#if GITKITTIE_INDEPENDENT_SWIFT
+extern int gk_count(int);
+#endif
+extern int UIApplicationMain(int, char **, NSString *, NSString *);
+extern NSString *NSHomeDirectory(void);
+__attribute__((objc_root_class)) @interface NSObject
++ (instancetype)alloc;
+- (instancetype)init;
+@end
+@interface NSString : NSObject
+#if GITKITTIE_INDEPENDENT_SWIFT
++ (NSString *)stringWithFormat:(NSString *)format, ...;
+#endif
+- (NSString *)stringByAppendingPathComponent:(NSString *)component;
+- (signed char)writeToFile:(NSString *)path atomically:(signed char)atomically
+                 encoding:(unsigned long)encoding error:(void *)error;
+@end
+@interface UIViewController : NSObject
+- (UIView *)view;
+@end
+@interface UIView : NSObject
+- (void)setBackgroundColor:(UIColor *)color;
+- (void)addSubview:(UIView *)view;
+@end
+@interface UIWindow : UIView
+- (instancetype)initWithFrame:(Rect)frame;
+- (void)setRootViewController:(UIViewController *)controller;
+- (void)makeKeyAndVisible;
+@end
+@interface UILabel : UIView
+- (instancetype)initWithFrame:(Rect)frame;
+- (void)setText:(NSString *)text;
+@end
+@interface UIScreen : NSObject
++ (UIScreen *)mainScreen;
+- (Rect)bounds;
+@end
+@interface UIColor : NSObject
++ (UIColor *)systemBackgroundColor;
+@end
+@protocol UIApplicationDelegate
+@end
+@interface CompilerSampleDelegate : NSObject <UIApplicationDelegate> {
+    UIWindow *window;
+}
+- (UIWindow *)window;
+@end
+@implementation CompilerSampleDelegate
+- (UIWindow *)window { return window; }
+- (_Bool)application:(id)application didFinishLaunchingWithOptions:(id)options {
+    window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+    UIViewController *controller = [[UIViewController alloc] init];
+    UIView *view = [controller view];
+    [view setBackgroundColor:[UIColor systemBackgroundColor]];
+    UILabel *label = [[UILabel alloc] initWithFrame:(Rect){{28, 140}, {330, 32}}];
+#if GITKITTIE_INDEPENDENT_SWIFT
+    NSString *message = [NSString stringWithFormat:@"Independent Swift result: %d", gk_count(41)];
+    [label setText:message];
+#else
+    [label setText:@"Built on this iPhone"];
+#endif
+    [view addSubview:label];
+    [window setRootViewController:controller];
+    [window makeKeyAndVisible];
+    NSString *receipt = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/launch-result.txt"];
+#if GITKITTIE_INDEPENDENT_SWIFT
+    [message writeToFile:receipt atomically:1 encoding:4 error:0];
+#else
+    [@"Built on this iPhone\n" writeToFile:receipt atomically:1 encoding:4 error:0];
+#endif
+    return 1;
+}
+@end
+int main(int argc, char **argv) {
+    @autoreleasepool { return UIApplicationMain(argc, argv, 0, @"CompilerSampleDelegate"); }
+}
