@@ -69,7 +69,7 @@ only ever makes a device, never a push token.
 | `DELETE /me` | a device signs itself out (the only way a device revokes itself) |
 | `POST /login/:secret/token` | app sign-in: `{name?, platform?}` spends the link, returns `{token, id, name, manage, platform}` once (no auth) |
 | `GET /devices` | devices with platform, last used, `manage`, `current` (manage) |
-| `POST /login-links` | `{name, ttl_seconds, manage?}` (default 900 s, max 7 days) returns `{url, expires_at}`. A device without manage may use it too: at most 5 minutes, and `manage` is refused |
+| `POST /login-links` | `{name, ttl_seconds, manage?}` (default 900 s, max 7 days) returns `{url, expires_at}`. A device without manage may use it too: at most 5 minutes, one open link each, 5 an hour for all such devices together (then 429), and `manage` is refused |
 | `GET /tokens`, `POST /tokens`, `DELETE /tokens/:id` | tokens; create returns the push secret once; revoke a push token or device; revoking your own token is a 400 (manage) |
 | `GET /settings`, `PUT /settings/retention` | retention per app + channel `{app, channel, keep \| null}`, stored in D1, falls back to `RETENTION_KEEP` (manage) |
 

@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { availability } from "../src/availability.js";
-import { createToken, platformFromUserAgent } from "../src/auth.js";
+import { DEVICE_LINKS_PER_HOUR, createToken, platformFromUserAgent } from "../src/auth.js";
 import { bearer, call, push, pushToken } from "./helpers.js";
 
 const json = { "Content-Type": "application/json" };
@@ -71,6 +71,35 @@ describe("manage devices", () => {
     expect((await call("/api/v1/me", { method: "DELETE", headers: bearer(reader.token) })).status).toBe(200);
     expect((await ask({ name: "late" })).status).toBe(401);
     expect((await call("/api/v1/me", { headers: bearer(phone.token) })).status).toBe(200);
+  });
+
+  it("limits the links of devices without manage: one open each, and a few an hour together", async () => {
+    // Links other tests made count too.
+    await env.DB.prepare("UPDATE login_links SET created_at = created_at - 7200").run();
+    const admin = await pushToken();
+    const first = await appDevice(admin, "Mac", false);
+    const spend = (path: string) => call(`/api${path.replace("/login", "/v1/login")}/token`, { method: "POST", headers: json, body: "{}" });
+
+    const old = await link(first.token, { name: "one" });
+    const next = await link(first.token, { name: "two" });
+    expect((await spend(old)).status).toBe(410);
+    const added = await spend(next);
+    expect(added.status).toBe(201);
+
+    // The added device shares the same limit, also when all ask at once.
+    const second = (await added.json()) as Signed;
+    const ask = (token: string) => call("/api/v1/login-links", { method: "POST", headers: bearer(token, json), body: JSON.stringify({ name: "x" }) });
+    const answers = await Promise.all([first, second, first, second, first, second].map((device) => ask(device.token)));
+    expect(answers.filter((answer) => answer.status === 201)).toHaveLength(DEVICE_LINKS_PER_HOUR - 2);
+    expect(answers.filter((answer) => answer.status === 429)).toHaveLength(6 - (DEVICE_LINKS_PER_HOUR - 2));
+    const open = await env.DB.prepare("SELECT created_by, COUNT(*) AS n FROM login_links WHERE created_by IN (?, ?) AND used_at IS NULL AND expires_at >= ? GROUP BY created_by")
+      .bind(first.id, second.id, Math.floor(Date.now() / 1000)).all<{ n: number }>();
+    expect(open.results.every((row) => row.n === 1)).toBe(true);
+
+    // Who may manage has no such limit, and an hour later there is room again.
+    expect((await ask(admin)).status).toBe(201);
+    await env.DB.prepare("UPDATE login_links SET created_at = created_at - 3600").run();
+    expect((await ask(second.token)).status).toBe(201);
   });
 
   it("a link without manage makes a read-only device; with manage it may manage", async () => {
