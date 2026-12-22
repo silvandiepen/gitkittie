@@ -7,6 +7,10 @@ export const DEVICE_COOKIE = "shelf_device";
 export const DEVICE_COOKIE_SECONDS = 365 * 24 * 3600;
 export const DEFAULT_LINK_SECONDS = 15 * 60;
 export const MAX_LINK_SECONDS = 7 * 24 * 3600;
+/** The longest a link lives that a device without `manage` makes for another device. */
+export const DEVICE_LINK_SECONDS = 5 * 60;
+/** How many of those links all devices without `manage` can make in an hour, together. */
+export const DEVICE_LINKS_PER_HOUR = 5;
 
 interface TokenRow {
   id: string;
@@ -100,6 +104,32 @@ export async function createLoginLink(
     .bind(ulid(), await sha256Hex(secret), name, createdBy, now, expiresAt, manage ? 1 : 0)
     .run();
   return { secret, expiresAt };
+}
+
+/**
+ * A login link made by a device without `manage`. Its earlier unused link stops working, so it has at most one open. The
+ * hourly limit counts all such devices together: per device, each added one could add five more. Null when it is reached.
+ */
+export async function createDeviceLink(
+  env: Env, name: string, createdBy: string, ttlSeconds: number, now = Math.floor(Date.now() / 1000),
+): Promise<{ secret: string; expiresAt: number } | null> {
+  const secret = randomSecret("shelf_link");
+  const expiresAt = now + ttlSeconds;
+  const id = ulid();
+  // One transaction, and the limit is part of the INSERT, so requests at the same moment can't get past it.
+  const [made] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO login_links (id, sha256, name, created_by, created_at, expires_at, manage)
+       SELECT ?, ?, ?, ?, ?, ?, 0 WHERE (
+         SELECT COUNT(*) FROM login_links JOIN tokens ON tokens.id = login_links.created_by
+         WHERE tokens.kind = 'device' AND tokens.manage = 0 AND login_links.created_at > ?) < ?`,
+    ).bind(id, await sha256Hex(secret), name, createdBy, now, expiresAt, now - 3600, DEVICE_LINKS_PER_HOUR),
+    env.DB.prepare(
+      `UPDATE login_links SET expires_at = ? WHERE created_by = ? AND id <> ? AND used_at IS NULL AND expires_at >= ?
+       AND EXISTS (SELECT 1 FROM login_links WHERE id = ?)`,
+    ).bind(now - 1, createdBy, id, now, id),
+  ]);
+  return made!.meta.changes === 1 ? { secret, expiresAt } : null;
 }
 
 /** Spend a login link exactly once. The UPDATE is the lock: only one caller can flip used_at. */

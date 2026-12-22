@@ -36,11 +36,10 @@ describe("auth", () => {
     expect(rows.results[0]!.sha256).not.toContain(secret);
   });
 
-  it("lets a device token read but not push, delete or mint links", async () => {
+  it("lets a device token read but not push or delete", async () => {
     const device = (await createToken(env, "reader", "device")).secret;
     expect((await call("/api/v1/apps", { headers: bearer(device) })).status).toBe(200);
     expect((await call("/api/v1/uploads", { method: "POST", headers: bearer(device), body: "{}" })).status).toBe(403);
-    expect((await call("/api/v1/login-links", { method: "POST", headers: bearer(device), body: "{}" })).status).toBe(403);
     expect((await call("/api/v1/builds/x", { method: "DELETE", headers: bearer(device) })).status).toBe(403);
   });
 });

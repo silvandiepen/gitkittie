@@ -41,6 +41,13 @@ would be useless for them, but a push token in a Keychain on every phone would b
 mint login links (devices, at most manage) and push tokens, as the app's Push tokens tab requires; that is the line: manage
 cannot create a kind the shelf does not already hand out to Sil's own devices.
 
+**Any signed-in device can add one more device.** Muler hands a new iPhone its DevShelf sign-in from the Mac (MULE-152). The Mac
+asks for a link that works once and lives at most 5 minutes, instead of copying its own token: every device keeps its own
+row, name and revoke. Such a link never carries `manage`.
+A new link replaces the device's open one, and all devices without manage together can make 5 an hour, so a stolen device
+cannot fill the shelf with new ones. Revoking a device does not revoke the devices it added; those are
+listed separately, and the audit log says who made the link.
+
 **Self-revoke needs `DELETE /me`.** Revoking by id refuses the caller's own token with a message, so a stray tap cannot lock the
 device out; signing out is a separate, explicit call. The web shows Sign out instead of Revoke on this device's row.
 
