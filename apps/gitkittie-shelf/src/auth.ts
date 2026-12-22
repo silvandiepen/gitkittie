@@ -7,6 +7,8 @@ export const DEVICE_COOKIE = "shelf_device";
 export const DEVICE_COOKIE_SECONDS = 365 * 24 * 3600;
 export const DEFAULT_LINK_SECONDS = 15 * 60;
 export const MAX_LINK_SECONDS = 7 * 24 * 3600;
+/** The longest a link lives that a device without `manage` makes for another device. */
+export const DEVICE_LINK_SECONDS = 5 * 60;
 
 interface TokenRow {
   id: string;

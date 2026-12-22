@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { deleteCookie, setCookie } from "hono/cookie";
 import {
-  DEFAULT_LINK_SECONDS, DEVICE_COOKIE, DEVICE_COOKIE_SECONDS, MAX_LINK_SECONDS, audit, authenticate, createLoginLink, createToken,
+  DEFAULT_LINK_SECONDS, DEVICE_COOKIE, DEVICE_COOKIE_SECONDS, DEVICE_LINK_SECONDS, MAX_LINK_SECONDS, audit, authenticate, createLoginLink, createToken,
   loginLinkValid, parsePlatform, platformFromUserAgent, redeemLoginLink, requireManage, requirePrincipal, requirePush,
 } from "./auth.js";
 import {
@@ -369,14 +369,17 @@ api.get("/devices", async (c) => {
 });
 
 api.post("/login-links", async (c) => {
-  const principal = requireManage(c);
+  // Any signed-in device may add one more device next to it, so nobody types a link: without `manage`, and only for minutes.
+  const principal = requirePrincipal(c);
   if (principal instanceof Response) return principal;
   const body = (await c.req.json().catch(() => null)) as { name?: string; ttl_seconds?: number; manage?: boolean } | null;
   const name = body?.name?.trim();
   if (!name) return c.json({ error: "name is required" }, 400);
   // A link only ever makes a device, with at most manage. There is no way to mint a push token from a link.
   const manage = body?.manage === true;
-  const ttl = Math.min(Math.max(Math.floor(Number(body?.ttl_seconds ?? DEFAULT_LINK_SECONDS)) || DEFAULT_LINK_SECONDS, 60), MAX_LINK_SECONDS);
+  if (manage && !principal.manage) return c.json({ error: "this device may not manage the shelf" }, 403);
+  const longest = principal.manage ? MAX_LINK_SECONDS : DEVICE_LINK_SECONDS;
+  const ttl = Math.min(Math.max(Math.floor(Number(body?.ttl_seconds ?? DEFAULT_LINK_SECONDS)) || DEFAULT_LINK_SECONDS, 60), longest);
   const link = await createLoginLink(c.env, name.slice(0, 80), principal.tokenId, ttl, undefined, manage);
   await audit(c.env, principal.tokenId, "login-link", name, `${ttl}s${manage ? " manage" : ""}`);
   return c.json({ url: `${new URL(c.req.url).origin}/login/${link.secret}`, name, manage, expires_at: link.expiresAt }, 201);

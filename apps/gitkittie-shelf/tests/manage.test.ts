@@ -52,6 +52,27 @@ describe("availability (pure)", () => {
 });
 
 describe("manage devices", () => {
+  it("lets a device without manage add one more device, for minutes and without manage", async () => {
+    const reader = await appDevice(await pushToken(), "Mac", false);
+    const ask = (body: Record<string, unknown>) =>
+      call("/api/v1/login-links", { method: "POST", headers: bearer(reader.token, json), body: JSON.stringify(body) });
+    expect((await ask({ name: "iPhone", manage: true })).status).toBe(403);
+
+    for (const ttl of [undefined, 7 * 86400]) {
+      const made = (await (await ask({ name: "iPhone", ttl_seconds: ttl })).json()) as { manage: boolean; expires_at: number };
+      expect(made.manage).toBe(false);
+      expect(made.expires_at - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(300);
+    }
+
+    const phone = await appDevice(reader.token, "iPhone", false, "ios");
+    expect(phone.manage).toBe(false);
+    expect(phone.id).not.toBe(reader.id);
+    // Each has its own sign-in: signing out on the Mac leaves the iPhone signed in.
+    expect((await call("/api/v1/me", { method: "DELETE", headers: bearer(reader.token) })).status).toBe(200);
+    expect((await ask({ name: "late" })).status).toBe(401);
+    expect((await call("/api/v1/me", { headers: bearer(phone.token) })).status).toBe(200);
+  });
+
   it("a link without manage makes a read-only device; with manage it may manage", async () => {
     const admin = await pushToken();
     const reader = await appDevice(admin, "Reader", false);

@@ -37,7 +37,7 @@ Files are R2 objects at `builds/<app>/<channel>/<platform>/<build id>/<file>`; i
 - **Device token** (`shelf_dev_…`): Sil's phones and Macs. Read access, plus management when its login link said `manage` (migration 0002; older devices stay read-only). The platform it signed in from (`ios`, `macos`, `other`) is recorded: from the app's request, or from the browser's User-Agent plus `navigator.maxTouchPoints` (an iPad on desktop-class Safari reports a Mac UA; touch tells them apart). Held as an HttpOnly, Secure,
   SameSite=Lax cookie for one year, or sent as a bearer by the in-app update bar (phase 2).
   Obtained through a **login link**: `shelf login-link --name "iPhone 18"` creates a single-use
-  link (15 minutes by default, configurable up to 7 days). Opening it shows a button; the POST spends
+  link (15 minutes by default, configurable up to 7 days; at most 5 minutes when a device without `manage` makes it). Opening it shows a button; the POST spends
   it and sets the cookie. Devices are listed and revocable on `/devices` and with `shelf revoke`.
 - **Signed URLs**: `installd` fetches the itms-services manifest and the IPA without cookies, so
   `/dl/<build>/manifest.plist` and `/dl/<build>/<file>` carry `exp` and an HMAC-SHA256 of
