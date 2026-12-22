@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 const USAGE = `shelf <command>
 
   push <file.ipa|file.zip> --app <key> [--channel dev] [--branch B] [--commit C] [--notes TEXT] [--name NAME]
-  login-link --name "iPhone 18" [--ttl 15m|24h|900]   one-time link that signs a device in
+  login-link --name "iPhone 18" [--ttl 15m|24h|900] [--manage]   one-time link that signs a device in (--manage: it may manage the shelf)
   apps                                                 apps and their latest builds
   builds <app> [--channel dev] [--platform ios]
   delete <build-id>
@@ -173,7 +173,7 @@ async function main() {
     allowPositionals: true,
     options: {
       app: { type: "string" }, channel: { type: "string" }, platform: { type: "string" }, branch: { type: "string" }, commit: { type: "string" },
-      notes: { type: "string" }, name: { type: "string" }, ttl: { type: "string" }, json: { type: "boolean" },
+      notes: { type: "string" }, name: { type: "string" }, ttl: { type: "string" }, manage: { type: "boolean" }, json: { type: "boolean" },
     },
   });
   switch (command) {
@@ -181,8 +181,8 @@ async function main() {
       return push(positionals, values);
     case "login-link": {
       if (!values.name) fail('usage: shelf login-link --name "iPhone 18" [--ttl 15m|24h]');
-      const link = await api("POST", "/api/v1/login-links", { json: { name: values.name, ttl_seconds: ttlSeconds(values.ttl ?? "15m") } });
-      console.error(`valid until ${when(link.expires_at)} UTC, works once`);
+      const link = await api("POST", "/api/v1/login-links", { json: { name: values.name, ttl_seconds: ttlSeconds(values.ttl ?? "15m"), manage: values.manage === true } });
+      console.error(`valid until ${when(link.expires_at)} UTC, works once${link.manage ? ", the device may manage the shelf" : ""}`);
       return console.log(link.url);
     }
     case "apps": {

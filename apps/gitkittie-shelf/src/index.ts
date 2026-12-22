@@ -1,14 +1,16 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { deleteCookie, setCookie } from "hono/cookie";
 import {
-  DEFAULT_LINK_SECONDS, DEVICE_COOKIE, DEVICE_COOKIE_SECONDS, MAX_LINK_SECONDS, audit, authenticate, createLoginLink, createToken,
-  loginLinkValid, redeemLoginLink, requirePrincipal, requirePush,
+  DEFAULT_LINK_SECONDS, DEVICE_COOKIE, DEVICE_COOKIE_SECONDS, DEVICE_LINK_SECONDS, MAX_LINK_SECONDS, audit, authenticate, createDeviceLink, createLoginLink, createToken,
+  loginLinkValid, parsePlatform, platformFromUserAgent, redeemLoginLink, requireManage, requirePrincipal, requirePush,
 } from "./auth.js";
-import { applyRetention, buildJson, deleteBuilds, getApp, getBuild, latestBuild, latestPerTarget, listApps, listBuilds } from "./builds.js";
+import {
+  applyRetention, buildJson, deleteBuilds, getApp, getBuild, latestBuild, latestPerTarget, listApps, listBuilds, listRetention, setRetention,
+} from "./builds.js";
 import { signedUrl, verifySigned } from "./signing.js";
-import { CHANNELS, PLATFORMS, type AppEnv, type Build, type Env } from "./types.js";
+import { CHANNELS, PLATFORMS, type AppEnv, type Build, type DevicePlatform, type Env, type Principal } from "./types.js";
 import { uploads } from "./uploads.js";
-import { appPage, devicesPage, homePage, loginFailedPage, loginPage, signedOutPage, type DeviceRow, type Links } from "./ui.js";
+import { INVITE_LIFETIMES, appPage, devicesPage, forbiddenPage, homePage, loginFailedPage, loginPage, signedOutPage, type DeviceRow, type Invite, type Links } from "./ui.js";
 
 const app = new Hono<AppEnv>();
 
@@ -58,12 +60,13 @@ function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[ch]!);
 }
 
+/** `bundle-version` is the build number: the version stays the same between builds, and iOS may then take an update for the app it has. */
 function manifestXml(build: Build, name: string, ipaUrl: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>items</key><array><dict>
 <key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>${escapeXml(ipaUrl)}</string></dict></array>
-<key>metadata</key><dict><key>bundle-identifier</key><string>${escapeXml(build.bundle_id)}</string><key>bundle-version</key><string>${escapeXml(build.version)}</string><key>kind</key><string>software</string><key>title</key><string>${escapeXml(name)}</string></dict>
+<key>metadata</key><dict><key>bundle-identifier</key><string>${escapeXml(build.bundle_id)}</string><key>bundle-version</key><string>${escapeXml(build.build_number)}</string><key>kind</key><string>software</string><key>title</key><string>${escapeXml(name)}</string></dict>
 </dict></array></dict></plist>
 `;
 }
@@ -112,7 +115,10 @@ app.get("/login/:secret", async (c) => {
 });
 
 app.post("/login/:secret", async (c) => {
-  const result = await redeemLoginLink(c.env, c.req.param("secret"));
+  const form = await c.req.parseBody().catch(() => ({}) as Record<string, string | File>);
+  const touch = Number.parseInt(typeof form.touch === "string" ? form.touch : "0", 10) || 0;
+  const platform = platformFromUserAgent(c.req.header("user-agent"), touch);
+  const result = await redeemLoginLink(c.env, c.req.param("secret"), undefined, { platform });
   if (!result) return c.html(loginFailedPage(), 410);
   setCookie(c, DEVICE_COOKIE, result.deviceSecret, {
     httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: DEVICE_COOKIE_SECONDS,
@@ -120,14 +126,25 @@ app.post("/login/:secret", async (c) => {
   return c.redirect("/", 303);
 });
 
+/**
+ * The platform a signed-in credential is viewing from: what the device recorded at sign-in, else the
+ * User-Agent (a Mac is a Mac without touch data), else unknown, for which every build keeps its normal action.
+ */
+function viewerPlatform(principal: Principal, userAgent: string | undefined): DevicePlatform | null {
+  if (principal.platform && principal.platform !== "other") return principal.platform;
+  if (principal.kind === "push") return null;
+  const guessed = platformFromUserAgent(userAgent);
+  return guessed === "other" ? null : guessed;
+}
+
 // --- web ----------------------------------------------------------------------------------
 
 app.get("/", async (c) => {
   if (!c.get("principal")) return c.html(signedOutPage(), 401);
   const [apps, latest] = await Promise.all([listApps(c.env), latestPerTarget(c.env)]);
-  const dev = latest.filter((build) => build.channel === "dev");
-  const links = await linksFor(c.env, new URL(c.req.url).origin, dev);
-  return c.html(homePage(apps, latest, links));
+  const principal = c.get("principal")!;
+  const links = await linksFor(c.env, new URL(c.req.url).origin, latest);
+  return c.html(homePage(apps, latest, links, viewerPlatform(principal, c.req.header("user-agent")), principal.manage));
 });
 
 app.get("/apps/:app", async (c) => {
@@ -140,7 +157,8 @@ app.get("/apps/:app", async (c) => {
   const channel = requested && channels.includes(requested as never) ? requested : (channels[0] ?? "dev");
   const builds = all.filter((build) => build.channel === channel);
   const links = await linksFor(c.env, new URL(c.req.url).origin, builds);
-  return c.html(appPage(found, channels.length ? channels : ["dev"], channel, builds, links));
+  const principal = c.get("principal")!;
+  return c.html(appPage(found, channels.length ? channels : ["dev"], channel, builds, links, viewerPlatform(principal, c.req.header("user-agent")), principal.manage));
 });
 
 app.get("/apps/:app/icon.png", async (c) => {
@@ -151,22 +169,56 @@ app.get("/apps/:app/icon.png", async (c) => {
 });
 
 async function deviceRows(env: Env): Promise<DeviceRow[]> {
-  const { results } = await env.DB.prepare("SELECT id, name, created_at, last_used_at FROM tokens WHERE kind = 'device' AND revoked_at IS NULL ORDER BY created_at DESC").all<DeviceRow>();
+  const { results } = await env.DB.prepare(
+    "SELECT id, name, created_at, last_used_at, manage, platform FROM tokens WHERE kind = 'device' AND revoked_at IS NULL ORDER BY created_at DESC",
+  ).all<DeviceRow>();
   return results;
 }
 
-app.get("/devices", async (c) => {
+/** The web's management pages: signed out gets the sign-in hint, a read-only device gets "not allowed". */
+function webManager(c: Context<AppEnv>): Principal | Response {
   const principal = c.get("principal");
   if (!principal) return c.html(signedOutPage(), 401);
+  if (!principal.manage) return c.html(forbiddenPage(), 403);
+  return principal;
+}
+
+app.get("/devices", async (c) => {
+  const principal = webManager(c);
+  if (principal instanceof Response) return principal;
   return c.html(devicesPage(await deviceRows(c.env), principal.tokenId));
 });
 
+app.post("/devices/invite", async (c) => {
+  const principal = webManager(c);
+  if (principal instanceof Response) return principal;
+  const form = await c.req.parseBody().catch(() => ({}) as Record<string, string | File>);
+  const name = (typeof form.name === "string" ? form.name : "").trim().slice(0, 80);
+  const ttl = Number.parseInt(typeof form.ttl === "string" ? form.ttl : "", 10);
+  const manage = form.manage === "1";
+  const devices = await deviceRows(c.env);
+  if (!name) return c.html(devicesPage(devices, principal.tokenId, undefined, null, "Give the device a name."), 400);
+  if (!INVITE_LIFETIMES.some((entry) => entry.seconds === ttl)) return c.html(devicesPage(devices, principal.tokenId, undefined, null, "Choose how long the invitation is valid."), 400);
+  const link = await createLoginLink(c.env, name, principal.tokenId, ttl, undefined, manage);
+  await audit(c.env, principal.tokenId, "login-link", name, `${ttl}s${manage ? " manage" : ""}`);
+  const invite: Invite = { url: `${new URL(c.req.url).origin}/login/${link.secret}`, name, expiresAt: link.expiresAt, manage };
+  return c.html(devicesPage(devices, principal.tokenId, undefined, invite));
+});
+
 app.post("/devices/:id/revoke", async (c) => {
-  const principal = c.get("principal");
-  if (!principal) return c.html(signedOutPage(), 401);
+  const principal = webManager(c);
+  if (principal instanceof Response) return principal;
+  if (principal.tokenId === c.req.param("id")) return c.html(devicesPage(await deviceRows(c.env), principal.tokenId, undefined, null, "Use Sign out to remove this device."), 400);
   await revoke(c.env, principal.tokenId, c.req.param("id"), "device");
-  if (principal.tokenId === c.req.param("id")) deleteCookie(c, DEVICE_COOKIE, { path: "/" });
   return c.redirect("/devices", 303);
+});
+
+app.post("/signout", async (c) => {
+  const principal = c.get("principal");
+  if (!principal || principal.kind !== "device") return c.redirect("/", 303);
+  await revoke(c.env, principal.tokenId, principal.tokenId, "device");
+  deleteCookie(c, DEVICE_COOKIE, { path: "/" });
+  return c.redirect("/", 303);
 });
 
 async function revoke(env: Env, by: string, id: string, kind: "device" | "push"): Promise<boolean> {
@@ -183,7 +235,27 @@ const api = new Hono<AppEnv>();
 
 api.get("/me", (c) => {
   const principal = requirePrincipal(c);
-  return principal instanceof Response ? principal : c.json({ kind: principal.kind, name: principal.name, id: principal.tokenId });
+  return principal instanceof Response
+    ? principal
+    : c.json({ kind: principal.kind, name: principal.name, id: principal.tokenId, manage: principal.manage, platform: principal.platform });
+});
+
+// A device signs itself out. Revoking by id is refused for the caller's own token (see DELETE /tokens/:id).
+api.delete("/me", async (c) => {
+  const principal = requirePrincipal(c);
+  if (principal instanceof Response) return principal;
+  if (principal.kind !== "device") return c.json({ error: "only a device can sign itself out" }, 400);
+  await revoke(c.env, principal.tokenId, principal.tokenId, "device");
+  return c.json({ ok: true });
+});
+
+// App sign-in: the same single-use link as the web, spent by POST, answered with the device token for the Keychain.
+api.post("/login/:secret/token", async (c) => {
+  const body = (await c.req.json().catch(() => null)) as { name?: string; platform?: string } | null;
+  const platform = parsePlatform(body?.platform) ?? platformFromUserAgent(c.req.header("user-agent"));
+  const result = await redeemLoginLink(c.env, c.req.param("secret"), undefined, { platform, name: typeof body?.name === "string" ? body.name : undefined });
+  if (!result) return c.json({ error: "this link is not valid any more" }, 410);
+  return c.json({ token: result.deviceSecret, id: result.deviceId, name: result.name, manage: result.manage, platform }, 201);
 });
 
 api.get("/apps", async (c) => {
@@ -236,7 +308,7 @@ api.delete("/builds/:id", async (c) => {
 });
 
 api.post("/retention", async (c) => {
-  const principal = requirePush(c);
+  const principal = requireManage(c);
   if (principal instanceof Response) return principal;
   const targets = await c.env.DB.prepare("SELECT DISTINCT app, channel, platform FROM builds").all<{ app: string; channel: string; platform: string }>();
   const pruned: string[] = [];
@@ -260,14 +332,14 @@ api.put("/apps/:app/icon", async (c) => {
 api.route("/uploads", uploads);
 
 api.get("/tokens", async (c) => {
-  const principal = requirePush(c);
+  const principal = requireManage(c);
   if (principal instanceof Response) return principal;
-  const { results } = await c.env.DB.prepare("SELECT id, name, kind, created_at, last_used_at, revoked_at FROM tokens ORDER BY created_at DESC").all();
-  return c.json({ tokens: results });
+  const { results } = await c.env.DB.prepare("SELECT id, name, kind, manage, platform, created_at, last_used_at, revoked_at FROM tokens ORDER BY created_at DESC").all();
+  return c.json({ tokens: results.map((row) => ({ ...row, manage: row.kind === "push" || row.manage === 1, current: row.id === principal.tokenId })) });
 });
 
 api.post("/tokens", async (c) => {
-  const principal = requirePush(c);
+  const principal = requireManage(c);
   if (principal instanceof Response) return principal;
   const body = (await c.req.json().catch(() => null)) as { name?: string } | null;
   const name = body?.name?.trim();
@@ -278,32 +350,64 @@ api.post("/tokens", async (c) => {
 });
 
 api.delete("/tokens/:id", async (c) => {
-  const principal = requirePush(c);
+  const principal = requireManage(c);
   if (principal instanceof Response) return principal;
   const id = c.req.param("id");
   const row = await c.env.DB.prepare("SELECT kind FROM tokens WHERE id = ?").bind(id).first<{ kind: "push" | "device" }>();
   if (!row) return c.json({ error: "no such token" }, 404);
-  if (row.kind === "push" && id === principal.tokenId) return c.json({ error: "a push token cannot revoke itself" }, 400);
+  if (id === principal.tokenId) {
+    return c.json({ error: principal.kind === "device" ? "this is the device you are using; sign out with DELETE /api/v1/me" : "a push token cannot revoke itself" }, 400);
+  }
   await revoke(c.env, principal.tokenId, id, row.kind);
   return c.json({ ok: true });
 });
 
 api.get("/devices", async (c) => {
-  const principal = requirePrincipal(c);
+  const principal = requireManage(c);
   if (principal instanceof Response) return principal;
-  return c.json({ devices: await deviceRows(c.env) });
+  const devices = await deviceRows(c.env);
+  return c.json({ devices: devices.map((device) => ({ ...device, manage: device.manage === 1, current: device.id === principal.tokenId })) });
 });
 
 api.post("/login-links", async (c) => {
-  const principal = requirePush(c);
+  // Any signed-in device may add one more device next to it, so nobody types a link: without `manage`, and only for minutes.
+  const principal = requirePrincipal(c);
   if (principal instanceof Response) return principal;
-  const body = (await c.req.json().catch(() => null)) as { name?: string; ttl_seconds?: number } | null;
+  const body = (await c.req.json().catch(() => null)) as { name?: string; ttl_seconds?: number; manage?: boolean } | null;
   const name = body?.name?.trim();
   if (!name) return c.json({ error: "name is required" }, 400);
-  const ttl = Math.min(Math.max(Math.floor(Number(body?.ttl_seconds ?? DEFAULT_LINK_SECONDS)) || DEFAULT_LINK_SECONDS, 60), MAX_LINK_SECONDS);
-  const link = await createLoginLink(c.env, name.slice(0, 80), principal.tokenId, ttl);
-  await audit(c.env, principal.tokenId, "login-link", name, `${ttl}s`);
-  return c.json({ url: `${new URL(c.req.url).origin}/login/${link.secret}`, name, expires_at: link.expiresAt }, 201);
+  // A link only ever makes a device, with at most manage. There is no way to mint a push token from a link.
+  const manage = body?.manage === true;
+  if (manage && !principal.manage) return c.json({ error: "this device may not manage the shelf" }, 403);
+  const longest = principal.manage ? MAX_LINK_SECONDS : DEVICE_LINK_SECONDS;
+  const ttl = Math.min(Math.max(Math.floor(Number(body?.ttl_seconds ?? DEFAULT_LINK_SECONDS)) || DEFAULT_LINK_SECONDS, 60), longest);
+  const link = principal.manage
+    ? await createLoginLink(c.env, name.slice(0, 80), principal.tokenId, ttl, undefined, manage)
+    : await createDeviceLink(c.env, name.slice(0, 80), principal.tokenId, ttl);
+  if (!link) return c.json({ error: "too many devices were added in the last hour, try again later" }, 429);
+  await audit(c.env, principal.tokenId, "login-link", name, `${ttl}s${manage ? " manage" : ""}`);
+  return c.json({ url: `${new URL(c.req.url).origin}/login/${link.secret}`, name, manage, expires_at: link.expiresAt }, 201);
+});
+
+api.get("/settings", async (c) => {
+  const principal = requireManage(c);
+  if (principal instanceof Response) return principal;
+  const default_keep = Number.parseInt(c.env.RETENTION_KEEP ?? "10", 10) || 10;
+  return c.json({ default_keep, retention: await listRetention(c.env) });
+});
+
+// Setting a lower number does not delete anything by itself; the next push to that channel applies it.
+api.put("/settings/retention", async (c) => {
+  const principal = requireManage(c);
+  if (principal instanceof Response) return principal;
+  const body = (await c.req.json().catch(() => null)) as { app?: string; channel?: string; keep?: number | null } | null;
+  if (!body?.app || !(await getApp(c.env, body.app))) return c.json({ error: "no such app" }, 404);
+  if (!CHANNELS.includes(body.channel as never)) return c.json({ error: "unknown channel" }, 400);
+  const keep = body.keep ?? null;
+  if (keep !== null && (!Number.isInteger(keep) || keep < 1 || keep > 100)) return c.json({ error: "keep must be a whole number from 1 to 100, or null for the default" }, 400);
+  await setRetention(c.env, body.app, body.channel!, keep);
+  await audit(c.env, principal.tokenId, "settings", `${body.app}/${body.channel}`, keep === null ? "retention default" : `retention ${keep}`);
+  return c.json({ ok: true, retention: await listRetention(c.env) });
 });
 
 app.route("/api/v1", api);

@@ -9,8 +9,8 @@ interface BuildJson {
   id: string; version: string; build: string; sha256: string; install_url?: string; download_url: string; commit: string; branch: string; size: number;
 }
 
-async function deviceCookie(token: string, name = "iPhone"): Promise<string> {
-  const link = await call("/api/v1/login-links", { method: "POST", headers: bearer(token, { "Content-Type": "application/json" }), body: JSON.stringify({ name }) });
+async function deviceCookie(token: string, name = "iPhone", manage = false): Promise<string> {
+  const link = await call("/api/v1/login-links", { method: "POST", headers: bearer(token, { "Content-Type": "application/json" }), body: JSON.stringify({ name, manage }) });
   const { url } = (await link.json()) as { url: string };
   const login = await call(new URL(url).pathname, { method: "POST" });
   expect(login.status).toBe(303);
@@ -36,11 +36,10 @@ describe("auth", () => {
     expect(rows.results[0]!.sha256).not.toContain(secret);
   });
 
-  it("lets a device token read but not push, delete or mint links", async () => {
+  it("lets a device token read but not push or delete", async () => {
     const device = (await createToken(env, "reader", "device")).secret;
     expect((await call("/api/v1/apps", { headers: bearer(device) })).status).toBe(200);
     expect((await call("/api/v1/uploads", { method: "POST", headers: bearer(device), body: "{}" })).status).toBe(403);
-    expect((await call("/api/v1/login-links", { method: "POST", headers: bearer(device), body: "{}" })).status).toBe(403);
     expect((await call("/api/v1/builds/x", { method: "DELETE", headers: bearer(device) })).status).toBe(403);
   });
 });
@@ -90,7 +89,7 @@ describe("login links and devices", () => {
 
   it("lists devices and a revoked device cookie stops working", async () => {
     const token = await pushToken();
-    const cookie = await deviceCookie(token, "Mac mini");
+    const cookie = await deviceCookie(token, "Mac mini", true);
     const page = await call("/devices", { headers: { Cookie: cookie } });
     expect(await page.text()).toContain("Mac mini");
     const { devices } = (await (await call("/api/v1/devices", { headers: bearer(token) })).json()) as { devices: { id: string; name: string }[] };
@@ -140,6 +139,8 @@ describe("push, latest, install and download", () => {
     const plist = await manifest.text();
     expect(plist).toContain("<string>app.demo</string>");
     expect(plist).toContain("software-package");
+    // The build number, not the version: that is the same for many builds.
+    expect(plist).toContain("<key>bundle-version</key><string>77</string>");
     const ipaUrl = new URL(plist.match(/<key>url<\/key><string>([^<]+)<\/string>/)![1]!.replace(/&amp;/g, "&"));
     const ipa = await call(ipaUrl.pathname + ipaUrl.search);
     expect(ipa.status).toBe(200);

@@ -24,7 +24,7 @@ request body, CPU time per request), which the upload design below absorbs.
 `apps` (slug id, name, bundle id, platforms) · `channels` (app + `dev|beta|release`, visibility
 `private|public`) · `builds` (ULID id, app, channel, platform, version, build number, bundle id,
 branch, commit, filename, size, sha256, R2 key, created_at/by, notes) · `tokens` (push or device,
-SHA-256 only, last used, revoked) · `login_links` (hash, device name, expiry, used_at) · `uploads`
+SHA-256 only, `manage`, `platform`, last used, revoked) · `retention_settings` (app + channel override) · `login_links` (hash, device name, expiry, used_at) · `uploads`
 (multipart uploads in flight) · `audit` (push, delete, prune, login-link, login, token changes).
 
 Files are R2 objects at `builds/<app>/<channel>/<platform>/<build id>/<file>`; icons at
@@ -34,10 +34,10 @@ Files are R2 objects at `builds/<app>/<channel>/<platform>/<build id>/<file>`; i
 
 - **Push token** (`shelf_push_…`, bearer): CLI and agents. Full access. The first one is created by
   `scripts/bootstrap.sh` (hash inserted into D1, token into the Keychain).
-- **Device token** (`shelf_dev_…`): Sil's phones and Macs. Read access. Held as an HttpOnly, Secure,
+- **Device token** (`shelf_dev_…`): Sil's phones and Macs. Read access, plus management when its login link said `manage` (migration 0002; older devices stay read-only). The platform it signed in from (`ios`, `macos`, `other`) is recorded: from the app's request, or from the browser's User-Agent plus `navigator.maxTouchPoints` (an iPad on desktop-class Safari reports a Mac UA; touch tells them apart). Held as an HttpOnly, Secure,
   SameSite=Lax cookie for one year, or sent as a bearer by the in-app update bar (phase 2).
   Obtained through a **login link**: `shelf login-link --name "iPhone 18"` creates a single-use
-  link (15 minutes by default, configurable up to 7 days). Opening it shows a button; the POST spends
+  link (15 minutes by default, configurable up to 7 days; at most 5 minutes when a device without `manage` makes it). Opening it shows a button; the POST spends
   it and sets the cookie. Devices are listed and revocable on `/devices` and with `shelf revoke`.
 - **Signed URLs**: `installd` fetches the itms-services manifest and the IPA without cookies, so
   `/dl/<build>/manifest.plist` and `/dl/<build>/<file>` carry `exp` and an HMAC-SHA256 of
@@ -54,9 +54,16 @@ build rows in one batch). Parts stay under the Worker request limit; nothing is 
 
 ## Retention
 
-After each registration the newest N builds (`RETENTION_KEEP`, default 10) per app + channel +
+After each registration the newest N builds (the app + channel setting in `retention_settings`, else `RETENTION_KEEP`, default 10) per app + channel +
 platform are kept; older ones are deleted from R2 and D1 and audited. `OFFSET N` means the newest
 build can never be selected.
+
+## Per-device availability
+
+Every device sees every app and build. `availability(viewer, build)`: same platform is the normal action; an iOS build on a Mac
+is secondary ("iPhone & iPad app", QR of the signed install link, Download .ipa); a macOS build on an iPhone or iPad is greyed
+out with no action. The viewer is the platform recorded on the device token; a push token or unknown viewer gets the normal
+action everywhere.
 
 ## Web and phases
 

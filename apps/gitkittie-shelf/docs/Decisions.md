@@ -36,6 +36,29 @@ shelf keeps working until the hook is switched.
 `workers.dev` off, and that is kept: device cookies belong to one host, so a second address would only mean signing in
 twice. Devices signed in on `workers.dev` before 2026-12-19 sign in again.
 
+**Manage is a flag on a device, set only by the login link.** The Mac and phone apps manage the shelf, so a read-only device
+would be useless for them, but a push token in a Keychain on every phone would be a bigger secret to lose. A manage device can
+mint login links (devices, at most manage) and push tokens, as the app's Push tokens tab requires; that is the line: manage
+cannot create a kind the shelf does not already hand out to Sil's own devices.
+
+**Any signed-in device can add one more device.** Muler hands a new iPhone its DevShelf sign-in from the Mac (MULE-152). The Mac
+asks for a link that works once and lives at most 5 minutes, instead of copying its own token: every device keeps its own
+row, name and revoke. Such a link never carries `manage`.
+A new link replaces the device's open one, and all devices without manage together can make 5 an hour, so a stolen device
+cannot fill the shelf with new ones. Revoking a device does not revoke the devices it added; those are
+listed separately, and the audit log says who made the link.
+
+**Self-revoke needs `DELETE /me`.** Revoking by id refuses the caller's own token with a message, so a stray tap cannot lock the
+device out; signing out is a separate, explicit call. The web shows Sign out instead of Revoke on this device's row.
+
+**App sign-in is a JSON POST beside the cookie path**, with the same single conditional UPDATE, so a link works once whichever
+path spends it. No apple-app-site-association: paste and QR cover it without an associated-domains entitlement.
+
+**A small inline script on two pages**: the login page reads `navigator.maxTouchPoints`, and the invite result copies the link.
+Everything else stays server-rendered; the QR is an SVG made in the Worker (qrcode-generator), nothing loads from a CDN.
+
+**Retention lowers on the next push.** Saving a smaller number deletes nothing by itself.
+
 **Open:** cleaning abandoned multipart uploads (R2 aborts incomplete uploads on its own after seven
 days, `uploads` rows are not yet pruned); the new `@cloudflare/vitest-plugin` replaces
 `vitest-pool-workers` and is what the tests use.

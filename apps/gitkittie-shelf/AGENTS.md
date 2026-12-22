@@ -1,6 +1,6 @@
 # GitKittie Shelf — Agent Instructions
 
-Read the root [`../../AGENTS.md`](../../AGENTS.md) first. Card: GITKITTIE-229.
+Read the root [`../../AGENTS.md`](../../AGENTS.md) first. Cards: GITKITTIE-229, GITKITTIE-231. The Mac/iOS client is [`../gitkittie-shelf-apple`](../gitkittie-shelf-apple).
 
 ## What it is
 
@@ -20,7 +20,10 @@ server-rendered mobile-first install page. D1 `gitkittie-shelf` for metadata, pr
 - **Uploads are streamed** (`uploads.ts`): parts go straight into R2, the hash is computed with
   `DigestStream`. Never buffer a whole build in the Worker.
 - **Retention never deletes the newest build** (`applyRetention` uses `OFFSET`). Keep it that way.
-- Device tokens read; only push tokens write, delete, mint links or manage push tokens.
+- Device tokens read. Push tokens, and devices with `manage` (set by the login link, never by anything else), also
+  manage: devices, links, push tokens, settings. Writing builds (push, delete, icon) stays push-only. A link makes a
+  device, never a push token. A token cannot revoke itself by id; `DELETE /me` is the sign-out.
+- Which build a device may install is `src/availability.ts` (twin of the Swift `Availability`); the pages render it.
 - A migration is a new numbered file in `migrations/`; never edit an applied one.
 - The old Dev Shelf (`_appstore/tooling/dev-shelf.rb`) and `tools/dev-ship` are not ours to edit
   from here. Document the hook (README) and let Sil add it.
@@ -42,4 +45,4 @@ Tests run in workerd with real D1 and R2; do not replace them with hand-written 
 
 `src/index.ts` routes, pages, API · `src/auth.ts` tokens, cookies, login links, audit ·
 `src/signing.ts` signed URLs · `src/uploads.ts` multipart push · `src/builds.ts` queries and
-retention · `src/ui.ts` HTML · `cli/shelf.mjs` + `bin/shelf` the CLI · `scripts/bootstrap.sh` go-live.
+retention · `src/ui.ts` HTML · `src/availability.ts` per-device rules · `src/qr.ts` server-side QR SVG · `cli/shelf.mjs` + `bin/shelf` the CLI · `scripts/bootstrap.sh` go-live.
