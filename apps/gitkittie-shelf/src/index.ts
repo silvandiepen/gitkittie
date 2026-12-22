@@ -60,12 +60,13 @@ function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[ch]!);
 }
 
+/** `bundle-version` is the build number: the version stays the same between builds, and iOS may then take an update for the app it has. */
 function manifestXml(build: Build, name: string, ipaUrl: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>items</key><array><dict>
 <key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>${escapeXml(ipaUrl)}</string></dict></array>
-<key>metadata</key><dict><key>bundle-identifier</key><string>${escapeXml(build.bundle_id)}</string><key>bundle-version</key><string>${escapeXml(build.version)}</string><key>kind</key><string>software</string><key>title</key><string>${escapeXml(name)}</string></dict>
+<key>metadata</key><dict><key>bundle-identifier</key><string>${escapeXml(build.bundle_id)}</string><key>bundle-version</key><string>${escapeXml(build.build_number)}</string><key>kind</key><string>software</string><key>title</key><string>${escapeXml(name)}</string></dict>
 </dict></array></dict></plist>
 `;
 }

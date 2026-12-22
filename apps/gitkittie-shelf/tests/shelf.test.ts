@@ -140,6 +140,8 @@ describe("push, latest, install and download", () => {
     const plist = await manifest.text();
     expect(plist).toContain("<string>app.demo</string>");
     expect(plist).toContain("software-package");
+    // The build number, not the version: that is the same for many builds.
+    expect(plist).toContain("<key>bundle-version</key><string>77</string>");
     const ipaUrl = new URL(plist.match(/<key>url<\/key><string>([^<]+)<\/string>/)![1]!.replace(/&amp;/g, "&"));
     const ipa = await call(ipaUrl.pathname + ipaUrl.search);
     expect(ipa.status).toBe(200);
