@@ -14,6 +14,8 @@ together with the client, and update `README.md` in the same change.
 - **No git.** GitFolder syncs and commits the folder. Never add git operations here.
 - **No board/review knowledge.** Parsing lives in the clients (`packages/gitkanban-core`
   and its Swift mirror). This server only lists, reads, writes, deletes and watches files.
+  The one exception is pointer resolution (`src/media.ts`): media and bucket pointers are
+  resolved here, because the media key lives in a hidden file the server must never serve.
 - **Security is not optional.** Every route that takes a `path` goes through
   `src/paths.ts` (`resolveExisting` / `resolveForWrite`). Dot-paths and `node_modules` are
   never listed, served or written. Default bind stays `127.0.0.1`. Never use Funnel.
@@ -27,6 +29,7 @@ together with the client, and update `README.md` in the same change.
 | `src/config.ts` | `GKS_*` env parsing |
 | `src/paths.ts` | Path validation + realpath containment |
 | `src/files.ts` | Listing, atomic write, delete, per-path locks |
+| `src/media.ts` | Media/bucket pointer codecs, nearest-board settings lookup, verified object cache |
 | `src/watcher.ts` | One shared debounced recursive `fs.watch` for SSE |
 | `src/etag.ts`, `src/range.ts`, `src/mime.ts`, `src/headers.ts` | Small HTTP helpers |
 | `tools/` | `install-launchd.sh`, `tailscale-serve.sh` |
