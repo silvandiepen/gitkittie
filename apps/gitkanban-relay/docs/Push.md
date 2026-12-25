@@ -76,6 +76,11 @@ At launch Tasks asks iOS / macOS for a push token, then registers it for every a
 - **GitLab:** `POST /channels/<channel>/devices` with the channel's `subscribeKey`, read from
   `.gitkanban/relay.json` in the repo (holding it proves the device can read the repo). A repo
   without a channel shows **Turn On**, which creates the channel and the webhook.
+- **Which app:** the device body may carry `topic`, the app's bundle id (Muler sends
+  `app.hakobs.mule`). The relay keeps it only when it is in `APNS_TOPICS`
+  (`app.hakobs.gitkanban,app.hakobs.mule`) and sends that device's pushes with it; without one
+  (Tasks, older builds) the device gets `APNS_TOPIC`. One APNs key serves both: it is token-based
+  for team `38MGF83L2L`, which owns both bundle ids.
 - **Removing:** `DELETE /github/devices` (repo id + device token; only the device and Apple know the
   token) or `DELETE /channels/<channel>/devices` (subscribe key + token). Apple's `410` /
   `BadDeviceToken` removes a device, and so does not re-registering for 45 days.
@@ -105,7 +110,7 @@ used transiently and not stored, and repository content is processed transiently
 against the current label in App Store Connect before submitting.
 
 Per device the relay stores `{token, platform, environment, levels, appVersion, verifiedAt,
-loginKey}` under the repo (Durable Object `github:<repo id>` with the repo's name, or the channel's
+loginKey, topic}` under the repo (Durable Object `github:<repo id>` with the repo's name, or the channel's
 object). `loginKey` is SHA-256 of `<repo id>:<github login>`: not the login, but it does tie the
 device to an account on that repo, so check the App Store label ("User ID", linked to identity?)
 before shipping this. The review file, its notes, items and comments are never stored, logged or
@@ -161,7 +166,8 @@ signing in and installing the App could become one step later. Sign-in is unchan
 Read a Keychain item only straight into the next command
 (`security find-generic-password -a gitkittie-tasks -s <service> -w | npx wrangler secret put …`;
 `go-live.sh` does this). Never print, log, commit or paste any of them. Not secret, in
-`wrangler.jsonc`: `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`.
+`wrangler.jsonc`: `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`,
+`APNS_TOPICS`.
 Confirm the APNs key id against the key's page in the developer portal (it is taken from the
 file name).
 

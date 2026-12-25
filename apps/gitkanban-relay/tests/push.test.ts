@@ -3,7 +3,7 @@
 // and Apple would, and checks what it is sent.
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { alertRequest, collapseID, providerToken, resetProviderToken, send, wakeRequest, type Device, type Fetch } from "../src/apns.js";
+import { alertRequest, allowedTopics, collapseID, providerToken, resetProviderToken, send, topicFor, wakeRequest, type Device, type Fetch } from "../src/apns.js";
 import { isCurrent, loginKey, parseDevice, recipients } from "../src/devices.js";
 import { appJWT, installURL, readableRepo, repoInstallation, resetInstallationTokens, userLogin } from "../src/github.js";
 import { apnsToken, base64url, githubAppToken, importES256, importRS256, pemBody, pkcs1ToPkcs8 } from "../src/jwt.js";
@@ -384,6 +384,24 @@ describe("devices", () => {
     expect(parseDevice({ token: TOKEN, platform: "macos", environment: "sandbox", levels: ["urgent", "loud"] }, now)?.levels).toEqual(["urgent"]);
   });
 
+  it("keeps a registration's topic only when the relay allows it", () => {
+    const topics = allowedTopics("app.hakobs.gitkanban, app.hakobs.mule", "app.hakobs.gitkanban");
+    expect(topics).toEqual(["app.hakobs.gitkanban", "app.hakobs.mule"]);
+    const mule = parseDevice({ token: TOKEN, platform: "macos", environment: "production", topic: "app.hakobs.mule" }, now, topics);
+    expect(mule?.topic).toBe("app.hakobs.mule");
+    // Another team's app, or not a string: left out, so the default topic applies.
+    expect(parseDevice({ token: TOKEN, platform: "ios", environment: "production", topic: "com.example.other" }, now, topics)).not.toHaveProperty("topic");
+    expect(parseDevice({ token: TOKEN, platform: "ios", environment: "production", topic: 7 }, now, topics)).not.toHaveProperty("topic");
+    // No allowlist given: no topic kept.
+    expect(parseDevice({ token: TOKEN, platform: "ios", environment: "production", topic: "app.hakobs.mule" }, now)).not.toHaveProperty("topic");
+  });
+
+  it("always allows the default topic, with or without APNS_TOPICS", () => {
+    expect(allowedTopics(undefined, "app.hakobs.gitkanban")).toEqual(["app.hakobs.gitkanban"]);
+    expect(allowedTopics("app.hakobs.mule,,", "app.hakobs.gitkanban")).toEqual(["app.hakobs.gitkanban", "app.hakobs.mule"]);
+    expect(allowedTopics(" ", undefined)).toEqual([]);
+  });
+
   it("sends a level only to devices that want it and still re-register", () => {
     const urgentOnly = parseDevice({ token: TOKEN, platform: "ios", environment: "production", levels: ["urgent", "silent"] }, now)!;
     const everything = parseDevice({ token: "cd".repeat(32), platform: "macos", environment: "sandbox" }, now)!;
@@ -442,6 +460,18 @@ describe("APNs requests", () => {
     const wake = wakeRequest("group/tasks", DEVICE, "jwt", "t");
     expect(wake.headers.get("apns-push-type")).toBe("background");
     expect(await wake.json()).toEqual({ aps: { "content-available": 1 }, reviewsChanged: { repo: "group/tasks" } });
+  });
+
+  it("sends each device with its own app's topic, else the default", async () => {
+    const config = { topic: "app.hakobs.gitkanban" };
+    const mule: Device = { ...DEVICE, topic: "app.hakobs.mule" };
+    expect(topicFor(DEVICE, config)).toBe("app.hakobs.gitkanban");
+    expect(topicFor(mule, config)).toBe("app.hakobs.mule");
+    const alert = await alertRequest(ALERT, mule, "jwt", topicFor(mule, config));
+    expect(alert.headers.get("apns-topic")).toBe("app.hakobs.mule");
+    // Urgent stays time-sensitive for Muler too.
+    expect(((await alert.json()) as { aps: Record<string, unknown> }).aps["interruption-level"]).toBe("time-sensitive");
+    expect(wakeRequest("group/tasks", mule, "jwt", topicFor(mule, config)).headers.get("apns-topic")).toBe("app.hakobs.mule");
   });
 
   it("reads Apple's answers: sent, gone, failed", async () => {

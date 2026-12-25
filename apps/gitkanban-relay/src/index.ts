@@ -40,7 +40,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { alertRequest, providerToken, send, wakeRequest, type APNsConfig, type Device, type SendOutcome } from "./apns.js";
+import { alertRequest, allowedTopics, providerToken, send, topicFor, wakeRequest, type APNsConfig, type Device, type SendOutcome } from "./apns.js";
 import { isCurrent, loginKey, MAX_DEVICES_PER_REPO, parseDevice, recipients } from "./devices.js";
 import { installURL, readableRepo, repoInstallation, userLogin, type GitHubAppConfig } from "./github.js";
 import { changeEvent } from "./push.js";
@@ -59,6 +59,8 @@ export interface Env {
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
   APNS_TOPIC?: string;
+  /** Bundle ids a device may register for (comma-separated), e.g. Tasks and Muler; APNS_TOPIC is always allowed. */
+  APNS_TOPICS?: string;
   APNS_PRIVATE_KEY?: string;
 }
 
@@ -70,6 +72,11 @@ function githubApp(env: Env): GitHubAppConfig | null {
 function apns(env: Env): APNsConfig | null {
   if (!env.APNS_KEY_ID || !env.APNS_TEAM_ID || !env.APNS_TOPIC || !env.APNS_PRIVATE_KEY) return null;
   return { keyID: env.APNS_KEY_ID, teamID: env.APNS_TEAM_ID, topic: env.APNS_TOPIC, privateKey: env.APNS_PRIVATE_KEY };
+}
+
+/** The bundle ids a registration may name as its topic. */
+function topics(env: Env): string[] {
+  return allowedTopics(env.APNS_TOPICS, env.APNS_TOPIC);
 }
 
 const unixNow = (): number => Math.floor(Date.now() / 1000);
@@ -204,7 +211,7 @@ app.post("/channels/:channel/devices", async (context) => {
     return context.json({ error: "not accepted" }, 401);
   }
   const body = json(text);
-  const device = parseDevice(body?.device, new Date());
+  const device = parseDevice(body?.device, new Date(), topics(context.env));
   if (!device) return context.json({ error: "not a device registration" }, 400);
   const result = await context.env.CHANNEL.get(context.env.CHANNEL.idFromName(channel)).addDevice(
     typeof body?.key === "string" ? body.key : "",
@@ -262,7 +269,7 @@ app.post("/github/devices", async (context) => {
   const userToken = /^Bearer (\S{1,512})$/.exec(context.req.header("authorization") ?? "")?.[1];
   const body = json(text);
   const repoName = typeof body?.repo === "string" ? body.repo : "";
-  const device = parseDevice(body?.device, new Date());
+  const device = parseDevice(body?.device, new Date(), topics(context.env));
   if (!userToken || !REPO_NAME.test(repoName) || !device) return context.json({ error: "not a device registration" }, 400);
   const repo = await readableRepo(userToken, repoName, outbound);
   // The same answer for "no such repo" and "not yours": nothing to learn about other people's repos.
@@ -380,7 +387,7 @@ export class Channel extends DurableObject<Env> {
         await this.ctx.storage.delete(`device:${device.token}`);
         continue;
       }
-      if ((await send(wakeRequest(repo, device, token, config.topic), outbound)) === "gone") {
+      if ((await send(wakeRequest(repo, device, token, topicFor(device, config)), outbound)) === "gone") {
         await this.ctx.storage.delete(`device:${device.token}`);
       }
     }
@@ -443,7 +450,7 @@ export class GitHubRepo extends DurableObject<Env> {
     for (const alert of alerts) {
       for (const device of recipients(devices, alert, now)) {
         if (gone.has(device.token)) continue;
-        const outcome: SendOutcome = await send(await alertRequest(alert, device, token, config.topic), outbound);
+        const outcome: SendOutcome = await send(await alertRequest(alert, device, token, topicFor(device, config)), outbound);
         if (outcome === "sent") sent += 1;
         if (outcome === "gone") gone.add(device.token);
       }

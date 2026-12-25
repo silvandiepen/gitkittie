@@ -9,7 +9,7 @@ export interface APNsConfig {
   teamID: string;
   /** The .p8 key's PEM text, from the `APNS_PRIVATE_KEY` secret. */
   privateKey: string;
-  /** The app's bundle id. */
+  /** The default bundle id, for devices that registered without one (GitKittie Tasks). */
   topic: string;
 }
 
@@ -30,6 +30,29 @@ export interface Device {
    * registration made before this, or when GitHub did not say.
    */
   loginKey?: string;
+  /**
+   * The app's bundle id when the app said which it is and the relay allows it (`APNS_TOPICS`),
+   * e.g. `app.hakobs.mule`. Absent means the relay's default topic (`APNS_TOPIC`).
+   */
+  topic?: string;
+}
+
+/** The apns-topic to send `device` with: its own app's bundle id, else the relay's default. */
+export function topicFor(device: Device, config: Pick<APNsConfig, "topic">): string {
+  return device.topic ?? config.topic;
+}
+
+/**
+ * The bundle ids a device may name as its topic: `APNS_TOPICS` (comma-separated), always
+ * including the default topic. Every one must belong to the team that owns the .p8 key.
+ */
+export function allowedTopics(list: string | undefined, defaultTopic: string | undefined): string[] {
+  const topics = (list ?? "")
+    .split(",")
+    .map((topic) => topic.trim())
+    .filter((topic) => topic.length > 0);
+  if (defaultTopic && !topics.includes(defaultTopic)) topics.unshift(defaultTopic);
+  return topics;
 }
 
 export type Fetch = (input: Request) => Promise<Response>;
