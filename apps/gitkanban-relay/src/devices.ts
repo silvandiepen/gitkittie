@@ -11,8 +11,12 @@ export const MAX_DEVICES_PER_REPO = 50;
 
 const LEVELS = ["urgent", "normal", "silent"] as const;
 
-/** A registration as the app sends it, checked; `null` when anything is off. */
-export function parseDevice(value: unknown, now: Date): Device | null {
+/**
+ * A registration as the app sends it, checked; `null` when anything is off. A `topic` (the
+ * app's bundle id) is kept only when it is one of `topics`; any other is left out, so the
+ * device gets the relay's default topic, as before topics existed.
+ */
+export function parseDevice(value: unknown, now: Date, topics: readonly string[] = []): Device | null {
   if (typeof value !== "object" || value === null) return null;
   const raw = value as Record<string, unknown>;
   const token = typeof raw.token === "string" ? raw.token.toLowerCase() : "";
@@ -23,7 +27,9 @@ export function parseDevice(value: unknown, now: Date): Device | null {
     ? LEVELS.filter((level) => (raw.levels as unknown[]).includes(level))
     : [...LEVELS];
   const appVersion = typeof raw.appVersion === "string" ? raw.appVersion.slice(0, 32) : "";
-  return { token, platform: raw.platform, environment: raw.environment, levels, appVersion, verifiedAt: now.toISOString() };
+  const device: Device = { token, platform: raw.platform, environment: raw.environment, levels, appVersion, verifiedAt: now.toISOString() };
+  if (typeof raw.topic === "string" && topics.includes(raw.topic)) device.topic = raw.topic;
+  return device;
 }
 
 /** Whether `device` registered (proved access) recently enough to still be sent to. */

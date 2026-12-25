@@ -28,7 +28,10 @@
     // The team's APNs key (~/Projects/Apple Distribution/Push/AuthKey_<id>.p8); its id is not secret.
     "APNS_KEY_ID": "37WP9V9P6N",
     "APNS_TEAM_ID": "38MGF83L2L",
-    "APNS_TOPIC": "app.hakobs.gitkanban"
+    // The default topic, for devices that do not say which app they are (GitKittie Tasks).
+    "APNS_TOPIC": "app.hakobs.gitkanban",
+    // Apps a device may register for: GitKittie Tasks and Muler, both team 38MGF83L2L (the key's team).
+    "APNS_TOPICS": "app.hakobs.gitkanban,app.hakobs.mule"
   },
   "observability": { "enabled": true }
 }
