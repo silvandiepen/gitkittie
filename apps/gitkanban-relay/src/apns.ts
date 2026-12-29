@@ -93,7 +93,7 @@ export async function alertRequest(alert: ReviewAlert, device: Device, token: st
     ? // Badge and Reviews list only: no alert, the app wakes, reloads its inbox and badge.
       { "content-available": 1 }
     : {
-        alert: { title: `Review: ${alert.title}`, body: alert.board },
+        alert: { title: `Review: ${alert.title}`, body: alert.question ?? alert.board },
         sound: "default",
         "interruption-level": alert.level === "urgent" ? "time-sensitive" : "active",
         "thread-id": "gitkanban.reviews",

@@ -6,12 +6,16 @@
 // without a decision, or a new question without an answer. Comparing the two versions
 // means nothing has to be remembered between pushes.
 
-import { parseFrontmatter, parseReview, waitingEntries, type ReviewNotify, type ReviewRequest } from "@gitkittie/gitkanban-core";
+import { isQuestionAnswered, parseFrontmatter, parseReview, waitingEntries, type ReviewNotify, type ReviewRequest } from "@gitkittie/gitkanban-core";
 import type { Fetch } from "./apns.js";
 import { loginKey } from "./devices.js";
 import { fileAt, installationToken, type GitHubAppConfig } from "./github.js";
 
-/** What a push notification about a review says. No file contents beyond the title. */
+/**
+ * What a push notification about a review says. Of the file's text only the title and the
+ * question (`question`, its wording alone) go into a push, through this relay and Apple's
+ * push service; never file contents, notes, comments, a question's detail or options.
+ */
 export interface ReviewAlert {
   /** `owner/name`. */
   repo: string;
@@ -24,6 +28,8 @@ export interface ReviewAlert {
   /** The board's name: the last part of its folder. */
   board: string;
   title: string;
+  /** The first unanswered question, shortened, plus "and N more"; absent when none is open. */
+  question?: string;
   level: ReviewNotify;
   /** Who it newly waits for (`for:`), as login keys (see `loginKey`); never logins. */
   audience: ReviewAudience;
@@ -90,6 +96,22 @@ export async function reviewAudience(
     if (newlyWaiting(before, after, user.id)) logins.push(key);
   }
   return { mapped, logins, others: newlyWaiting(before, after, null) };
+}
+
+/** How much of a question a notification shows, in characters, the ellipsis included. */
+export const MAX_QUESTION_LENGTH = 120;
+
+/** The notification's line about a request's open questions, or `undefined` when none is open. */
+export function questionLine(review: Pick<ReviewRequest, "questions">): string | undefined {
+  const [first, ...rest] = review.questions.filter((question) => !isQuestionAnswered(question));
+  if (!first) return undefined;
+  // By code point, so a cut never splits an emoji.
+  const characters = [...first.question.replace(/\s+/g, " ").trim()];
+  const text =
+    characters.length > MAX_QUESTION_LENGTH
+      ? `${characters.slice(0, MAX_QUESTION_LENGTH - 1).join("").trimEnd()}…`
+      : characters.join("");
+  return rest.length > 0 ? `${text} and ${rest.length} more` : text;
 }
 
 const REVIEW_FILE = /^((?:[^/]+\/)*?([^/]+))\/review\/([^/]+)\/review\.md$/;
@@ -171,7 +193,8 @@ export async function reviewAlert(
   const was = before === null ? null : parseReview(before, requestFolder);
   const audience = await reviewAudience(route.repoID, was, now, route.users);
   if (audience.logins.length === 0 && !audience.others) return null;
-  return { repo, path, folder, id: now.id, board: board!, title: now.title, level: now.notify, audience };
+  const question = questionLine(now);
+  return { repo, path, folder, id: now.id, board: board!, title: now.title, ...(question ? { question } : {}), level: now.notify, audience };
 }
 
 /** Whether routing needs the board's users: the request names people, now or before. */

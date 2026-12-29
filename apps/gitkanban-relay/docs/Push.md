@@ -24,7 +24,7 @@ GitLab board needs.
         │                                 Durable Object github:<repo id> → its devices
         │                                                     │ 4. APNs, ES256 provider token, one request per device
         ▼                                                     ▼
-                                   iPhone / iPad / Mac: "Review: <title>" — <board>
+                                   iPhone / iPad / Mac: "Review: <title>" — <question or board>
                                    tap → Tasks opens that request
 ```
 
@@ -96,8 +96,9 @@ For the App Store privacy label and the site's privacy page. Proposed text for t
 > token, its platform (iOS or macOS), the app version and the notification levels you chose are
 > kept on our relay together with the repositories you get notifications for, so the relay knows
 > where to send them. When a review request is pushed to such a repository, the relay reads that
-> request's file once, takes its title, board name and notification level (and, for a request
-> put on named people, who they are, from the board's README), sends the notification through
+> request's file once, takes its title, its first unanswered
+> question (the wording only, cut to about 120 characters), board name and notification level (and,
+> for a request put on named people, who they are, from the board's README), sends the notification through
 > Apple's push service and forgets the file. It stores nothing from your repositories and
 > keeps no history. On GitHub the relay reads files as the GitKittie Tasks app, only in
 > repositories you installed it on and only with read access; when you turn notifications on, your
@@ -114,8 +115,14 @@ loginKey, topic}` under the repo (Durable Object `github:<repo id>` with the rep
 object). `loginKey` is SHA-256 of `<repo id>:<github login>`: not the login, but it does tie the
 device to an account on that repo, so check the App Store label ("User ID", linked to identity?)
 before shipping this. The review file, its notes, items and comments are never stored, logged or
-forwarded; only `title`, the board name, the request's folder and id, and the level go into the
-push.
+forwarded; only `title`, the first unanswered question, the board name, the request's folder and id,
+and the level go into the push.
+
+**The alert's text.** The title is `Review: <title>`. When the request has an unanswered
+question the body is the first one, on one line, cut to 120 characters, followed by
+`and N more` when others are open; otherwise (files or checks only) it is the board name. The
+question's wording passes through the relay and Apple's push service; file contents, notes,
+comments, and a question's detail and options never do. A `silent` request has no alert text.
 
 **Reviews for named people.** When a request (now or before the push) has `for:`, the relay also
 reads the repo's root `README.md` and the board's `README.md` at the pushed commit, merges their
