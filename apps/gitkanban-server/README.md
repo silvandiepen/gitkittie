@@ -21,6 +21,8 @@ Node 22, TypeScript (strict), [Hono](https://hono.dev) on `@hono/node-server`, E
 | `GKS_ANNOUNCE` | on | Set to `0` to stop announcing on Bonjour. |
 | `GKS_PUBLIC_URL` | Tailscale HTTPS name | The address the apps are told to use. By default it is detected from `tailscale status --json`. |
 | `GKS_NAME` | `<folder> on <computer name>` | The name shown in the apps. |
+| `GKS_CACHE_DIR` | `~/Library/Caches/gitkanban-server` (macOS), `$XDG_CACHE_HOME/gitkanban-server` or `~/.cache/gitkanban-server` | Where verified media objects are cached (in `media/`). |
+| `GKS_MEDIA_CACHE_MAX_MB` | `5120` | Size cap of the media cache; least-recently-used objects are pruned past it. |
 
 ## HTTP API
 
@@ -41,6 +43,7 @@ Errors are JSON `{"error": "<code>", "message"?: "..."}`.
   (with `Content-Range: bytes */<size>`). Multi-range or malformed `Range` headers are
   ignored and the full file is served (`200`), as RFC 9110 allows. `If-None-Match` → `304`.
   Streams from disk. `HEAD` is supported. `400` for a directory, `404` if missing.
+  Pointers are resolved server-side (see below); `raw=1` serves the stored bytes as they are.
 - `PUT /api/file?path=<file>` body = raw bytes. Optional `If-Match: <etag>`: if present and
   the file's current ETag differs (or the file doesn't exist) → `412`
   `{"error":"conflict","etag":"<current>"}` (`etag` is `null` when the file is missing).
@@ -62,6 +65,41 @@ Errors are JSON `{"error": "<code>", "message"?: "..."}`.
   A `: ping` comment every 25 s. The stream opens with `retry: 3000` and `: connected`.
   The watcher starts with the first client and closes with the last. If the watcher
   errors, open streams are closed so clients reconnect.
+
+### Media and bucket pointers
+
+Boards can keep a pointer in place of a big file. The server resolves both kinds, so a
+client gets the real bytes from `GET /api/file` without ever seeing a hidden settings file
+or a key:
+
+- **GitKittie media pointer**: a file of at most 512 bytes that is exactly
+  `gitkittie-media 1` / `sha256 <hex>` / `size <n>` / `type <mime>` / optional `name <name>`
+  (the same strict codec as `MediaPointer.swift`). The server reads the nearest
+  `.gitkanban/media.json` above the file (`{version:1,url,space,key}`), fetches
+  `GET {url}/v1/spaces/{space}/objects/{sha256}` with `Authorization: Bearer {key}`, and
+  checks the size and SHA-256. The key never leaves the server and is never logged.
+- **Bucket pointer**: when `<path>` doesn't exist but `<path>.bucket` does (JSON
+  `{key,sha256,size,contentType?,url?}`), the object is fetched from its public address: the
+  pointer's `url`, else `publicBaseURL` from the nearest `.tasks/storage.json` plus the key.
+  The server has no bucket keys, so a bucket without a public address can't be served.
+
+The verified object is cached under `GKS_CACHE_DIR/media/<sha256>` and served from there with
+the pointer's content type, `ETag: "sha256-<hex>"`, `Content-Disposition: inline` with the
+pointer's name, `X-GitKanban-Pointer: resolved`, `Range` (`206`) and `If-None-Match` (`304`).
+`HEAD`, `304` and `416` are answered from the pointer without downloading. Concurrent
+requests share one download.
+
+| Status | `error` | When |
+|---|---|---|
+| `500` | `media_config_missing` | No `.gitkanban/media.json` in the file's board. |
+| `500` | `media_config_invalid` | `media.json` isn't a usable version 1 (message says why; never contains the key). |
+| `500` | `bucket_not_public` | Bucket pointer without a public address. |
+| `502` | `media_unavailable` | Service unreachable, non-200 (`upstreamStatus`), or the download broke off. |
+| `502` | `media_checksum_mismatch` | Size or SHA-256 differs from the pointer. Nothing is cached. |
+| `504` | `media_timeout` | No headers, or no data, for 60 s. |
+
+`.gitkanban/media.json` and `.tasks/storage.json` themselves stay hidden (`403`), like every
+dot-path.
 
 ### ETag format
 

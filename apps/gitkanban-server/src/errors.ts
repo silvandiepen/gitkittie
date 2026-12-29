@@ -1,6 +1,6 @@
 /** An error that maps directly to an HTTP status and a JSON `{ "error": code }` body. */
 export class HttpError extends Error {
-  readonly status: 400 | 403 | 404 | 409 | 412 | 413 | 416 | 500;
+  readonly status: 400 | 403 | 404 | 409 | 412 | 413 | 416 | 500 | 502 | 504;
   readonly code: string;
   readonly extra: Record<string, unknown>;
 

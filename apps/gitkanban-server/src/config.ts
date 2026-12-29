@@ -1,4 +1,5 @@
-import { isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 
 export interface ServerConfig {
   /** Absolute folder that is served. */
@@ -13,6 +14,19 @@ export interface ServerConfig {
   publicUrl?: string;
   /** Name shown in the apps (GKS_NAME, default "<folder> on <computer name>"). */
   name?: string;
+  /** Where verified media objects are cached (GKS_CACHE_DIR, default `defaultCacheDir()`). */
+  cacheDir?: string;
+  /** Cap on the media cache in bytes (GKS_MEDIA_CACHE_MAX_MB, default 5 GB). */
+  mediaCacheMaxBytes?: number;
+}
+
+/** `~/Library/Caches/gitkanban-server` on macOS, `$XDG_CACHE_HOME/gitkanban-server` (or `~/.cache/…`) elsewhere. */
+export function defaultCacheDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "darwin") {
+    return join(homedir(), "Library", "Caches", "gitkanban-server");
+  }
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  return join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"), "gitkanban-server");
 }
 
 export const DEFAULT_PORT = 4417;
@@ -50,6 +64,16 @@ export function loadConfig(env: NodeJS.ProcessEnv): ServerConfig {
   }
   const name = env.GKS_NAME?.trim() || undefined;
 
+  const cacheDir = env.GKS_CACHE_DIR?.trim() || undefined;
+  if (cacheDir && !isAbsolute(cacheDir)) {
+    throw new Error(`GKS_CACHE_DIR must be an absolute path, got "${cacheDir}".`);
+  }
+  const cacheMaxRaw = env.GKS_MEDIA_CACHE_MAX_MB?.trim();
+  const cacheMaxMb = cacheMaxRaw ? Number(cacheMaxRaw) : undefined;
+  if (cacheMaxMb !== undefined && (!Number.isInteger(cacheMaxMb) || cacheMaxMb < 1)) {
+    throw new Error(`GKS_MEDIA_CACHE_MAX_MB must be a positive integer, got "${cacheMaxRaw}".`);
+  }
+
   return {
     root,
     port,
@@ -58,5 +82,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): ServerConfig {
     announce,
     ...(publicUrlRaw ? { publicUrl: publicUrlRaw } : {}),
     ...(name ? { name } : {}),
+    ...(cacheDir ? { cacheDir } : {}),
+    ...(cacheMaxMb !== undefined ? { mediaCacheMaxBytes: cacheMaxMb * 1024 * 1024 } : {}),
   };
 }

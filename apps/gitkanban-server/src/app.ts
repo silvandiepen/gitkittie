@@ -1,15 +1,31 @@
 import { realpathSync } from "node:fs";
-import { open } from "node:fs/promises";
-import { basename } from "node:path";
+import { open, readFile, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import { Hono } from "hono";
-import type { ServerConfig } from "./config.js";
+import { defaultCacheDir, type ServerConfig } from "./config.js";
 import { etagFor, etagMatches } from "./etag.js";
 import { HttpError } from "./errors.js";
 import { PathLocks, currentEtag, deleteFile, listDirectory, writeFileAtomic } from "./files.js";
 import { decodeHeaderWord } from "./headers.js";
 import { contentTypeFor } from "./mime.js";
-import { resolveExisting, resolveForWrite } from "./paths.js";
+import {
+  BUCKET_POINTER_MAX_BYTES,
+  BUCKET_POINTER_SUFFIX,
+  MEDIA_CONFIG_PATH,
+  MEDIA_POINTER_MAX_BYTES,
+  MediaCache,
+  STORAGE_CONFIG_PATH,
+  bucketPublicUrl,
+  mediaObjectUrl,
+  parseBucketPointer,
+  parseMediaConfig,
+  parseMediaPointer,
+  readNearestConfig,
+  type BucketPointer,
+  type MediaPointer,
+} from "./media.js";
+import { parseRelPath, resolveExisting, resolveForWrite, type ResolvedPath } from "./paths.js";
 import { parseRange } from "./range.js";
 import { SharedWatcher } from "./watcher.js";
 
@@ -21,19 +37,27 @@ export interface AppOptions {
   watcher?: SharedWatcher;
   pingIntervalMs?: number;
   maxUploadBytes?: number;
+  /** Cache for resolved media/bucket objects; built from `config.cacheDir` when omitted. */
+  mediaCache?: MediaCache;
 }
 
 const LOGIN_HEADER = "Tailscale-User-Login";
 const NAME_HEADER = "Tailscale-User-Name";
 
 /** Builds the HTTP app for one served root. Pure apart from the filesystem it serves. */
-export function createApp(config: Pick<ServerConfig, "root" | "allowedLogins">, options: AppOptions = {}): Hono {
+export function createApp(
+  config: Pick<ServerConfig, "root" | "allowedLogins" | "cacheDir" | "mediaCacheMaxBytes">,
+  options: AppOptions = {},
+): Hono {
   const rootReal = realpathSync(config.root);
   const watcher = options.watcher ?? new SharedWatcher(rootReal);
   const pingIntervalMs = options.pingIntervalMs ?? PING_INTERVAL_MS;
   const maxUploadBytes = options.maxUploadBytes ?? MAX_UPLOAD_BYTES;
   const allowed = new Set(config.allowedLogins);
   const locks = new PathLocks();
+  const mediaCache =
+    options.mediaCache ??
+    new MediaCache(join(config.cacheDir ?? defaultCacheDir(), "media"), { maxBytes: config.mediaCacheMaxBytes });
 
   const app = new Hono();
 
@@ -75,7 +99,22 @@ export function createApp(config: Pick<ServerConfig, "root" | "allowedLogins">, 
   });
 
   app.get("/api/file", async (c) => {
-    const file = await resolveExisting(rootReal, c.req.query("path"));
+    // `raw=1` serves the stored bytes as they are, pointer text included (for tools that
+    // read pointers themselves). Otherwise pointers are resolved to the file they stand for.
+    const raw = c.req.query("raw") === "1";
+    const requested = c.req.query("path");
+    let file: ResolvedPath;
+    try {
+      file = await resolveExisting(rootReal, requested);
+    } catch (error) {
+      if (!raw && error instanceof HttpError && error.code === "not_found") {
+        const bucket = await readBucketPointer(requested);
+        if (bucket) {
+          return serveBucketObject(c.req.raw, bucket.file, bucket.pointer);
+        }
+      }
+      throw error;
+    }
     // Open first and fstat the handle, so headers and bytes describe the same file even
     // if it's replaced mid-request.
     const handle = await open(file.real, "r");
@@ -86,6 +125,13 @@ export function createApp(config: Pick<ServerConfig, "root" | "allowedLogins">, 
         throw new HttpError(400, "not_a_file", `"${file.rel}" is not a file.`);
       }
       const size = Number(stats.size);
+      if (!raw && size <= MEDIA_POINTER_MAX_BYTES && size > 0) {
+        const { buffer, bytesRead } = await handle.read({ buffer: Buffer.alloc(size), position: 0 });
+        const pointer = parseMediaPointer(buffer.subarray(0, bytesRead));
+        if (pointer) {
+          return serveMediaObject(c.req.raw, file, pointer);
+        }
+      }
       const etag = etagFor(stats);
       const headers = new Headers({
         "Content-Type": contentTypeFor(file.real),
@@ -94,40 +140,79 @@ export function createApp(config: Pick<ServerConfig, "root" | "allowedLogins">, 
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-cache",
       });
-
-      const ifNoneMatch = c.req.header("If-None-Match");
-      if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
-        return new Response(null, { status: 304, headers });
-      }
-
-      const range = parseRange(c.req.header("Range"), size);
-      if (range.kind === "unsatisfiable") {
-        headers.set("Content-Range", `bytes */${size}`);
-        headers.set("Content-Type", "application/json; charset=utf-8");
-        return new Response(JSON.stringify({ error: "range_not_satisfiable" }), { status: 416, headers });
-      }
-
-      const start = range.kind === "partial" ? range.range.start : 0;
-      const end = range.kind === "partial" ? range.range.end : size - 1;
-      const length = size === 0 ? 0 : end - start + 1;
-      headers.set("Content-Length", String(length));
-      const status = range.kind === "partial" ? 206 : 200;
-      if (range.kind === "partial") {
-        headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
-      }
-
-      if (c.req.method === "HEAD" || length === 0) {
-        return new Response(null, { status, headers });
-      }
-      const stream = handle.createReadStream({ start, end, autoClose: true });
-      handedOff = true;
-      return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status, headers });
+      return await sendBytes(c.req.raw, size, headers, async (start, end) => {
+        handedOff = true;
+        return handle.createReadStream({ start, end, autoClose: true });
+      });
     } finally {
       if (!handedOff) {
         await handle.close();
       }
     }
   });
+
+  /** A media pointer: the object from the board's media service, verified and cached. */
+  async function serveMediaObject(request: Request, file: ResolvedPath, pointer: MediaPointer): Promise<Response> {
+    const headers = objectHeaders(pointer.sha256, pointer.type, pointer.name ?? basename(file.rel));
+    return sendBytes(request, pointer.size, headers, async (start, end) => {
+      const path = await mediaCache.ensure(pointer.sha256, pointer.size, async () => {
+        const settings = await readNearestConfig(rootReal, file.real, MEDIA_CONFIG_PATH);
+        if (!settings) {
+          throw new HttpError(500, "media_config_missing", `"${file.rel}" is kept on the media service, and its board has no ${MEDIA_CONFIG_PATH}.`);
+        }
+        const config = parseMediaConfig(settings);
+        return { url: mediaObjectUrl(config, pointer.sha256), headers: { Authorization: `Bearer ${config.key}` } };
+      });
+      return openCached(path, start, end);
+    });
+  }
+
+  /** `<path>.bucket` beside a missing file, when it holds a bucket pointer. */
+  async function readBucketPointer(requested: string | undefined): Promise<{ file: ResolvedPath; pointer: BucketPointer } | null> {
+    const segments = parseRelPath(requested);
+    if (segments.length === 0) {
+      return null;
+    }
+    let pointerFile: ResolvedPath;
+    try {
+      pointerFile = await resolveExisting(rootReal, `${segments.join("/")}${BUCKET_POINTER_SUFFIX}`);
+      const stats = await stat(pointerFile.real);
+      if (!stats.isFile() || stats.size > BUCKET_POINTER_MAX_BYTES) {
+        return null;
+      }
+    } catch (error) {
+      if (error instanceof HttpError && error.code === "not_found") {
+        return null;
+      }
+      throw error;
+    }
+    const pointer = parseBucketPointer(await readFile(pointerFile.real));
+    if (!pointer) {
+      return null;
+    }
+    const rel = segments.join("/");
+    return { file: { rel, real: pointerFile.real.slice(0, -BUCKET_POINTER_SUFFIX.length) }, pointer };
+  }
+
+  /** A bucket pointer: the object from the bucket's public address, verified and cached. */
+  async function serveBucketObject(request: Request, file: ResolvedPath, pointer: BucketPointer): Promise<Response> {
+    const headers = objectHeaders(pointer.sha256, pointer.contentType ?? contentTypeFor(file.rel), basename(file.rel));
+    return sendBytes(request, pointer.size, headers, async (start, end) => {
+      const path = await mediaCache.ensure(pointer.sha256, pointer.size, async () => {
+        const storage = await readNearestConfig(rootReal, file.real, STORAGE_CONFIG_PATH);
+        const url = bucketPublicUrl(pointer, storage);
+        if (!url) {
+          throw new HttpError(
+            500,
+            "bucket_not_public",
+            `"${file.rel}" is in a bucket without a public address, and the folder server has no bucket keys.`,
+          );
+        }
+        return { url };
+      });
+      return openCached(path, start, end);
+    });
+  }
 
   app.put("/api/file", async (c) => {
     const declared = Number(c.req.header("Content-Length") ?? "0");
@@ -238,4 +323,72 @@ function checkPreconditions(current: string | null, ifMatch: string | undefined,
   if (ifNoneMatch !== undefined && current !== null && etagMatches(ifNoneMatch, current)) {
     throw new HttpError(412, "conflict", undefined, { etag: current });
   }
+}
+
+/** Headers for a resolved pointer object. Content-addressed, so the ETag is its SHA-256. */
+function objectHeaders(sha256: string, type: string, name: string): Headers {
+  const headers = new Headers({
+    "Content-Type": type,
+    ETag: `"sha256-${sha256}"`,
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-cache",
+    "X-GitKanban-Pointer": "resolved",
+  });
+  if (name) {
+    headers.set("Content-Disposition", contentDisposition(name));
+  }
+  return headers;
+}
+
+/** `inline` with an ASCII fallback and the RFC 5987 UTF-8 name, so a download keeps it. */
+function contentDisposition(name: string): string {
+  const fallback = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `inline; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
+async function openCached(path: string, start: number, end: number): Promise<Readable> {
+  const handle = await open(path, "r");
+  return handle.createReadStream({ start, end, autoClose: true });
+}
+
+/**
+ * Conditional GET, single Range, HEAD and streaming for `size` bytes described by `headers`
+ * (which must carry the ETag). `openStream` is only called when a body is actually sent, so
+ * a 304, 416 or HEAD never touches the bytes (or downloads a pointer's object).
+ */
+async function sendBytes(
+  request: Request,
+  size: number,
+  headers: Headers,
+  openStream: (start: number, end: number) => Promise<Readable>,
+): Promise<Response> {
+  const etag = headers.get("ETag") ?? "";
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+
+  const range = parseRange(request.headers.get("Range") ?? undefined, size);
+  if (range.kind === "unsatisfiable") {
+    headers.set("Content-Range", `bytes */${size}`);
+    headers.set("Content-Type", "application/json; charset=utf-8");
+    headers.delete("Content-Disposition");
+    return new Response(JSON.stringify({ error: "range_not_satisfiable" }), { status: 416, headers });
+  }
+
+  const start = range.kind === "partial" ? range.range.start : 0;
+  const end = range.kind === "partial" ? range.range.end : size - 1;
+  const length = size === 0 ? 0 : end - start + 1;
+  headers.set("Content-Length", String(length));
+  const status = range.kind === "partial" ? 206 : 200;
+  if (range.kind === "partial") {
+    headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+  }
+
+  if (request.method === "HEAD" || length === 0) {
+    return new Response(null, { status, headers });
+  }
+  const stream = await openStream(start, end);
+  return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status, headers });
 }

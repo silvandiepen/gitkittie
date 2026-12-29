@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { basename } from "node:path";
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
-import { loadConfig } from "./config.js";
+import { defaultCacheDir, loadConfig } from "./config.js";
 import { computerName, defaultServiceName, startAnnouncing, type Announcer } from "./announce.js";
 
 function main(): void {
@@ -10,7 +10,7 @@ function main(): void {
   if (!statSync(config.root).isDirectory()) {
     throw new Error(`GKS_ROOT "${config.root}" is not a directory.`);
   }
-  const app = createApp(config);
+  const app = createApp({ ...config, cacheDir: config.cacheDir ?? defaultCacheDir() });
   let announcer: Announcer | undefined;
   const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {
     const auth = config.allowedLogins.length > 0 ? `logins: ${config.allowedLogins.join(", ")}` : "no login allowlist";
