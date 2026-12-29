@@ -124,6 +124,46 @@ const DECIDED = PENDING.replace("status: pending", "status: approved\n    decide
 const REDO = DECIDED.replace("---\nNotes", "  - id: dog-v2\n    file: dog-v2.png\n    revises: dog-v1\n    status: pending\n---\nNotes");
 const PATH = "Morrow/review/MORROW-182-pet-models/review.md";
 
+describe("questions in the alert", () => {
+  const request = (...questions: string[]) =>
+    `---\ntitle: Pick\nquestions:\n${questions.map((question, i) => `  - id: q${i}\n    question: ${JSON.stringify(question)}\n    detail: Secret detail\n    options: [a, b]\n`).join("")}---\nSecret notes\n`;
+  const answerFirst = (text: string) => text.replace("    options: [a, b]\n", "    options: [a, b]\n    answer: a\n    answered_at: 2026-12-29T10:00:00Z\n");
+  const bodyOf = async (text: string) => {
+    const alert = (await reviewAlert("octo/tasks", PATH, null, text))!;
+    const device: Device = { token: "a".repeat(64), platform: "ios", environment: "production", levels: ["normal"], appVersion: "1", verifiedAt: "2026-12-29T00:00:00Z" };
+    const sent = await (await alertRequest(alert, device, "jwt", "topic")).text();
+    expect(sent).not.toContain("Secret");
+    return (JSON.parse(sent) as { aps: { alert: { title: string; body: string } } }).aps.alert;
+  };
+
+  it("shows the only question", async () => {
+    expect(await bodyOf(request("Which icon?"))).toEqual({ title: "Review: Pick", body: "Which icon?" });
+  });
+
+  it("shows the first of several, and how many more", async () => {
+    expect((await bodyOf(request("Which icon?", "Which name?", "Which colour?"))).body).toBe("Which icon? and 2 more");
+  });
+
+  it("skips and does not count an answered question", async () => {
+    expect((await bodyOf(answerFirst(request("Which icon?", "Which name?")))).body).toBe("Which name?");
+  });
+
+  it("keeps the board for files or checks only, or when every question is answered", async () => {
+    expect((await bodyOf(PENDING)).body).toBe("Morrow");
+    const check = "---\ntitle: Page\nchecks:\n  - id: page\n    url: https://example.com\n    status: pending\n---\n";
+    expect((await bodyOf(check)).body).toBe("Morrow");
+    const answered = answerFirst(request("Which icon?")).replace("---\ntitle: Pick\n", "---\ntitle: Pick\nitems:\n  - id: a\n    file: a.png\n");
+    expect((await bodyOf(answered)).body).toBe("Morrow");
+  });
+
+  it("cuts a long question to 120 characters, on one line, without splitting an emoji", async () => {
+    expect((await bodyOf(request("Which\n\nicon?"))).body).toBe("Which icon?");
+    expect((await bodyOf(request("x".repeat(120)))).body).toBe("x".repeat(120));
+    expect((await bodyOf(request("x".repeat(121), "Other?"))).body).toBe(`${"x".repeat(119)}… and 1 more`);
+    expect((await bodyOf(request(`${"x".repeat(118)}🎨🎨🎨`))).body).toBe(`${"x".repeat(118)}🎨…`);
+  });
+});
+
 describe("reviewAlert", async () => {
   it("announces a new request that waits for an answer, at its level", async () => {
     expect(await reviewAlert("octo/tasks", PATH, null, PENDING)).toEqual({

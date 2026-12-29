@@ -10,7 +10,7 @@ registered it, and when; it does not store the paths it relays.
 
 It also sends **instant review notifications** (see [docs/Push.md](./docs/Push.md)): through the
 "GitKittie Tasks" GitHub App it reads a review request that a push touched, once, and sends its title
-and board to the devices that asked, through Apple's push service. For that it keeps each device's
+and first open question (or its board, when it asks none) to the devices that asked, through Apple's push service. For that it keeps each device's
 push token per repository, and nothing from the repository.
 
 The GitKittie relay is deployed at `https://gitkanban-relay.vandipyan.workers.dev`, and the apps

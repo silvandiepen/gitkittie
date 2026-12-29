@@ -28,8 +28,10 @@ sockets, using WebSocket hibernation so it sleeps between pushes.
   holds the channel and subscribe key.
 - **Review pushes read one file and keep nothing from it** (docs/Push.md). As the GitKittie Tasks
   GitHub App (contents: read, one repo per installation token) the relay reads a `review.md` a push
-  touched, before and after, and only the title, board, folder, id, level and audience leave
-  `alertsForPush` (`src/review-push.ts`). A request for named people (`for:`) also has the root and
+  touched, before and after, and only the title, the first unanswered question (with how many
+  more there are), board, folder, id, level and audience leave `alertsForPush`
+  (`src/review-push.ts`). Question text only: never file contents, notes, comments, or a
+  question's detail or options. A request for named people (`for:`) also has the root and
   board `README.md` read for the board's `users`; the audience holds login *keys* (SHA-256 of
   `<repo id>:<login>`, `loginKey` in `src/devices.ts`), never logins. `POST /github/devices` takes
   the person's GitHub token for one `GET /repos/<repo>` permission check and one `GET /user` (whose
