@@ -1,0 +1,28 @@
+{
+  "name": "@gitkittie/gitkittie-shelf",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "GitKittie Shelf: one Cloudflare Worker that stores, lists and serves development and beta builds of the GitKittie apps (D1 + R2), with a mobile-first install page.",
+  "bin": {
+    "shelf": "bin/shelf"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "migrate:local": "wrangler d1 migrations apply gitkittie-shelf --local",
+    "migrate:remote": "wrangler d1 migrations apply gitkittie-shelf --remote"
+  },
+  "dependencies": {
+    "hono": "^4.13.17"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^5.20261120.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.165.0"
+  }
+}
